@@ -127,6 +127,7 @@ type Manager struct {
 	mu       sync.Mutex
 	starting chan struct{} // non-nil during a Start; closed when it is over
 	cur      *run          // nil until a job has started
+	runs     int
 }
 
 // run is one start of a job.
@@ -199,6 +200,14 @@ func New(dir string) *Manager {
 	return &Manager{dir: dir, grace: defaultGrace, sync: (*os.File).Sync, scan: scanProc}
 }
 
+// Runs counts the jobs this Manager has started, which tells a job that has
+// ended from one that never began.
+func (m *Manager) Runs() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.runs
+}
+
 // Status reports on the job without waiting for it.
 func (m *Manager) Status() Status {
 	m.mu.Lock()
@@ -261,6 +270,7 @@ func (m *Manager) Start(s Spec) error {
 	}
 	m.mu.Lock()
 	m.cur = r
+	m.runs++
 	m.mu.Unlock()
 	go m.monitor(r, logFile)
 

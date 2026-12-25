@@ -69,6 +69,7 @@ type rig struct {
 	// answers, if not nil, says who answers to which name.
 	answers  map[string]agent.Status
 	promoted []string
+	binds    []runtime.Mount
 }
 
 // named is the agent asked for under one hostname.
@@ -113,6 +114,7 @@ func newRig(t *testing.T) *rig {
 	c.AllowedLogins, c.ChunkerPol = []string{"you@example.com"}, 0x3DA3358B4DC173
 	st := store.New([]backend.Backend{unlistable{backend.NewLocal("local", replica), &r.listErr}},
 		nil, chunker.Pol(c.ChunkerPol))
+	r.binds = []runtime.Mount{{Source: replica, Target: replicaTarget + "0"}}
 	r.h = home{
 		config: c, store: st, containers: r, bin: bin, dir: t.TempDir(),
 		domain: func(name string) (crypt.Domain, error) {
@@ -159,8 +161,11 @@ func (r *rig) Start(context.Context, string) error {
 	return err
 }
 func (r *rig) State(context.Context, string) (runtime.State, error) { return r.state, r.fail["state"] }
-func (r *rig) Pause(context.Context, string) error                  { return r.event("pause") }
-func (r *rig) Unpause(context.Context, string) error                { return r.event("unpause") }
+func (r *rig) Binds(context.Context, string) ([]runtime.Mount, error) {
+	return r.binds, r.fail["binds"]
+}
+func (r *rig) Pause(context.Context, string) error   { return r.event("pause") }
+func (r *rig) Unpause(context.Context, string) error { return r.event("unpause") }
 func (r *rig) Remove(ctx context.Context, _ string) error {
 	assert.NoError(r.t, ctx.Err(), "clean-up must run after a Ctrl-C too")
 	r.state = runtime.State{}
@@ -453,7 +458,7 @@ func TestUpStartsAStoppedContainer(t *testing.T) {
 	r.save("img:snapshot")
 	r.rekeys = 2
 	require.NoError(t, r.up(false))
-	assert.Equal(t, []string{"join", "forget", "start", "mint", "rekey", "mint", "rekey", "mint", "rekey",
+	assert.Equal(t, []string{"join", "forget", "forget", "start", "mint", "rekey", "mint", "rekey", "mint", "rekey",
 		"wait idle", "configure", "wait idle", "leave"}, r.events)
 	assert.Equal(t, []string{mintedKey, mintedKey, mintedKey}, r.keys)
 	// What the container was made from, whatever was saved or is configured.

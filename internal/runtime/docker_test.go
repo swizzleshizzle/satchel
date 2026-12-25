@@ -264,3 +264,16 @@ func TestErrorsKeepTheirLines(t *testing.T) {
 	assert.Contains(t, err.Error(), "x\nx")
 	assert.True(t, strings.HasSuffix(err.Error(), "\nthe reason"), err.Error())
 }
+
+func TestBinds(t *testing.T) {
+	r := &recorder{out: `["/usr/bin/satchel:/usr/local/bin/satchel:ro","/data/replica:/opt/satchel/replica-0"]` + "\n"}
+	mounts, err := NewDocker(r.exec).Binds(ctx, "satchel-demo")
+	require.NoError(t, err)
+	assert.Equal(t, []Mount{{Source: "/usr/bin/satchel", Target: "/usr/local/bin/satchel"},
+		{Source: "/data/replica", Target: "/opt/satchel/replica-0"}}, mounts)
+	assert.Equal(t, []string{"inspect", "--type", "container", "--format", "{{json .HostConfig.Binds}}", "satchel-demo"},
+		r.calls[0].Args)
+
+	_, err = NewDocker(r.exec).Binds(ctx, "other")
+	assert.Error(t, err)
+}

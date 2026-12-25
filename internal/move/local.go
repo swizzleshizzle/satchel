@@ -39,6 +39,9 @@ type toLocal struct {
 // has moved, the rented machine stays as it is.
 func (m *Mover) ToLocal(ctx context.Context, name string) error {
 	l := &toLocal{m: m, name: name}
+	if err := m.finishEarlier(ctx, name); err != nil {
+		return err
+	}
 	if err := l.prepare(ctx); err != nil {
 		return m.clean(fmt.Errorf("nothing was changed: %w", err))
 	}
@@ -79,8 +82,9 @@ func (l *toLocal) prepare(ctx context.Context) error {
 				"by a move that was cut off before removing it. The session lives on the rented machine, whose copy is "+
 				"the newer one: remove this one with `%s rm -f %s`, then move again", container, l.holder, m.docker(), container)
 		}
-		return fmt.Errorf("the container %s already exists here (%s), and a move never removes one it did not make: "+
-			"see what it holds, then remove it with `%s rm -f %s`", container, state.Status, m.docker(), container)
+		return fmt.Errorf("the container %s already exists here (%s) and may hold work that the rented machine does "+
+			"not, so a move leaves it alone: set it aside with `%s stop %s` and `%s rename %s %s-old`, then move again",
+			container, state.Status, m.docker(), container, m.docker(), container, container)
 	}
 	if l.replicas, l.mounts, err = m.Home.Replicas(); err != nil {
 		return err
@@ -216,17 +220,24 @@ func (l *toLocal) moveLease(ctx context.Context) error {
 	l.stranded = true
 	return errors.Join(err, fmt.Errorf("the lease could not be written back and reads %s; replicas may disagree. "+
 		"The session stays on %s with its job stopped, so that neither copy runs ahead of the other. Once the storage "+
-		"works, run `satchel move %s --to local` again, or `satchel run %s` to go on there: %w",
-		reads, l.holder, l.name, l.name, back))
+		"works, run `satchel move %s --to local` again, which writes the lease to every replica. If that says the "+
+		"lease is local already, `satchel up %s` starts the session here from the snapshot just saved, and `satchel "+
+		"destroy %d` ends the rented machine: %w",
+		reads, l.holder, l.name, l.name, l.instance, back))
 }
 
 // rollBack leaves the session on the rented machine. The container made here
 // has been removed by Create.
 func (l *toLocal) rollBack(ctx context.Context, cause error) error {
 	m := l.m
+	stopped := errors.Is(ctx.Err(), context.Canceled)
 	ctx = context.WithoutCancel(ctx)
 	p := &patience{}
-	m.say("The move failed (%s): %v\nRolling back...", l.step, cause)
+	if stopped {
+		m.say("Interrupted. Rolling back...")
+	} else {
+		m.say("The move failed (%s): %v\nRolling back...", l.step, cause)
+	}
 	var failed []error
 	if l.wasRunning && !l.stranded {
 		if err := m.resume(ctx, p, l.remote); err != nil {
@@ -239,6 +250,9 @@ func (l *toLocal) rollBack(ctx context.Context, cause error) error {
 		}
 	}
 	err := fmt.Errorf("move %q to this machine: %s: %w", l.name, l.step, cause)
+	if stopped {
+		err = fmt.Errorf("interrupted: move %q to this machine was stopped while it tried to %s: %w", l.name, l.step, cause)
+	}
 	if errors.Is(cause, store.ErrStorageLimit) {
 		err = fmt.Errorf("%w\nThe work is safe on the rented machine, but could not be saved because a replica is "+
 			"at its LimitGB. Raise limit_gb for that replica in the config (storage beyond your provider's free "+
@@ -280,10 +294,11 @@ func (l *toLocal) handOver(ctx context.Context) error {
 	}
 	deleted := m.forget(ctx, p, name)
 
+	// A rename to a name that the old device holds makes a third one, which
+	// nothing looks for.
 	if deleted != nil {
-		failed = append(failed, fmt.Errorf("delete the rented machine's tailnet device: %w", deleted))
-	}
-	if err := m.promote(ctx, p, l.name, "local"); err != nil {
+		failed = append(failed, keptName(name, deleted))
+	} else if err := m.promote(ctx, p, l.name, "local"); err != nil {
 		failed = append(failed, fmt.Errorf("give the session its name; it %s: %w", m.whereIs(ctx, l.name, "local"), err))
 	}
 	failed = append(failed, <-destroyed)

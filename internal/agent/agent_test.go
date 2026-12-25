@@ -1228,3 +1228,13 @@ func TestStatusNamesTheHolderAcrossARestart(t *testing.T) {
 	require.NoError(t, again.loadSession())
 	assert.Equal(t, "vast:7", again.status().Holder)
 }
+
+func TestAnInterruptedWaitDoesNotBlameThePoll(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	c := answers(t, 1000, func(http.ResponseWriter, *http.Request) {})
+	time.AfterFunc(100*time.Millisecond, cancel)
+	_, err := c.WaitState(ctx, "idle", time.Minute)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.ErrorContains(t, err, "interrupted")
+	assert.NotContains(t, err.Error(), "last failure")
+}

@@ -94,11 +94,33 @@ func (h home) reach(ctx context.Context, name string) (a sessionAgent, st agent.
 	if leaseErr == nil {
 		holder = lease.Holder
 	}
+	// After a rollback that is not cleared up, the lease and the other name may
+	// point at the copy that was abandoned: only the container here is asked.
+	noted, err := h.unfinished(ctx, name)
+	if err != nil {
+		return nil, none, "", nil, err
+	}
+	if noted {
+		// A move that still runs holds the lock, and finishes this itself.
+		if unlock, lockErr := h.lock(name); lockErr == nil {
+			h.finish(ctx, name)
+			unlock()
+		}
+		holder = "local"
+		lease.Holder, leaseErr = holder, nil
+	}
 	agents, done, err := h.connect(ctx)
 	if err != nil {
 		return nil, none, "", nil, err
 	}
-	a, hostname, st, err := h.find(ctx, agents, name, holder, h.answerFor)
+	var hostname string
+	if noted {
+		hostname = containerName(name)
+		a = agents(hostname)
+		st, err = h.hear(ctx, a)
+	} else {
+		a, hostname, st, err = h.find(ctx, agents, name, holder, h.answerFor)
+	}
 	if err == nil {
 		if hostname != containerName(name) {
 			a = h.named(ctx, agents, name, holder, a)
@@ -117,6 +139,23 @@ func (h home) reach(ctx context.Context, name string) (a sessionAgent, st agent.
 			"if it is gone, `satchel up %s --take-over` starts the last snapshot here", lease.Holder, name)
 	}
 	return nil, none, "", nil, fmt.Errorf("session %q doesn't answer; %s: %w", name, where, err)
+}
+
+// hear asks one agent for its status until it gets one, for a short while.
+func (h home) hear(ctx context.Context, a sessionAgent) (agent.Status, error) {
+	ctx, cancel := context.WithTimeout(ctx, h.answerFor)
+	defer cancel()
+	for {
+		st, err := a.Status(ctx)
+		if err == nil {
+			return st, nil
+		}
+		select {
+		case <-ctx.Done():
+			return agent.Status{}, err
+		case <-time.After(h.retryEvery):
+		}
+	}
 }
 
 // named returns a client for a session found under the other name, after giving

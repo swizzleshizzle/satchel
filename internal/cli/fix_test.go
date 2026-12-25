@@ -146,7 +146,7 @@ func TestUpDoesNotTakeAStoppedLeftoverForTheSession(t *testing.T) {
 	r.h.rentals = rented{err: vast.ErrNoInstance}
 	r.state = runtime.State{Status: "exited", Image: "img:1"}
 	err := r.up(true)
-	require.ErrorContains(t, err, "rm -f satchel-demo")
+	require.ErrorContains(t, err, "rename satchel-demo")
 	assert.Equal(t, "vast:7", r.holder())
 }
 
@@ -158,7 +158,7 @@ func TestDestroyLeavesTheMachineOfARunningMove(t *testing.T) {
 	defer unlock()
 	p := rented{list: []vast.Instance{{ID: 7, Label: "satchel-demo-0011aabb"}}}
 	err = runDestroy(context.Background(), &r.out, r.h.config, r.h.dir,
-		move.Stored{Store: r.h.store, Domain: r.h.domain}, p, 7)
+		move.Stored{Store: r.h.store, Domain: r.h.domain}, p, r, 7)
 	require.ErrorContains(t, err, "left alone")
 }
 

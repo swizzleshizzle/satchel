@@ -138,6 +138,8 @@ type Status struct {
 	Session      string     `json:"session"`
 	Hostname     string     `json:"hostname"`
 	Holder       string     `json:"holder,omitempty"` // of the Settings; "" if never told
+	// JobRuns counts the jobs started since the agent did.
+	JobRuns int `json:"jobRuns,omitempty"`
 }
 
 // Stopped is the result of a stop.

@@ -34,7 +34,7 @@ import (
 const (
 	// replicaTarget is where the container has this machine's local replicas. It
 	// is below a folder that snapshots leave out.
-	replicaTarget = "/opt/satchel/replica-"
+	replicaTarget = move.ReplicaTarget
 
 	agentKeyLifetime = 30 * time.Minute
 	// idleWait is long: at its first start an agent records the whole base image

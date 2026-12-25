@@ -1,12 +1,14 @@
 package move
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"satchel/internal/compat"
 	"satchel/internal/provider/vast"
@@ -37,11 +39,30 @@ func (m *Mover) offers(ctx context.Context, q vast.Query, facts compat.Facts) ([
 		return compat.CheckGPU(facts, o.ComputeCap, o.CUDAMax) != nil
 	})
 	if len(found) == 0 {
-		return nil, fmt.Errorf("no machine on offer fits these limits: GPU %q, %d GPU(s), at most $%.2f/hr, CUDA %.1f or later, "+
-			"compute capability %d to %d, %d GB of disk (0 or \"\" is no limit)",
-			q.GPUName, max(q.NumGPUs, 1), q.MaxDPH, q.MinCUDA, q.MinComputeCap, q.MaxComputeCap, q.DiskGB)
+		return nil, fmt.Errorf("no machine on offer fits these limits: %s", limits(q))
 	}
 	return found, nil
+}
+
+// limits names what a search was held to.
+func limits(q vast.Query) string {
+	set := []string{cmp.Or(q.GPUName, "any GPU model"), fmt.Sprintf("%d GPU(s)", max(q.NumGPUs, 1))}
+	add := func(is bool, format string, value any) {
+		if is {
+			set = append(set, fmt.Sprintf(format, value))
+		}
+	}
+	add(q.MaxDPH > 0, "at most $%.2f/hr", q.MaxDPH)
+	add(q.MinCUDA > 0, "CUDA %.1f or later", q.MinCUDA)
+	switch {
+	case q.MinComputeCap > 0 && q.MaxComputeCap > 0:
+		set = append(set, fmt.Sprintf("compute capability %d to %d", q.MinComputeCap, q.MaxComputeCap))
+	default:
+		add(q.MinComputeCap > 0, "compute capability %d or newer", q.MinComputeCap)
+		add(q.MaxComputeCap > 0, "compute capability %d or older", q.MaxComputeCap)
+	}
+	add(q.DiskGB > 0, "%d GB of disk", q.DiskGB)
+	return strings.Join(set, ", ")
 }
 
 // newLabel names one move's machine, so that it can be told from any other.

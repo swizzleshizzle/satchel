@@ -32,6 +32,11 @@ func machine(t *testing.T, shell string, tools map[string]string, url string, re
 	for name, script := range tools {
 		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755))
 	}
+	// A binary left by an earlier start.
+	if old, ok := tools["present"]; ok {
+		require.NoError(t, os.Mkdir(filepath.Join(root, "opt"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "opt", "satchel"), []byte(old), 0o755))
+	}
 	log := filepath.Join(root, "satchel.log")
 	script := strings.NewReplacer("/opt/satchel", filepath.Join(root, "opt"), "/var/log/satchel.log", log).Replace(Onstart())
 
@@ -106,4 +111,10 @@ func TestOnstartDownloadsWithPython(t *testing.T) {
 	require.NoError(t, os.WriteFile(served, []byte("#!/bin/sh\necho \"started: $*\"\n"), 0o600))
 	assert.Equal(t, "started: agent serve\n",
 		machine(t, "sh", map[string]string{}, "file://"+served, "python3"))
+}
+
+// A restarted machine starts its agent after the link has expired.
+func TestOnstartKeepsABinaryThatRuns(t *testing.T) {
+	log := machine(t, "sh", map[string]string{"curl": "exit 1", "present": "#!/bin/sh\necho \"kept: $*\"\n"}, onstartURL)
+	assert.Equal(t, "kept: agent serve\n", log)
 }

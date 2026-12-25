@@ -113,7 +113,7 @@ func TestALeaseThatCannotBePutBack(t *testing.T) {
 		stuck(w, "local", "vast:7", [2]string{"vast:7", "local"})
 		err := w.toLocal()
 		require.ErrorContains(t, err, "vast:7")
-		assert.ErrorContains(t, err, "satchel run demo")
+		assert.ErrorContains(t, err, "satchel up demo")
 		assert.ErrorContains(t, err, "--to local")
 		// Either copy may be taken for the live one, so neither runs ahead.
 		w.hasNot(home+" resume", "destroy 7")

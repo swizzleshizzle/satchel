@@ -77,12 +77,17 @@ func writeSecrets(path string, files secretFiles) (err error) {
 	if err != nil {
 		return err
 	}
+	return writeAtomic(path, data)
+}
+
+// writeAtomic replaces the file at path in one step, readable by its owner only.
+func writeAtomic(path string, data []byte) (err error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	// CreateTemp makes it 0600.
-	f, err := os.CreateTemp(dir, secretsFile+".tmp-*")
+	f, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return err
 	}

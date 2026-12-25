@@ -91,8 +91,23 @@ func (m *Mover) resume(ctx context.Context, p *patience, a AgentAPI) error {
 		return errors.Is(err, job.ErrRunning) || errors.Is(err, agent.ErrBusy) || agentRefused(err) ||
 			agent.Answer(err) == 500
 	}
+	// A start whose answer was lost may have run and ended already, which only
+	// the count of runs tells.
+	before, asked := 0, false
+	start := func(ctx context.Context) error {
+		st, err := a.Status(ctx)
+		switch {
+		case err != nil:
+			return err
+		case !asked:
+			before, asked = st.JobRuns, true
+		case st.Job.State == "running" || st.JobRuns > before:
+			return nil
+		}
+		return a.ResumeJob(ctx)
+	}
 	for {
-		err := m.persist(ctx, p, "start the job again", refused, a.ResumeJob)
+		err := m.persist(ctx, p, "start the job again", refused, start)
 		switch {
 		// Running means that an earlier try got through.
 		case err == nil || errors.Is(err, job.ErrRunning):

@@ -56,6 +56,9 @@ func (m *Mover) ToVast(ctx context.Context, name string, q vast.Query) error {
 		q.DiskGB = m.Cfg.DiskGB
 	}
 	v.disk = q.DiskGB
+	if err := m.finishEarlier(ctx, name); err != nil {
+		return err
+	}
 	// Nothing is touched until it is as sure as can be that the move can work.
 	if err := v.prepare(ctx, q); err != nil {
 		return m.clean(fmt.Errorf("nothing was changed: %w", err))
@@ -134,6 +137,20 @@ func (v *toVast) upToLease(ctx context.Context) error {
 	home := m.Agents(container)
 	var err error
 
+	// The agent keeps the storage limits it was last given.
+	v.step = "tell the session here today's settings"
+	mounts, err := m.Runtime.Binds(ctx, container)
+	if err != nil {
+		return err
+	}
+	replicas, changed := ContainerReplicas(m.Cfg.Replicas, mounts)
+	if changed {
+		m.say(ReplicasChanged)
+	}
+	settings := m.settings(v.name, v.keys, v.image, "local", replicas)
+	if err := m.retry(ctx, func() error { return home.Configure(ctx, settings) }); err != nil {
+		return err
+	}
 	v.step = "stop the job"
 	if v.wasRunning, err = m.stopJob(ctx, v.name, home); err != nil {
 		return err
@@ -284,26 +301,26 @@ func (v *toVast) watched(ctx context.Context, use func(ctx context.Context) erro
 func (v *toVast) handOver(ctx context.Context) error {
 	m, name := v.m, containerName(v.name)
 	p := &patience{}
-	var host compat.Facts
-	hostErr := m.persist(ctx, p, "ask the host about its CPU", agentRefused, func(ctx context.Context) (err error) {
-		host, err = v.host.Facts(ctx)
-		return err
-	})
 	var failed []error
-	// Before the rename, while no other machine can have the name asked for.
+	// First, and before the rename, while no other machine can have the name
+	// asked for.
 	if v.wasRunning {
 		if err := m.resume(ctx, p, v.host); err != nil {
 			failed = append(failed, fmt.Errorf("start the job again (`satchel run %s` does it): %w", v.name, err))
 		}
 	}
-	if err := m.forget(ctx, p, name); err != nil {
-		failed = append(failed, fmt.Errorf("delete the old tailnet device: %w", err))
-	}
+	// Only for a warning, so it is not waited for.
+	host, hostErr := m.facts(ctx, v.host)
+	deleted := m.forget(ctx, p, name)
 	if err := m.Runtime.Remove(ctx, name); err != nil {
 		failed = append(failed, fmt.Errorf("remove the old, paused container (do it yourself with `%s rm -f %s`): %w",
 			m.docker(), name, err))
 	}
-	if err := m.promote(ctx, p, v.name, v.holder()); err != nil {
+	// A rename to a name that the old device holds makes a third one, which
+	// nothing looks for.
+	if deleted != nil {
+		failed = append(failed, keptName(name, deleted))
+	} else if err := m.promote(ctx, p, v.name, v.holder()); err != nil {
 		failed = append(failed, fmt.Errorf("give the host its name; it %s: %w", m.whereIs(ctx, v.name, v.holder()), err))
 	}
 	if hostErr != nil {

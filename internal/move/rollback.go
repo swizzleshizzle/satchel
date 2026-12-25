@@ -31,8 +31,17 @@ const (
 // of the others, and it goes on after a Ctrl-C.
 func (v *toVast) rollBack(ctx context.Context, cause error) error {
 	m := v.m
+	stopped := errors.Is(ctx.Err(), context.Canceled)
 	ctx = context.WithoutCancel(ctx)
-	m.say("The move failed (%s): %v\nRolling back; this can take a while.", v.step, cause)
+	if stopped {
+		m.say("Interrupted. Rolling back; this can take a while.")
+	} else {
+		m.say("The move failed (%s): %v\nRolling back; this can take a while.", v.step, cause)
+	}
+	// Before anything, so that a rollback that is killed is finished later.
+	if v.instance != 0 || v.unclear {
+		m.note(v.name, Undone{Instance: v.instance, Label: v.label})
+	}
 
 	var destroyed, home, lease error
 	var all sync.WaitGroup
@@ -44,7 +53,14 @@ func (v *toVast) rollBack(ctx context.Context, cause error) error {
 	all.Wait()
 
 	err := fmt.Errorf("move %q to vast: %s: %w", v.name, v.step, cause)
-	if undone := errors.Join(lease, destroyed, home); undone != nil {
+	if stopped {
+		err = fmt.Errorf("interrupted: move %q to vast was stopped while it tried to %s: %w", v.name, v.step, cause)
+	}
+	if lease == nil && destroyed == nil {
+		m.unnote(v.name)
+	}
+	// The machine last, so that what may be billing ends the message.
+	if undone := errors.Join(lease, home, destroyed); undone != nil {
 		return fmt.Errorf("%w\nThe rollback is not complete: %w", err, undone)
 	}
 	m.say("Rolled back: the session is on this machine as before, and no rented machine is left.")
@@ -58,7 +74,8 @@ func (v *toVast) restoreLease(ctx context.Context) error {
 	m := v.m
 	if err := m.putBack(ctx, &patience{}, v.name, "local", v.holder()); err != nil {
 		return fmt.Errorf("the session is on this machine, but its lease could not be written back and reads %s, "+
-			"where the rented machine would be %s: once the storage works again, run `satchel up %s --take-over`: %w",
+			"where the rented machine would be %s: once the storage works again, the next `satchel run`, `stop` or "+
+			"`snapshot` writes it, as does `satchel up %s --take-over`: %w",
 			m.reads(ctx, v.name), v.holder(), v.name, err)
 	}
 	return nil
@@ -84,8 +101,7 @@ func (m *Mover) destroy(ctx context.Context, id int64) error {
 			return m.Provider.Destroy(ctx, id)
 		})
 	if err != nil {
-		return fmt.Errorf("instance %d could not be destroyed and may still be billing: end it in Vast, "+
-			"or with `satchel destroy %d`: %w", id, id, err)
+		return stillBilling(id, err)
 	}
 	m.say("Instance %d is destroyed.", id)
 	return nil
@@ -150,7 +166,12 @@ func (v *toVast) restoreHome(ctx context.Context) error {
 			}
 		}
 	}
-	if v.wasRunning {
+	switch {
+	case v.wasRunning && paused:
+		// Nothing in a paused container answers, so it is not waited for.
+		failed = append(failed, fmt.Errorf("the job was not started again: once the container is unpaused, "+
+			"`satchel run %s` does it", v.name))
+	case v.wasRunning:
 		if err := m.resume(ctx, p, a); err != nil {
 			failed = append(failed, fmt.Errorf("start the job again (`satchel run %s` does it): %w", v.name, err))
 		}

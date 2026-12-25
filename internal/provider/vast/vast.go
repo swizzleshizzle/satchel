@@ -114,6 +114,7 @@ func Onstart() string {
 // The base image may have none of the tools but python. What they print is
 // thrown away, as it can hold the link, which is a credential.
 const onstart = `mkdir -p /opt/satchel
+runs() { /opt/satchel/satchel --help >/dev/null 2>&1; }
 get() {
   if command -v curl; then curl -fsSL "$SATCHEL_BIN_URL" -o "$1"
   elif command -v wget; then wget -q -O "$1" "$SATCHEL_BIN_URL"
@@ -127,16 +128,20 @@ except ImportError:
 open(sys.argv[1], "wb").write(urlopen(os.environ["SATCHEL_BIN_URL"]).read())' "$1"
   fi
 } >/dev/null 2>&1
-n=0
-until get /opt/satchel/satchel.part; do
-  n=$((n+1))
-  [ $n -ge 5 ] && break
-  sleep 5
-done
-if [ $n -lt 5 ] && mv /opt/satchel/satchel.part /opt/satchel/satchel && chmod +x /opt/satchel/satchel; then
+# A restarted machine has the binary, and its link may have expired.
+if ! runs; then
+  n=0
+  until get /opt/satchel/satchel.part; do
+    n=$((n+1))
+    [ $n -ge 5 ] && break
+    sleep 5
+  done
+  [ $n -lt 5 ] && mv /opt/satchel/satchel.part /opt/satchel/satchel && chmod +x /opt/satchel/satchel
+fi
+if runs; then
   nohup /opt/satchel/satchel agent serve >/var/log/satchel.log 2>&1 &
 else
-  echo "satchel: could not download the satchel binary, so the agent was not started" >>/var/log/satchel.log
+  echo "satchel: could not download a satchel binary that runs, so the agent was not started" >>/var/log/satchel.log
 fi
 `
 

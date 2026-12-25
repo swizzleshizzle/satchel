@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -53,6 +54,14 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 		return err
 	}
 	defer unlock()
+	// What a rolled back move still owes is done first.
+	noted, err := h.unfinished(ctx, name)
+	if err != nil {
+		return err
+	}
+	if noted {
+		h.finish(ctx, name)
+	}
 	leased := true
 	lost := "" // the rented holder whose machine is gone
 	switch l, err := session.GetLease(ctx, h.store, d, name); {
@@ -64,6 +73,12 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 		}
 	case err != nil:
 		return err
+	case l.Holder != "local" && noted:
+		if !takeOver {
+			return fmt.Errorf("session %q is in the container here, left by a move that was rolled back, but its lease "+
+				"still says %s: `satchel up %s --take-over` writes it back", name, l.Holder, name)
+		}
+		lost = l.Holder
 	case l.Holder != "local":
 		if !takeOver {
 			return fmt.Errorf("session %q is running on %s: `satchel move %s --to local` brings it back. If that "+
@@ -75,19 +90,25 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 		lost = l.Holder
 	}
 	takeLease := func() error {
-		if leased && lost == "" {
+		// With --take-over it is written even if it reads local, as another
+		// replica may not.
+		if leased && lost == "" && !takeOver {
 			return nil
 		}
+		expect := lost
+		if leased && lost == "" {
+			expect = "local"
+		}
 		return session.SetLease(ctx, h.store, d,
-			session.Lease{Session: name, Holder: "local", Since: time.Now().UTC()}, lost)
+			session.Lease{Session: name, Holder: "local", Since: time.Now().UTC()}, expect)
 	}
 
 	state, err := h.containers.State(ctx, containerName(name))
 	if err != nil {
 		return err
 	}
-	if lost != "" && state.Status != "" {
-		return h.takeBack(ctx, name, state, takeLease)
+	if state.Status == "running" && (takeOver || noted) || lost != "" && state.Status != "" && !noted {
+		return h.takeBack(ctx, name, state, noted, takeLease)
 	}
 	switch state.Status {
 	case "":
@@ -166,7 +187,7 @@ func (h home) upFresh(ctx context.Context, name, image string, d crypt.Domain, t
 // snapshot, so nothing is restored.
 func (h home) upStopped(ctx context.Context, name string, d crypt.Domain, state runtime.State, takeLease func() error) (err error) {
 	container := containerName(name)
-	replicas, _, err := h.replicas()
+	replicas, err := h.asMade(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -186,8 +207,10 @@ func (h home) upStopped(ctx context.Context, name string, d crypt.Domain, state 
 		return fmt.Errorf("the container %s is %q now and was %q a moment ago, so it is left alone", container, now.Status, state.Status)
 	}
 	// Before the start: the agent joins by itself if its old key still works.
-	if err := h.forget(ctx, container); err != nil {
-		return err
+	for _, gone := range []string{container, container + "-incoming"} {
+		if err := h.forget(ctx, gone); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintln(h.out, "Starting the container...")
 	if err := h.containers.Start(ctx, container); err != nil {
@@ -310,18 +333,7 @@ func (h home) upPaused(ctx context.Context, name string, takeLease func() error)
 	fmt.Fprintln(h.out, "Unpaused the container, which a move that was cut off had left paused.")
 	_, hostname, _, err := h.find(ctx, agents, name, "local", h.answerFor)
 	if err != nil {
-		// The pause has cost it its place in the tailnet, and the old device
-		// would keep the name.
-		for _, gone := range []string{container, container + "-incoming"} {
-			if err := h.forget(ctx, gone); err != nil {
-				return err
-			}
-		}
-		if err := h.rekey(ctx, container); err != nil {
-			return err
-		}
-		_, hostname, _, err = h.find(ctx, agents, name, "local", 3*h.answerFor)
-		if err != nil {
+		if hostname, _, err = h.rejoin(ctx, agents, name); err != nil {
 			return fmt.Errorf("the container is running again, but its agent does not answer: %w", err)
 		}
 	}
@@ -333,6 +345,24 @@ func (h home) upPaused(ctx context.Context, name string, takeLease func() error)
 	fmt.Fprintf(h.out, "Ready: ssh root@%s\nThe move stopped the job: `satchel run %s` starts it again. It may also "+
 		"have left a rented machine behind, which `satchel ls` shows.\n", container, name)
 	return nil
+}
+
+// rejoin gives a new key to an agent that a pause has cost its place in the
+// tailnet, and waits for it.
+func (h home) rejoin(ctx context.Context, agents func(hostname string) sessionAgent, name string) (string,
+	agent.Status, error) {
+	container := containerName(name)
+	// The old device would keep the name.
+	for _, gone := range []string{container, container + "-incoming"} {
+		if err := h.forget(ctx, gone); err != nil {
+			return "", agent.Status{}, err
+		}
+	}
+	if err := h.rekey(ctx, container); err != nil {
+		return "", agent.Status{}, err
+	}
+	_, hostname, st, err := h.find(ctx, agents, name, "local", 3*h.answerFor)
+	return hostname, st, err
 }
 
 // checkGone lets a lease be taken from a rented machine only when Vast says that
@@ -361,10 +391,11 @@ func (h home) checkGone(ctx context.Context, name, holder string) error {
 	return nil
 }
 
-// takeBack handles a container that is here although a rented machine, now gone,
-// held the lease. Only a running one that answers and is whole, as a move that
-// could not write the lease back leaves, is surely good to use.
-func (h home) takeBack(ctx context.Context, name string, state runtime.State, takeLease func() error) error {
+// takeBack makes sure of the lease for a container that is here, as after a move
+// that could not write it back. Only a running one that answers and is whole is
+// surely the session.
+func (h home) takeBack(ctx context.Context, name string, state runtime.State, noted bool,
+	takeLease func() error) error {
 	container := containerName(name)
 	if state.Status == "running" {
 		agents, done, err := h.connect(ctx)
@@ -373,6 +404,15 @@ func (h home) takeBack(ctx context.Context, name string, state runtime.State, ta
 		}
 		defer done()
 		_, hostname, st, err := h.find(ctx, agents, name, "local", h.answerFor)
+		// A rollback that was killed may not have got as far as reconnecting it.
+		if err != nil && noted {
+			hostname, st, err = h.rejoin(ctx, agents, name)
+		}
+		if noted && (err != nil || st.NeedsRestore) {
+			return fmt.Errorf("the container %s is the session, left by a move that was rolled back, but it does not "+
+				"answer as a whole one yet, so the lease is left as it is: run this again in a while: %w",
+				container, cmp.Or(err, errors.New("it wants a restore")))
+		}
 		if err == nil && !st.NeedsRestore {
 			if err := takeLease(); err != nil {
 				return err
@@ -382,13 +422,14 @@ func (h home) takeBack(ctx context.Context, name string, state runtime.State, ta
 					return err
 				}
 			}
-			fmt.Fprintf(h.out, "The container here is the session again.\nReady: ssh root@%s\n", container)
+			fmt.Fprintf(h.out, "The container here is the session.\nReady: ssh root@%s\n", container)
 			return nil
 		}
 	}
-	return fmt.Errorf("there is a container %s here (%s), which may be older than the last snapshot of the rented "+
-		"machine, so it is not taken for the session: see what it holds, remove it with `%s rm -f %s`, then run "+
-		"`satchel up %s --take-over` again", container, state.Status, h.docker(), container, name)
+	return fmt.Errorf("the container %s here (%s) does not answer as a whole session, so it is not taken for it, and "+
+		"the lease is left as it is. It may hold work that is nowhere else: to start the last snapshot instead, set it "+
+		"aside with `%s stop %s` and `%s rename %s %s-old`, then run `satchel up %s --take-over` again",
+		container, state.Status, h.docker(), container, h.docker(), container, container, name)
 }
 
 // unfinishedRestore is a container that only a restore from the start can put

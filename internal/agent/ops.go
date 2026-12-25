@@ -49,7 +49,7 @@ func (s *Server) status() Status {
 	defer s.mu.Unlock()
 	st := Status{
 		State: s.state, Snapshot: s.snapshot, Error: s.lastError, Job: jobStatus, Stop: s.stopped,
-		Session: s.session, Hostname: s.hostname, Holder: s.holder,
+		Session: s.session, Hostname: s.hostname, Holder: s.holder, JobRuns: s.jobs.Runs(),
 		// Before configure nothing is known but what a restore left undone.
 		NeedsRestore: s.partial || s.conf != nil && s.mustRestore() != nil,
 	}

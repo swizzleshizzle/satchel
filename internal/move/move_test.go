@@ -28,12 +28,12 @@ func TestToVastHappyPathOrder(t *testing.T) {
 	require.NoError(t, w.toVast())
 	assert.Equal(t, []string{
 		home + " facts", "search", "room",
-		home + " stop", home + " snapshot", home + " wait ready",
+		home + " configure", home + " stop", home + " snapshot", home + " wait ready",
 		"readFile " + home, "pause " + home,
 		"delete " + arriving, "mint", "binURL", "create 1", "create",
 		arriving + " wait idle", arriving + " configure", arriving + " restore", arriving + " wait ready", arriving + " secrets",
 		"lease vast:7",
-		arriving + " facts", arriving + " resume", "delete " + home, "remove " + home, arriving + " promote " + home,
+		arriving + " resume", arriving + " facts", "delete " + home, "remove " + home, arriving + " promote " + home,
 	}, w.events)
 	assert.Equal(t, "vast:7", w.holder())
 
@@ -297,7 +297,7 @@ func TestAMachineThatCannotBeDestroyedIsNamed(t *testing.T) {
 		return nil
 	}
 	err := w.toVast()
-	assert.ErrorContains(t, err, "instance 7 could not be destroyed and may still be billing")
+	assert.ErrorContains(t, err, "Instance 7 may still be billing")
 	mu.Lock()
 	defer mu.Unlock()
 	assert.GreaterOrEqual(t, waited, 30*time.Minute)

@@ -111,6 +111,13 @@ func answers(ctx context.Context, a Named) bool {
 	return err == nil
 }
 
+// keptName is the error for a session that was not renamed, as the old device
+// could not be deleted.
+func keptName(own string, err error) error {
+	return fmt.Errorf("delete the old tailnet device %s: the session stays reachable as %s%s until the next satchel "+
+		"command for it gives it its name: %w", own, own, incoming, err)
+}
+
 // whereIs says, for an error, which name a session's agent can be reached by.
 func (m *Mover) whereIs(ctx context.Context, name, holder string) string {
 	if _, hostname, _, err := Find(ctx, m.Agents, name, holder); err == nil {

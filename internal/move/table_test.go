@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,26 +42,84 @@ func TestEveryStepFailingLeavesOneCopy(t *testing.T) {
 		if !local {
 			require.Subset(t, steps, []string{"pause " + home, "readFile " + home, "mint"})
 		}
-		for _, step := range append(steps, "rekey "+home, "list") {
+		// What a move that works never does is added where it happens.
+		cases := map[string][]string{}
+		for _, step := range steps {
+			cases[step] = []string{step}
+		}
+		if local {
+			cases["destroy "+home] = []string{"destroy 7"}
+			cases["destroy and lease"] = []string{"destroy 7", "lease local"}
+		} else {
+			// The agent here does not come back from the pause, so it needs a key.
+			cases["rekey"] = []string{arriving + " restore", "lose " + home, "rekey " + home}
+			cases["unpause"] = []string{arriving + " restore", "unpause " + home}
+			cases["list"] = []string{"unclear", "list"}
+			cases["destroy in a rollback"] = []string{arriving + " restore", "destroy 7"}
+			cases["destroy and lease in a rollback"] = []string{"half a lease", "lease local", "destroy 7"}
+		}
+		for step, failing := range cases {
 			t.Run(before+" "+step, func(t *testing.T) {
 				w := newWorld(t)
 				move := w.toVast
 				if local {
 					move = w.rented().toLocal
 				}
-				if step == "create" {
-					// The machine is rented by then, which the provider can only call unclear.
-					w.fail(step, vast.ErrCreateUnclear)
-				} else {
-					w.fail(step, refused)
+				for _, event := range failing {
+					switch {
+					case event == "create":
+						// The machine is rented by then, which the provider can only call unclear.
+						w.fail(event, vast.ErrCreateUnclear)
+					case event == "unclear":
+						w.fail("create 1", vast.ErrCreateUnclear)
+					case event == "half a lease":
+						w.on["lease vast:7"] = func(context.Context) error {
+							w.mu.Lock()
+							defer w.mu.Unlock()
+							w.replicas = [2]string{"vast:7", "vast:7"}
+							return refused
+						}
+					case strings.HasPrefix(event, "lose "):
+						w.on["pause "+home] = func(context.Context) error {
+							w.mu.Lock()
+							defer w.mu.Unlock()
+							delete(w.devices, home)
+							w.containers[home].node = ""
+							return nil
+						}
+					default:
+						w.fail(event, refused)
+					}
 				}
+				started := w.clock()
 				err := move()
 				holder := w.holder()
+				// Nothing but what is waited out for an outage takes long, and that
+				// is not waited for twice over.
+				took := w.clock().Sub(started)
+				assert.Less(t, took, 2*persistFor+5*time.Minute, "the time that passed")
+				if !slices.ContainsFunc(failing, waitedFor) {
+					assert.Less(t, took, 5*time.Minute, "the time that passed")
+				}
 				require.Contains(t, []string{before, after}, holder)
 				if holder == before && err == nil {
 					t.Fatal("nothing moved and nothing was said")
 				}
 				switch {
+				case step == "unpause":
+					// Left paused, and said how to set it going.
+					assert.ErrorContains(t, err, "unpause "+home)
+					return
+				case step == "destroy and lease in a rollback":
+					// Two writes are owed; the next command makes them.
+					assert.FileExists(t, note(w))
+					assert.Contains(t, lastLine(err), "satchel destroy 7")
+					return
+				case step == "rekey":
+					// Without a key the agent here cannot be reached, which is said.
+					assert.ErrorContains(t, err, "reconnect the agent")
+					assert.ErrorContains(t, err, "satchel run demo")
+					return
 				// A job that cannot be started is said to be stopped.
 				case step == home+" resume" && local, step == arriving+" resume" && err != nil:
 					w.ran = false
@@ -199,4 +258,14 @@ func TestAFailedPromoteSaysWhichNameAnswers(t *testing.T) {
 	err := w.toVast()
 	require.ErrorContains(t, err, "answers as "+arriving)
 	w.oneCopy(err, "vast:7")
+}
+
+// waitedFor reports a step that is tried for as long as an outage may last.
+func waitedFor(event string) bool {
+	for _, part := range []string{"delete ", "destroy", "lease", "promote", "resume", "rekey", "list", "unclear", "create", "mint"} {
+		if strings.Contains(event, part) {
+			return true
+		}
+	}
+	return false
 }

@@ -119,6 +119,9 @@ type Mover struct {
 	Home Home
 	// SecretsDir is where the session's secret files are kept while it is away.
 	SecretsDir string
+	// UndoneDir is where a rollback to this machine notes what it may not get
+	// done. "" keeps no notes.
+	UndoneDir string
 	// Image is one that may be run here besides the configured one.
 	Image string
 	// Sleep waits between tries; nil means to really wait.

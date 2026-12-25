@@ -8,6 +8,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -50,6 +51,7 @@ var (
 type Runtime interface {
 	Run(ctx context.Context, spec ContainerSpec) error
 	Start(ctx context.Context, name string) error
+	Binds(ctx context.Context, name string) ([]Mount, error)
 	State(ctx context.Context, name string) (State, error)
 	Pause(ctx context.Context, name string) error
 	Unpause(ctx context.Context, name string) error
@@ -270,6 +272,31 @@ func (d *Docker) State(ctx context.Context, name string) (State, error) {
 		return State{}, fmt.Errorf("docker inspect %s: unexpected answer %q", name, out)
 	}
 	return State{Status: fields[0], RunID: fields[1], Image: fields[2]}, nil
+}
+
+// Binds returns the folders the container was made with, as they were given.
+func (d *Docker) Binds(ctx context.Context, name string) ([]Mount, error) {
+	if err := ours(name); err != nil {
+		return nil, err
+	}
+	out, err := d.exec(ctx, Command{Args: []string{
+		"inspect", "--type", "container", "--format", "{{json .HostConfig.Binds}}", name}})
+	if err != nil {
+		return nil, failed(ctx, "inspect "+name, err)
+	}
+	var binds []string
+	if err := json.Unmarshal(out, &binds); err != nil {
+		return nil, fmt.Errorf("docker inspect %s: unexpected answer: %w", name, err)
+	}
+	var mounts []Mount
+	for _, bind := range binds {
+		parts := strings.Split(bind, ":")
+		if len(parts) < 2 {
+			return nil, fmt.Errorf("docker inspect %s: unexpected mount %q", name, bind)
+		}
+		mounts = append(mounts, Mount{Source: parts[0], Target: parts[1]})
+	}
+	return mounts, nil
 }
 
 // ReadFile reads a file out of a running container.

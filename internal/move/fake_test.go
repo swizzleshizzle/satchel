@@ -50,6 +50,7 @@ type machine struct {
 	gone     bool
 	paused   bool
 	promoted bool
+	runs     int // jobs started
 }
 
 // world is everything a move touches, with enough of its state to tell where
@@ -126,6 +127,7 @@ func newWorld(t *testing.T) *world {
 		},
 		Log:        &w.log,
 		SecretsDir: t.TempDir(),
+		UndoneDir:  t.TempDir(),
 		Sleep: func(ctx context.Context, d time.Duration) error {
 			w.mu.Lock()
 			w.now = w.now.Add(d)
@@ -283,9 +285,10 @@ func (w *world) inOrder(names ...string) {
 // other that runs or that bills without a word.
 func (w *world) oneCopy(err error, want string) {
 	w.t.Helper()
-	text := w.log.String()
+	// The log names every instance, so only the error tells of one left over.
+	text := ""
 	if err != nil {
-		text += err.Error()
+		text = err.Error()
 	}
 	holder := w.holder()
 	assert.Equal(w.t, want, holder, "the lease")
@@ -301,11 +304,11 @@ func (w *world) oneCopy(err error, want string) {
 	}
 	if assert.Len(w.t, live, 1, "copies that the lease names") {
 		assert.Equal(w.t, w.ran, live[0].job, "whether the job runs on %s", live[0].id)
-		assert.NotEmpty(w.t, live[0].node, "%s cannot be reached", live[0].id)
+		assert.Contains(w.t, []string{home, arriving}, live[0].node, "%s cannot be reached", live[0].id)
 	}
 	for id, x := range w.instances {
 		if holder == "local" && !x.gone {
-			assert.Contains(w.t, text, strconv.FormatInt(id, 10), "an instance is left without a word")
+			assert.Regexp(w.t, "(instance|destroy) "+strconv.FormatInt(id, 10), text, "an instance is left without a word")
 		}
 	}
 }
@@ -382,6 +385,9 @@ func (d docker) Remove(ctx context.Context, name string) error {
 		x.gone = true
 		delete(d.w.containers, name)
 	})
+}
+func (d docker) Binds(context.Context, string) ([]runtime.Mount, error) {
+	return []runtime.Mount{{Source: "/replica", Target: "/opt/satchel/replica-0"}}, nil
 }
 func (d docker) ReadFile(ctx context.Context, name, _ string) ([]byte, bool, error) {
 	err := d.w.event(ctx, "readFile "+name)
@@ -628,7 +634,7 @@ func (p *peer) Status(context.Context) (agent.Status, error) {
 	if err != nil {
 		return agent.Status{}, err
 	}
-	st := agent.Status{State: "ready", Session: "demo", Hostname: x.hostname, Holder: x.holder, Snapshot: x.snapshot}
+	st := agent.Status{State: "ready", Session: "demo", Hostname: x.hostname, Holder: x.holder, Snapshot: x.snapshot, JobRuns: x.runs}
 	if x.job {
 		st.Job.State = "running"
 	}
@@ -695,6 +701,7 @@ func (p *peer) ResumeJob(ctx context.Context) error {
 		p.w.mu.Lock()
 		defer p.w.mu.Unlock()
 		x.job = true
+		x.runs++
 	}
 	return err
 }

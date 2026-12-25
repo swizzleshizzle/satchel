@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"satchel/internal/agent"
+	"satchel/internal/config"
 	"satchel/internal/move"
 	"satchel/internal/snapshot"
 )
@@ -48,10 +52,7 @@ func (h home) refresh(ctx context.Context, a sessionAgent, name, holder string) 
 	if err != nil {
 		return err
 	}
-	replicas, _, err := h.replicas()
-	if err != nil {
-		return err
-	}
+	var replicas []config.ReplicaConfig
 	var image string
 	if holder == "local" {
 		state, err := h.containers.State(ctx, containerName(name))
@@ -59,6 +60,12 @@ func (h home) refresh(ctx context.Context, a sessionAgent, name, holder string) 
 			return err
 		}
 		image = state.Image
+		if state.Status == "" {
+			return nil
+		}
+		if replicas, err = h.asMade(ctx, name); err != nil {
+			return err
+		}
 	} else {
 		replicas = move.HostReplicas(h.config.Replicas)
 	}
@@ -76,4 +83,54 @@ func (h home) refresh(ctx context.Context, a sessionAgent, name, holder string) 
 	settings := h.settings(name, d, image, false, replicas)
 	settings.Holder = holder
 	return a.Configure(ctx, settings)
+}
+
+// asMade is the replicas for the agent of a container that is here already.
+func (h home) asMade(ctx context.Context, name string) ([]config.ReplicaConfig, error) {
+	mounts, err := h.containers.Binds(ctx, containerName(name))
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range mounts {
+		// docker would make an empty folder of one that is not there, which may
+		// be a disk that is not attached.
+		if !strings.HasPrefix(m.Target, move.ReplicaTarget) {
+			continue
+		}
+		if _, err := os.Stat(m.Source); err != nil {
+			return nil, fmt.Errorf("the replica folder %s, which the container was made with, is not available: %w",
+				m.Source, err)
+		}
+	}
+	replicas, changed := move.ContainerReplicas(h.config.Replicas, mounts)
+	if changed {
+		fmt.Fprintln(h.errOut, move.ReplicasChanged)
+	}
+	return replicas, nil
+}
+
+// undoneDir is where moves note what a rollback could not get done.
+func (h home) undoneDir() string { return filepath.Join(h.dir, "undone") }
+
+// unfinished reports a rollback that is still to be finished, with the container
+// here as the session.
+func (h home) unfinished(ctx context.Context, name string) (bool, error) {
+	_, noted, err := move.ReadUndone(h.undoneDir(), name)
+	if err != nil || !noted {
+		return false, err
+	}
+	state, err := h.containers.State(ctx, containerName(name))
+	return err == nil && state.Status != "", err
+}
+
+// finish does what a rollback still owes; the session's lock must be held. The
+// command that called goes on whether or not it succeeds.
+func (h home) finish(ctx context.Context, name string) {
+	m := &move.Mover{
+		Runtime: h.containers, Provider: h.rentals, Leases: move.Stored{Store: h.store, Domain: h.domain},
+		Cfg: h.config, Log: h.errOut, UndoneDir: h.undoneDir(),
+	}
+	if err := m.Finish(ctx, name); err != nil {
+		fmt.Fprintln(h.errOut, "WARNING:", err)
+	}
 }

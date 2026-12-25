@@ -214,6 +214,10 @@ func (c *Client) WaitState(ctx context.Context, want string, timeout time.Durati
 			failed = err
 		}
 		if err := c.pause(ctx); err != nil {
+			// Called off: how the polls went says nothing about that.
+			if errors.Is(err, context.Canceled) {
+				return last, fmt.Errorf("interrupted while waiting for the agent to be %s: %w", want, err)
+			}
 			seen := "it never answered"
 			if last.State != "" {
 				seen = "it was " + last.State

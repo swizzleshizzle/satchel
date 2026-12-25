@@ -141,7 +141,7 @@ func runMove(ctx context.Context, h home, name string, o moveOptions) (err error
 		Agents: func(hostname string) move.AgentAPI { return agents(hostname) },
 		Leases: stored, Cfg: h.config, BinURL: h.binURL(), HomeCPU: homeCPU, Log: log,
 		Data: moveData{stored, h}, Home: moveHome{h},
-		SecretsDir: filepath.Join(h.dir, "secrets"), Image: o.image,
+		SecretsDir: filepath.Join(h.dir, "secrets"), UndoneDir: h.undoneDir(), Image: o.image,
 	}
 	if o.to == "local" {
 		return m.ToLocal(ctx, name)
