@@ -68,7 +68,9 @@ func runUp(ctx context.Context, h home, name string, takeOver bool) error {
 	case "running":
 		return fmt.Errorf("session %q is already running here", name)
 	case "paused":
-		return fmt.Errorf("the container %s is paused: resume it with `docker unpause %s`", containerName(name), containerName(name))
+		// A move pauses it while another copy starts, so resuming it is not
+		// advised.
+		return fmt.Errorf("the container %s is paused, which a move does while it runs, so it is left alone", containerName(name))
 	default:
 		return fmt.Errorf("the container %s is %s, so it is left alone", containerName(name), state.Status)
 	}
@@ -146,7 +148,7 @@ func (h home) upStopped(ctx context.Context, name string, d crypt.Domain, state 
 		var unfinished unfinishedRestore
 		if err != nil && !errors.As(err, &unfinished) {
 			err = fmt.Errorf("%w\nThe container was started but is not set up. It holds your work, so do not remove it: "+
-				"run `docker stop %s`, then `satchel up %s` again", err, container, name)
+				"run `%s stop %s`, then `satchel up %s` again", err, h.docker(), container, name)
 		}
 	}()
 	if err := h.rekey(ctx, container); err != nil {
@@ -197,8 +199,8 @@ type unfinishedRestore struct {
 func (e unfinishedRestore) Error() string {
 	container := containerName(e.name)
 	return fmt.Sprintf("a restore had been left unfinished in %s, so it cannot be used. Remove it with "+
-		"`DOCKER_HOST=%s %s rm -f %s`, then run `satchel up %s` again for the last snapshot",
-		container, e.h.config.DockerHost, e.h.config.DockerBin, container, e.name)
+		"`%s rm -f %s`, then run `satchel up %s` again for the last snapshot",
+		container, e.h.docker(), container, e.name)
 }
 
 // rekey gives a started agent a key, as the one it was made with is used up. It

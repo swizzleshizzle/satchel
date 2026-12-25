@@ -287,6 +287,30 @@ func TestNewSaysWhenItCannotCleanUp(t *testing.T) {
 	assert.ErrorContains(t, err, "satchel-demo")
 }
 
+// cancels stands in for Ctrl-C while the agent is waited for.
+type cancels struct {
+	*rig
+	cancel context.CancelFunc
+}
+
+func (c cancels) WaitState(ctx context.Context, _ string, _ time.Duration) (agent.Status, error) {
+	c.cancel()
+	return agent.Status{}, ctx.Err()
+}
+
+func TestNewCleansUpAfterCtrlC(t *testing.T) {
+	r := newRig(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	join := r.h.join
+	r.h.join = func(ctx context.Context) (func(string) sessionAgent, func() error, error) {
+		_, leave, err := join(ctx)
+		return func(string) sessionAgent { return cancels{r, cancel} }, leave, err
+	}
+	// The rig's Remove fails the test if it is given the cancelled context.
+	assert.ErrorIs(t, runNew(ctx, r.h, "demo", ""), context.Canceled)
+	assert.Equal(t, []string{"checkMounts", "join", "mint", "run", "remove", "leave"}, r.events)
+}
+
 // Another `new` got there between the look and the run: its container stays.
 func TestNewLeavesAContainerItDidNotMake(t *testing.T) {
 	r := newRig(t)
@@ -346,13 +370,14 @@ func TestUpWithNothingToUse(t *testing.T) {
 }
 
 func TestUpRefusesALiveContainer(t *testing.T) {
-	for status, says := range map[string]string{"running": "already running", "paused": "unpause", "restarting": "restarting"} {
+	for status, says := range map[string]string{"running": "already running", "paused": "a move", "restarting": "restarting"} {
 		r := newRig(t)
 		r.lease("local")
 		r.save("img")
 		r.state = runtime.State{Status: status, Image: "img"}
 		assert.ErrorContains(t, r.up(false), says)
 		assert.Empty(t, r.events)
+		assert.NotContains(t, r.up(false).Error(), "docker unpause", "that could make a second live copy")
 	}
 }
 
@@ -421,7 +446,7 @@ func TestUpNeverRemovesAStoppedContainer(t *testing.T) {
 		r.noSecrets(err)
 		// It is running now, which `up` would refuse.
 		if step != "start" {
-			assert.ErrorContains(t, err, "stop satchel-demo", step)
+			assert.ErrorContains(t, err, "DOCKER_HOST="+r.h.config.DockerHost+" "+r.h.config.DockerBin+" stop satchel-demo", step)
 		}
 	}
 }

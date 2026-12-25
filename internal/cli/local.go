@@ -134,6 +134,11 @@ func (h home) connect(ctx context.Context) (agents func(hostname string) session
 	}, nil
 }
 
+// docker is how the user is told to run it: the first one on PATH may be another.
+func (h home) docker() string {
+	return "DOCKER_HOST=" + h.config.DockerHost + " " + h.config.DockerBin
+}
+
 func containerName(session string) string { return "satchel-" + session }
 
 // replicas returns the replicas as an agent in a container here is to have
