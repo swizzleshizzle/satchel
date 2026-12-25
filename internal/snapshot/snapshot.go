@@ -170,9 +170,8 @@ func Save(ctx context.Context, st *store.Store, d crypt.Domain, m Manifest, idx 
 		return fmt.Errorf("save snapshot %s: %w", m.ID, err)
 	}
 	for _, e := range idx.Entries {
-		if len(e.Chunks) > maxFileChunks {
-			return fmt.Errorf("save snapshot %s: %w: %q has %d chunks, and %d is the most",
-				m.ID, ErrIndexTooLarge, e.Path, len(e.Chunks), maxFileChunks)
+		if err := checkFileChunks(e.Path, int64(len(e.Chunks))); err != nil {
+			return fmt.Errorf("save snapshot %s: %w", m.ID, err)
 		}
 	}
 	if _, err := checkEntries(idx.Entries); err != nil {
@@ -182,8 +181,8 @@ func Save(ctx context.Context, st *store.Store, d crypt.Domain, m Manifest, idx 
 	if err != nil {
 		return fmt.Errorf("save snapshot %s: encode index: %w", m.ID, err)
 	}
-	if int64(len(data)) > maxIndexBytes {
-		return fmt.Errorf("save snapshot %s: %w: it takes %d bytes, and %d is the most", m.ID, ErrIndexTooLarge, len(data), maxIndexBytes)
+	if err := checkIndexBytes(int64(len(data))); err != nil {
+		return fmt.Errorf("save snapshot %s: %w", m.ID, err)
 	}
 	if m.Index, _, err = st.PutBlob(ctx, d, bytes.NewReader(data)); err != nil {
 		return fmt.Errorf("save snapshot %s: index: %w", m.ID, err)
@@ -265,8 +264,10 @@ func latestID(ctx context.Context, st *store.Store, session string) (string, err
 
 // What Latest reads of an index at most, and so what Save stores: a rented host
 // can have stored any, and chunks can repeat, so what is stored says little of
-// what it would take to read. A file takes some 200 bytes here and another 67
-// for each chunk, of about 1 MiB. Variables so that tests can lower them.
+// what it would take to read. A small file takes some 220 bytes, so there can be
+// about 2.4 million of them, and each chunk 67. At twice the bytes, saving would
+// take more than half the memory that a container has by default. Variables so
+// that tests can lower them.
 var (
 	maxIndexBytes   int64 = 512 << 20
 	maxIndexEntries       = 4_000_000
@@ -370,11 +371,50 @@ func decodeIndex(r io.Reader) (Index, error) {
 	return idx, nil
 }
 
+// packAdvice ends the error for a list that is too long to save.
+const packAdvice = "delete or pack folders of many small files, then save again; nothing on this machine was lost"
+
 func checkIndexEntries(n int) error {
 	if n > maxIndexEntries {
-		return fmt.Errorf("%w: it has %d entries, and %d is the most", ErrIndexTooLarge, n, maxIndexEntries)
+		return fmt.Errorf("%w: it has %d entries, and %d is the most: %s", ErrIndexTooLarge, n, maxIndexEntries, packAdvice)
 	}
 	return nil
+}
+
+func checkIndexBytes(n int64) error {
+	if n > maxIndexBytes {
+		return fmt.Errorf("%w: it takes %d bytes or more, and %d is the most: %s", ErrIndexTooLarge, n, maxIndexBytes, packAdvice)
+	}
+	return nil
+}
+
+func checkFileChunks(p string, n int64) error {
+	if n > int64(maxFileChunks) {
+		return fmt.Errorf("%w: the file %q has %d chunks or more, and %d is the most: split or delete it, then save again; "+
+			"nothing on this machine was lost", ErrIndexTooLarge, p, n, maxFileChunks)
+	}
+	return nil
+}
+
+// checkIndexFits refuses, before anything is uploaded, entries without chunks yet
+// whose index is sure to be refused by Save.
+func checkIndexFits(entries []Entry) error {
+	if err := checkIndexEntries(len(entries)); err != nil {
+		return err
+	}
+	var least int64
+	for _, e := range entries {
+		chunks := (e.Size + chunker.MaxSize - 1) / chunker.MaxSize
+		if err := checkFileChunks(e.Path, chunks); err != nil {
+			return err
+		}
+		data, err := json.Marshal(e)
+		if err != nil {
+			return fmt.Errorf("encode index: %w", err)
+		}
+		least += int64(len(data)) + 1 + idJSON*chunks
+	}
+	return checkIndexBytes(least)
 }
 
 // errChanged marks an attempt during which a path vanished or changed type.
@@ -431,7 +471,7 @@ func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root stri
 		return Index{}, err
 	}
 	defer t.close()
-	if err := checkIndexEntries(len(entries)); err != nil {
+	if err := checkIndexFits(entries); err != nil {
 		return Index{}, err
 	}
 	if err := checkRoom(ctx, st, d, t, entries); err != nil {

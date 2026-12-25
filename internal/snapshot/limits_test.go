@@ -3,6 +3,8 @@ package snapshot
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -127,6 +129,53 @@ func TestCaptureRefusesTooManyFiles(t *testing.T) {
 	_, err := Capture(ctx, st, domain, root, base, nil, nil)
 	assert.ErrorIs(t, err, ErrIndexTooLarge)
 	assert.Zero(t, objects(t, r))
+}
+
+// A list that is too long is found out before hours of uploading, and what is
+// told helps.
+func TestCaptureRefusesTooLongAListBeforeUploading(t *testing.T) {
+	st, r := newStore(t)
+	root := newRoot(t)
+	base := scan(t, root)
+	for i := range 5 {
+		put(t, root, fmt.Sprintf("f%d", i), "x")
+	}
+	limitIndex(t, 300, 100)
+	_, err := Capture(ctx, st, domain, root, base, nil, nil)
+	require.ErrorIs(t, err, ErrIndexTooLarge)
+	assert.ErrorContains(t, err, "pack folders of many small files")
+	assert.ErrorContains(t, err, "nothing on this machine was lost")
+	assert.Zero(t, objects(t, r))
+}
+
+// Only the fewest chunks a file can have count: more is not certain yet.
+func TestCaptureCountsTheFewestChunks(t *testing.T) {
+	st, r := newStore(t)
+	root := newRoot(t)
+	base := scan(t, root)
+	put(t, root, "big", "")
+	require.NoError(t, os.Truncate(filepath.Join(root, "big"), 2*chunker.MaxSize+1)) // zeros make the largest chunks
+	was := maxFileChunks
+	t.Cleanup(func() { maxFileChunks = was })
+
+	maxFileChunks = 2
+	_, err := Capture(ctx, st, domain, root, base, nil, nil)
+	require.ErrorIs(t, err, ErrIndexTooLarge)
+	assert.ErrorContains(t, err, "/big")
+	assert.Zero(t, objects(t, r))
+
+	maxFileChunks = was
+	idx := capture(t, st, root, base)
+	require.Len(t, idx.Entries, 1)
+	data, err := json.Marshal(idx)
+	require.NoError(t, err)
+	least := int64(len(data)) - int64(len(idx.Entries[0].Chunks)-3)*idJSON - 40 // what goes around entries and chunks
+	limitIndex(t, least, 100)
+	_, err = Capture(ctx, st, domain, root, base, nil, nil)
+	assert.ErrorIs(t, err, ErrIndexTooLarge)
+	limitIndex(t, int64(len(data)), 100)
+	idx = capture(t, st, root, base)
+	save(t, st, "", idx)
 }
 
 func TestLatestRefusesWhatIsNoIndex(t *testing.T) {
