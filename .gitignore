@@ -1,0 +1,4 @@
+/satchel
+/.superpowers/
+*.test
+__pycache__/

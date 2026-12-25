@@ -1,0 +1,88 @@
+{
+ "offers": [
+  {
+   "id": 1001,
+   "gpu_name": "RTX 3090",
+   "num_gpus": 1,
+   "dph_total": 0.06888888888888889,
+   "hosting_type": 0,
+   "verification": "unverified",
+   "cuda_max_good": 13.3,
+   "compute_cap": 860,
+   "has_avx": 1,
+   "cpu_ram": 32225,
+   "disk_space": 282.5,
+   "rentable": true
+  },
+  {
+   "id": 1002,
+   "gpu_name": "RTX 3090",
+   "num_gpus": 1,
+   "dph_total": 0.10548148148148148,
+   "hosting_type": 0,
+   "verification": "deverified",
+   "cuda_max_good": 13.4,
+   "compute_cap": 860,
+   "has_avx": 1,
+   "cpu_ram": 32199,
+   "disk_space": 34.25,
+   "rentable": true
+  },
+  {
+   "id": 1003,
+   "gpu_name": "RTX 3090",
+   "num_gpus": 1,
+   "dph_total": 0.16962962962962963,
+   "hosting_type": 0,
+   "verification": "verified",
+   "cuda_max_good": 13.4,
+   "compute_cap": 860,
+   "has_avx": 1,
+   "cpu_ram": 36840,
+   "disk_space": 153.20714285714286,
+   "rentable": true
+  },
+  {
+   "id": 1004,
+   "gpu_name": "RTX 3090",
+   "num_gpus": 1,
+   "dph_total": 0.2710370370370371,
+   "hosting_type": 1,
+   "verification": "verified",
+   "cuda_max_good": 13.3,
+   "compute_cap": 860,
+   "has_avx": 1,
+   "cpu_ram": 32196,
+   "disk_space": 213.0,
+   "rentable": true
+  },
+  {
+   "id": 1005,
+   "gpu_name": "RTX 3090",
+   "num_gpus": 1,
+   "dph_total": 0.2710370370370371,
+   "hosting_type": 1,
+   "verification": "verified",
+   "cuda_max_good": 13.3,
+   "compute_cap": 860,
+   "has_avx": 1,
+   "cpu_ram": 32199,
+   "disk_space": 172.125,
+   "rentable": true
+  },
+  {
+   "id": 1006,
+   "gpu_name": "RTX 3090",
+   "num_gpus": 1,
+   "dph_total": 0.30077037037037035,
+   "hosting_type": 1,
+   "verification": "verified",
+   "cuda_max_good": 13.3,
+   "compute_cap": 860,
+   "has_avx": 1,
+   "cpu_ram": 32196,
+   "disk_space": 313.875,
+   "rentable": true
+  }
+ ]
+}

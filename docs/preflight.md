@@ -41,5 +41,26 @@ Tested from the home machine without printing any value. The keys file is readab
 
 - **R2:** list, write, read and delete all work, limited to the one bucket. The token **can delete objects**, so the only copy must never be in R2
 - **Tailscale:** the OAuth client can list devices and create temporary keys for `tag:satchel` and `tag:satchel-cli`. Both test keys were revoked
-- **Vast.ai:** search and reading instances work. Renting is not tested yet
+- **Vast.ai:** search and reading instances work. Renting works, see below
 - Vast's instance *list* moved to `GET /api/v1/instances/` (v0 returns 410). A *single* instance is still `GET /api/v0/instances/{id}/`; the v1 form returned 404 for an unknown ID where v0 returned 200, so check the body, not only the status
+
+## Renting a machine
+
+Tested 2026-12-24 with a verified datacenter RTX 3090 at $0.28 per hour, destroyed straight after.
+
+- **Create is `PUT /api/v0/asks/{id}/`** and returns `new_contract`. With no `runtype`, Vast uses `ssh`, and `onstart` runs
+- **Fast start:** 25 seconds to `running` and 34 to the script's first report. That host may already have had the image, so others can take longer
+- **`env` works as a string of Docker flags.** A single-quoted signed URL full of `&` and `%` arrived unchanged, and downloaded from R2
+- `onstart` is limited to 4,048 characters, per Vast's docs
+- The container runs as root with `curl` available, but **has no `/dev/net/tun`**, so Tailscale has to run in userspace mode, which `tsnet` does
+- PID 1 is Vast's own launcher, so satchel's agent is not PID 1 there. At home it is
+- `actual_status` goes from empty to `loading` to `running`
+- Destroy took effect at once: the machine was gone from the list on the next request
+
+## Stop and resume with real training
+
+Tested 2026-12-24 on the home GPU with a small PyTorch project: 800 updates, a checkpoint every 50.
+
+- One run was stopped with `SIGTERM` at update 351, its files copied to a new folder, and continued in a new container
+- **All 800 losses and the final weights were identical** to an uninterrupted run. Two uninterrupted runs were identical too
+- This was one GPU. A different GPU model probably won't match exactly
