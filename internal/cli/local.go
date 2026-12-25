@@ -1,0 +1,225 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"satchel/internal/agent"
+	"satchel/internal/config"
+	"satchel/internal/crypt"
+	"satchel/internal/job"
+	"satchel/internal/mesh"
+	"satchel/internal/runtime"
+	"satchel/internal/store"
+)
+
+// What the commands for sessions on this machine share.
+
+const (
+	// replicaTarget is where the container has this machine's local replicas. It
+	// is below a folder that snapshots leave out.
+	replicaTarget = "/opt/satchel/replica-"
+
+	agentKeyLifetime = 30 * time.Minute
+	// idleWait is long: at its first start an agent records the whole base image
+	// before it joins the tailnet.
+	idleWait    = 15 * time.Minute
+	restoreWait = 2 * time.Hour
+	// checkWait is for an agent that has just answered.
+	checkWait   = time.Minute
+	cleanupWait = 2 * time.Minute
+)
+
+type containers interface {
+	runtime.Runtime
+	CheckMounts(ctx context.Context, binPath, image string) error
+}
+
+type sessionAgent interface {
+	Configure(ctx context.Context, s agent.Settings) error
+	Restore(ctx context.Context) error
+	Snapshot(ctx context.Context) error
+	WaitState(ctx context.Context, want string, timeout time.Duration) (agent.Status, error)
+	StartJob(ctx context.Context, spec job.Spec) error
+	ResumeJob(ctx context.Context) error
+	StopJob(ctx context.Context) (wasRunning bool, err error)
+}
+
+// home is this machine as the commands use it.
+type home struct {
+	config     config.Config
+	store      *store.Store
+	domain     func(name string) (crypt.Domain, error)
+	containers containers
+	bin        string // the satchel binary the containers run
+	// join puts the CLI in the tailnet until leave is called.
+	join func(ctx context.Context) (agents func(hostname string) sessionAgent, leave func() error, err error)
+	mint func(ctx context.Context) (string, error) // a key for a session's agent
+
+	retryEvery, retryFor time.Duration // how a new key is offered to a started agent
+	out, errOut          io.Writer
+}
+
+func loadHome(cmd *cobra.Command) (home, error) {
+	e, err := loadEnv()
+	if err != nil {
+		return home{}, err
+	}
+	bin, err := os.Executable()
+	if err != nil {
+		return home{}, fmt.Errorf("find the satchel binary: %w", err)
+	}
+	api := mesh.NewAPI(cmd.Context(), e.config.Tailscale)
+	return home{
+		config:     e.config,
+		store:      e.store,
+		domain:     e.domain,
+		containers: runtime.NewDocker(runtime.Exec(e.config.DockerBin, e.config.DockerHost)),
+		bin:        bin,
+		join: func(ctx context.Context) (func(string) sessionAgent, func() error, error) {
+			n, err := startCLINode(ctx, api.MintKey, mesh.Start)
+			if err != nil {
+				return nil, nil, err
+			}
+			return func(hostname string) sessionAgent { return n.Agent(hostname) }, n.Close, nil
+		},
+		mint: func(ctx context.Context) (string, error) {
+			return api.MintKey(ctx, []string{"tag:satchel"}, agentKeyLifetime)
+		},
+		retryEvery: 2 * time.Second,
+		retryFor:   time.Minute,
+		out:        cmd.OutOrStdout(),
+		errOut:     cmd.ErrOrStderr(),
+	}, nil
+}
+
+// onHome makes a command's RunE. Ctrl-C and a lost terminal end the context
+// rather than the process, so that what was started is cleared away.
+func onHome(what string, run func(cmd *cobra.Command, h home, args []string) error) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		defer stop()
+		cmd.SetContext(ctx)
+		h, err := loadHome(cmd)
+		if err == nil {
+			err = run(cmd, h, args)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", what, err)
+		}
+		return nil
+	}
+}
+
+// connect joins the tailnet; done leaves it.
+func (h home) connect(ctx context.Context) (agents func(hostname string) sessionAgent, done func(), err error) {
+	agents, leave, err := h.join(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return agents, func() {
+		if err := leave(); err != nil {
+			fmt.Fprintln(h.errOut, "satchel:", err)
+		}
+	}, nil
+}
+
+func containerName(session string) string { return "satchel-" + session }
+
+// replicas returns the replicas as an agent in a container here is to have
+// them, and the folders that have to be mounted for that.
+func (h home) replicas() ([]config.ReplicaConfig, []runtime.Mount, error) {
+	var sent []config.ReplicaConfig
+	var mounts []runtime.Mount
+	for _, r := range h.config.Replicas {
+		if r.Kind == "local" {
+			// docker would make an empty folder of one that is not there, which
+			// may be a disk that is not attached, and would take a relative path
+			// for the name of a volume.
+			info, err := os.Stat(r.Path)
+			switch {
+			case err != nil:
+				return nil, nil, fmt.Errorf("replica %q: folder is not available: %w", r.Name, err)
+			case !info.IsDir() || !filepath.IsAbs(r.Path) || strings.Contains(r.Path, ":"):
+				return nil, nil, fmt.Errorf("replica %q: %q must be a folder, with an absolute path without a colon", r.Name, r.Path)
+			}
+			target := fmt.Sprintf("%s%d", replicaTarget, len(mounts))
+			mounts = append(mounts, runtime.Mount{Source: r.Path, Target: target})
+			r.Path = target
+		}
+		sent = append(sent, r)
+	}
+	return sent, mounts, nil
+}
+
+// checkBinary makes sure that there is a file to mount.
+func (h home) checkBinary() error {
+	info, err := os.Stat(h.bin)
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("not a file")
+	}
+	if err != nil {
+		return fmt.Errorf("the satchel binary %s: %w", h.bin, err)
+	}
+	return nil
+}
+
+func (h home) settings(name string, d crypt.Domain, image string, newSession bool, replicas []config.ReplicaConfig) agent.Settings {
+	return agent.Settings{
+		Session: name, Domain: d, ChunkerPol: h.config.ChunkerPol, Replicas: replicas,
+		BaseImage: image, AllowedLogins: h.config.AllowedLogins, NewSession: newSession,
+		ForwardPorts: h.config.ForwardPorts,
+	}
+}
+
+// create runs a container for a session that has none, has setUp make it ready,
+// and removes it again if either fails.
+func (h home) create(ctx context.Context, name, image string, mounts []runtime.Mount, setUp func() error) error {
+	key, err := h.mint(ctx)
+	if err != nil {
+		return err
+	}
+	err = h.containers.Run(ctx, runtime.ContainerSpec{
+		Name: containerName(name), Hostname: containerName(name), Image: image,
+		Env:     map[string]string{"SATCHEL_SESSION": name, "TS_AUTHKEY": key},
+		BinPath: h.bin, Mounts: mounts, GPUs: true,
+		MemoryGB: h.config.MemoryGB, ShmGB: h.config.ShmGB,
+	})
+	// Somebody else's: it must stay.
+	if errors.Is(err, runtime.ErrNameTaken) {
+		return err
+	}
+	if err == nil {
+		err = setUp()
+	}
+	if err != nil {
+		return h.removeCreated(ctx, containerName(name), err)
+	}
+	return nil
+}
+
+// removeCreated removes a container this command made, and says how that went.
+func (h home) removeCreated(ctx context.Context, container string, cause error) error {
+	// cause may be that ctx has ended.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupWait)
+	defer cancel()
+	// docker may have failed before it made one.
+	state, err := h.containers.State(ctx, container)
+	if err == nil && state == (runtime.State{}) {
+		return cause
+	}
+	if err := h.containers.Remove(ctx, container); err != nil {
+		return errors.Join(cause, fmt.Errorf("the container %s that was started could not be removed, so remove it yourself: %w", container, err))
+	}
+	return fmt.Errorf("%w (the container %s that was started has been removed)", cause, container)
+}

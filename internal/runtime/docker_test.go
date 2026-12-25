@@ -1,0 +1,198 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+var ctx = context.Background()
+
+const testKey = "tskey-auth-SECRET"
+
+// recorder is a fake docker that keeps what it was asked and gives one answer.
+type recorder struct {
+	calls []Command
+	out   string
+	err   error
+}
+
+func (r *recorder) exec(_ context.Context, c Command) ([]byte, error) {
+	r.calls = append(r.calls, c)
+	return []byte(r.out), r.err
+}
+
+func spec() ContainerSpec {
+	return ContainerSpec{
+		Name: "satchel-demo", Hostname: "satchel-demo", Image: "img:1",
+		Env:     map[string]string{"TS_AUTHKEY": testKey, "SATCHEL_SESSION": "demo"},
+		BinPath: "/home/u/satchel",
+		Mounts:  []Mount{{Source: "/home/u/replica", Target: "/opt/satchel/replica-0"}},
+		GPUs:    true, MemoryGB: 8, ShmGB: 2,
+	}
+}
+
+func TestRunArgs(t *testing.T) {
+	r := &recorder{}
+	require.NoError(t, NewDocker(r.exec).Run(ctx, spec()))
+	require.Len(t, r.calls, 1)
+	assert.Equal(t, []string{
+		"run", "-d", "--init", "--name", "satchel-demo", "--gpus", "all",
+		"--memory", "8g", "--shm-size", "2g", "--stop-timeout", "660",
+		"-v", "/home/u/satchel:/opt/satchel/satchel:ro",
+		"-v", "/home/u/replica:/opt/satchel/replica-0",
+		"-e", "SATCHEL_HOSTNAME", "-e", "SATCHEL_SESSION", "-e", "TS_AUTHKEY",
+		"img:1", "/opt/satchel/satchel", "agent", "serve",
+	}, r.calls[0].Args)
+	assert.Equal(t, []string{"SATCHEL_HOSTNAME=satchel-demo", "SATCHEL_SESSION=demo", "TS_AUTHKEY=" + testKey}, r.calls[0].Env)
+}
+
+func TestRunErrorsHoldNoSecret(t *testing.T) {
+	r := &recorder{err: errors.New("exit status 125: bad value " + testKey)}
+	err := NewDocker(r.exec).Run(ctx, spec())
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), testKey)
+	assert.Contains(t, err.Error(), "bad value")
+}
+
+func TestRunNameTaken(t *testing.T) {
+	r := &recorder{err: errors.New(`exit status 125: Conflict. The container name "/satchel-demo" is already in use by container "abc"`)}
+	assert.ErrorIs(t, NewDocker(r.exec).Run(ctx, spec()), ErrNameTaken)
+}
+
+func TestRekeyPutsKeyOnStdin(t *testing.T) {
+	r := &recorder{}
+	require.NoError(t, NewDocker(r.exec).Rekey(ctx, "satchel-demo", testKey))
+	assert.Equal(t, []string{"exec", "-i", "satchel-demo", "/opt/satchel/satchel", "agent", "rekey"}, r.calls[0].Args)
+	assert.Equal(t, testKey, string(r.calls[0].Stdin))
+
+	r.err = errors.New("exit status 1: rejected " + testKey)
+	err := NewDocker(r.exec).Rekey(ctx, "satchel-demo", testKey)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), testKey)
+}
+
+func TestPauseUnpauseRemoveStart(t *testing.T) {
+	r := &recorder{}
+	d := NewDocker(r.exec)
+	require.NoError(t, d.Pause(ctx, "satchel-demo"))
+	require.NoError(t, d.Unpause(ctx, "satchel-demo"))
+	require.NoError(t, d.Remove(ctx, "satchel-demo"))
+	require.NoError(t, d.Start(ctx, "satchel-demo"))
+	var got []string
+	for _, c := range r.calls {
+		got = append(got, strings.Join(c.Args, " "))
+	}
+	assert.Equal(t, []string{"pause satchel-demo", "unpause satchel-demo", "rm -f satchel-demo", "start satchel-demo"}, got)
+}
+
+func TestRefusesForeignContainers(t *testing.T) {
+	r := &recorder{}
+	d := NewDocker(r.exec)
+	_, _, readErr := d.ReadFile(ctx, "postgres", "/etc/passwd")
+	_, stateErr := d.State(ctx, "postgres")
+	foreign := spec()
+	foreign.Name = "postgres"
+	for what, err := range map[string]error{
+		"pause": d.Pause(ctx, "postgres"), "unpause": d.Unpause(ctx, "postgres"),
+		"remove": d.Remove(ctx, "postgres"), "start": d.Start(ctx, "postgres"),
+		"rekey": d.Rekey(ctx, "postgres", testKey), "run": d.Run(ctx, foreign),
+		"read": readErr, "state": stateErr,
+	} {
+		assert.ErrorIs(t, err, ErrNotOurs, what)
+	}
+	assert.Empty(t, r.calls)
+}
+
+func TestReadFile(t *testing.T) {
+	r := &recorder{out: "a\x00b\n"}
+	data, found, err := NewDocker(r.exec).ReadFile(ctx, "satchel-demo", "/root/x")
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, "a\x00b\n", string(data))
+	assert.Equal(t, []string{"exec", "satchel-demo", "cat", "/root/x"}, r.calls[0].Args)
+}
+
+func TestReadFileMissing(t *testing.T) {
+	r := &recorder{err: errors.New("exit status 1: cat: /root/x: No such file or directory")}
+	data, found, err := NewDocker(r.exec).ReadFile(ctx, "satchel-demo", "/root/x")
+	require.NoError(t, err)
+	assert.False(t, found)
+	assert.Nil(t, data)
+
+	// Anything else is not a missing file: a secret would be silently left behind.
+	r.err = errors.New("exit status 1: Error response from daemon: container abc is not running")
+	_, _, err = NewDocker(r.exec).ReadFile(ctx, "satchel-demo", "/root/x")
+	assert.Error(t, err)
+}
+
+func TestState(t *testing.T) {
+	r := &recorder{out: "exited img:2\n"}
+	s, err := NewDocker(r.exec).State(ctx, "satchel-demo")
+	require.NoError(t, err)
+	assert.Equal(t, State{Status: "exited", Image: "img:2"}, s)
+	assert.Equal(t, []string{"inspect", "--type", "container", "--format", "{{.State.Status}} {{.Config.Image}}", "satchel-demo"}, r.calls[0].Args)
+
+	for _, msg := range []string{"Error: No such container: satchel-demo", "error: no such object: satchel-demo"} {
+		r.err = errors.New("exit status 1: " + msg)
+		s, err = NewDocker(r.exec).State(ctx, "satchel-demo")
+		require.NoError(t, err)
+		assert.Equal(t, State{}, s)
+	}
+
+	r.err = errors.New("exit status 1: Cannot connect to the Docker daemon")
+	_, err = NewDocker(r.exec).State(ctx, "satchel-demo")
+	assert.Error(t, err, "unknown is not absent")
+}
+
+func TestCheckMounts(t *testing.T) {
+	r := &recorder{out: "mounted\n"}
+	require.NoError(t, NewDocker(r.exec).CheckMounts(ctx, "/home/u/satchel", "img:1"))
+	args := r.calls[0].Args
+	assert.Equal(t, []string{"run", "--rm", "-v", "/home/u/satchel:/opt/satchel/satchel:ro", "img:1"}, args[:5])
+	assert.Contains(t, args[len(args)-1], "/opt/satchel/satchel")
+}
+
+func TestCheckMountsReportsEmptyMount(t *testing.T) {
+	r := &recorder{out: "missing\n"}
+	err := NewDocker(r.exec).CheckMounts(ctx, "/home/u/satchel", "img:1")
+	assert.ErrorIs(t, err, ErrMountsBroken)
+	assert.Contains(t, err.Error(), "docker_bin")
+
+	r = &recorder{err: errors.New("exit status 125: pull access denied")}
+	err = NewDocker(r.exec).CheckMounts(ctx, "/home/u/satchel", "img:1")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrMountsBroken)
+}
+
+// The real exec, against a script that stands in for docker.
+func TestExec(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "docker")
+	script := "#!/bin/sh\nif [ \"$1\" = fail ]; then echo boom >&2; exit 3; fi\n" +
+		"echo \"$*|$DOCKER_HOST|${DOCKER_CONTEXT-unset}|$TS_AUTHKEY|$(cat)\"\n"
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o700))
+	t.Setenv("DOCKER_HOST", "tcp://elsewhere")
+	t.Setenv("DOCKER_CONTEXT", "elsewhere")
+	run := Exec(bin, "unix:///x.sock")
+
+	out, err := run(ctx, Command{Args: []string{"a", "b"}, Env: []string{"TS_AUTHKEY=k"}, Stdin: []byte("in")})
+	require.NoError(t, err)
+	assert.Equal(t, "a b|unix:///x.sock|unset|k|in\n", string(out))
+
+	_, err = run(ctx, Command{Args: []string{"fail"}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exit status 3")
+	assert.Contains(t, err.Error(), "boom")
+
+	// Never whatever is first on PATH, nor whatever daemon is the default.
+	_, err = Exec("docker", "unix:///x.sock")(ctx, Command{})
+	assert.ErrorContains(t, err, "docker_bin")
+	_, err = Exec(bin, "")(ctx, Command{})
+	assert.ErrorContains(t, err, "docker_host")
+}

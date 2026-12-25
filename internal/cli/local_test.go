@@ -1,0 +1,530 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/restic/chunker"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"satchel/internal/agent"
+	"satchel/internal/backend"
+	"satchel/internal/config"
+	"satchel/internal/crypt"
+	"satchel/internal/job"
+	"satchel/internal/runtime"
+	"satchel/internal/session"
+	"satchel/internal/snapshot"
+	"satchel/internal/store"
+)
+
+const (
+	mintedKey = "tskey-auth-MINTED"
+	s3Secret  = "s3-SECRET"
+)
+
+// unlistable is a replica that can be told to fail at listing.
+type unlistable struct {
+	backend.Backend
+	err *error
+}
+
+func (u unlistable) List(ctx context.Context, prefix string) ([]string, error) {
+	if *u.err != nil && strings.HasPrefix(prefix, "snapshots/") {
+		return nil, *u.err
+	}
+	return u.Backend.List(ctx, prefix)
+}
+
+// rig is a home machine with everything outside it faked.
+type rig struct {
+	t           *testing.T
+	h           home
+	out, errOut bytes.Buffer
+	events      []string
+	listErr     error
+
+	state    runtime.State
+	specs    []runtime.ContainerSpec
+	fail     map[string]error // by event
+	rekeys   int              // how many Rekeys fail first
+	keys     []string
+	settings []agent.Settings
+	status   agent.Status
+	jobs     []job.Spec
+}
+
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	r := &rig{t: t, fail: map[string]error{}}
+	replica, bin := t.TempDir(), t.TempDir()+"/satchel"
+	require.NoError(t, os.WriteFile(bin, []byte("x"), 0o700))
+	c := config.Default()
+	c.Replicas = []config.ReplicaConfig{
+		{Name: "local", Kind: "local", Path: replica},
+		{Name: "r2", Kind: "s3", Bucket: "b", SecretKey: s3Secret, LimitGB: 9},
+	}
+	c.AllowedLogins, c.ChunkerPol = []string{"you@example.com"}, 0x3DA3358B4DC173
+	st := store.New([]backend.Backend{unlistable{backend.NewLocal("local", replica), &r.listErr}},
+		nil, chunker.Pol(c.ChunkerPol))
+	r.h = home{
+		config: c, store: st, containers: r, bin: bin,
+		domain: func(name string) (crypt.Domain, error) {
+			return crypt.SessionDomain(crypt.Key{1}, name), session.ValidName(name)
+		},
+		join: func(context.Context) (func(string) sessionAgent, func() error, error) {
+			if err := r.event("join"); err != nil {
+				return nil, nil, err
+			}
+			return func(hostname string) sessionAgent {
+				assert.Equal(t, "satchel-demo", hostname)
+				return r
+			}, func() error { return r.event("leave") }, nil
+		},
+		mint:       func(context.Context) (string, error) { return mintedKey, r.event("mint") },
+		retryEvery: time.Millisecond, retryFor: time.Second,
+		out: &r.out, errOut: &r.errOut,
+	}
+	return r
+}
+
+func (r *rig) event(name string) error {
+	r.events = append(r.events, name)
+	return r.fail[name]
+}
+
+func (r *rig) Run(_ context.Context, s runtime.ContainerSpec) error {
+	r.specs = append(r.specs, s)
+	err := r.event("run")
+	if err == nil {
+		r.state = runtime.State{Status: "running", Image: s.Image}
+	}
+	return err
+}
+func (r *rig) Start(context.Context, string) error                  { return r.event("start") }
+func (r *rig) State(context.Context, string) (runtime.State, error) { return r.state, r.fail["state"] }
+func (r *rig) Pause(context.Context, string) error                  { return r.event("pause") }
+func (r *rig) Unpause(context.Context, string) error                { return r.event("unpause") }
+func (r *rig) Remove(ctx context.Context, _ string) error {
+	assert.NoError(r.t, ctx.Err(), "clean-up must run after a Ctrl-C too")
+	r.state = runtime.State{}
+	return r.event("remove")
+}
+func (r *rig) ReadFile(context.Context, string, string) ([]byte, bool, error) { return nil, false, nil }
+func (r *rig) Rekey(_ context.Context, _, key string) error {
+	r.keys = append(r.keys, key)
+	r.events = append(r.events, "rekey")
+	if len(r.keys) <= r.rekeys {
+		return errors.New("no socket yet")
+	}
+	return r.fail["rekey"]
+}
+func (r *rig) CheckMounts(context.Context, string, string) error { return r.event("checkMounts") }
+
+func (r *rig) Configure(_ context.Context, s agent.Settings) error {
+	r.settings = append(r.settings, s)
+	return r.event("configure")
+}
+func (r *rig) Restore(context.Context) error  { return r.event("restore") }
+func (r *rig) Snapshot(context.Context) error { return r.event("snapshot") }
+func (r *rig) WaitState(_ context.Context, want string, _ time.Duration) (agent.Status, error) {
+	return r.status, r.event("wait " + want)
+}
+func (r *rig) StartJob(_ context.Context, s job.Spec) error {
+	r.jobs = append(r.jobs, s)
+	return r.event("startJob")
+}
+func (r *rig) ResumeJob(context.Context) error { return r.event("resumeJob") }
+func (r *rig) StopJob(context.Context) (bool, error) {
+	return r.status.Job.State == "running", r.event("stopJob")
+}
+
+func (r *rig) lease(holder string) {
+	r.t.Helper()
+	d, err := r.h.domain("demo")
+	require.NoError(r.t, err)
+	require.NoError(r.t, session.SetLease(context.Background(), r.h.store, d, session.Lease{Session: "demo", Holder: holder}, ""))
+}
+
+func (r *rig) holder() string {
+	d, err := r.h.domain("demo")
+	require.NoError(r.t, err)
+	l, err := session.GetLease(context.Background(), r.h.store, d, "demo")
+	if errors.Is(err, backend.ErrNotFound) {
+		return ""
+	}
+	require.NoError(r.t, err)
+	return l.Holder
+}
+
+func (r *rig) save(image string) string {
+	r.t.Helper()
+	d, err := r.h.domain("demo")
+	require.NoError(r.t, err)
+	m := snapshot.Manifest{ID: snapshot.NewID(time.Now(), ""), Session: "demo", BaseImage: image}
+	require.NoError(r.t, snapshot.Save(context.Background(), r.h.store, d, m, snapshot.Index{}))
+	return m.ID
+}
+
+func (r *rig) newSession() error { return runNew(context.Background(), r.h, "demo", "") }
+func (r *rig) up(takeOver bool) error {
+	return runUp(context.Background(), r.h, "demo", takeOver)
+}
+
+// noSecrets checks everything that was shown for the keys.
+func (r *rig) noSecrets(err error) {
+	text := r.out.String() + r.errOut.String() + fmt.Sprint(err)
+	assert.NotContains(r.t, text, mintedKey)
+	assert.NotContains(r.t, text, s3Secret)
+}
+
+func TestNew(t *testing.T) {
+	r := newRig(t)
+	require.NoError(t, r.newSession())
+	assert.Equal(t, []string{"checkMounts", "join", "mint", "run", "wait idle", "configure", "leave"}, r.events)
+	assert.Equal(t, "local", r.holder())
+	assert.Contains(t, r.out.String(), "Ready: ssh root@satchel-demo")
+
+	spec, image := r.specs[0], r.h.config.BaseImage
+	assert.Equal(t, "satchel-demo", spec.Name)
+	assert.Equal(t, "satchel-demo", spec.Hostname)
+	assert.Equal(t, image, spec.Image)
+	assert.Equal(t, map[string]string{"SATCHEL_SESSION": "demo", "TS_AUTHKEY": mintedKey}, spec.Env)
+	assert.True(t, spec.GPUs)
+	assert.Equal(t, [2]int{8, 2}, [2]int{spec.MemoryGB, spec.ShmGB})
+	assert.Equal(t, r.h.bin, spec.BinPath)
+	replica := r.h.config.Replicas[0].Path
+	assert.Equal(t, []runtime.Mount{{Source: replica, Target: "/opt/satchel/replica-0"}}, spec.Mounts)
+
+	s := r.settings[0]
+	assert.True(t, s.NewSession)
+	assert.Equal(t, "demo", s.Session)
+	assert.Equal(t, image, s.BaseImage)
+	assert.Equal(t, r.h.config.ForwardPorts, s.ForwardPorts)
+	assert.Equal(t, r.h.config.AllowedLogins, s.AllowedLogins)
+	d, err := r.h.domain("demo")
+	require.NoError(t, err)
+	assert.Equal(t, d, s.Domain)
+	require.Len(t, s.Replicas, 2)
+	assert.Equal(t, "/opt/satchel/replica-0", s.Replicas[0].Path)
+	assert.Equal(t, s3Secret, s.Replicas[1].SecretKey)
+	assert.Equal(t, replica, r.h.config.Replicas[0].Path, "the config itself is not rewritten")
+	r.noSecrets(nil)
+}
+
+func TestNewRefuses(t *testing.T) {
+	for what, c := range map[string]struct {
+		prepare func(*rig)
+		says    string
+	}{
+		"saved before":     {func(r *rig) { r.save("img") }, "satchel up demo"},
+		"listing fails":    {func(r *rig) { r.listErr = errors.New("unreachable") }, "unreachable"},
+		"leased elsewhere": {func(r *rig) { r.lease("vast:7") }, "vast:7"},
+		"running":          {func(r *rig) { r.state.Status = "running" }, "already"},
+		"stopped":          {func(r *rig) { r.state.Status = "exited" }, "satchel up demo"},
+		"state unknown":    {func(r *rig) { r.fail["state"] = errors.New("daemon down") }, "daemon down"},
+		"broken mounts":    {func(r *rig) { r.fail["checkMounts"] = runtime.ErrMountsBroken }, "empty"},
+		"no replica folder": {func(r *rig) {
+			r.h.config.Replicas[0].Path += "/missing"
+		}, "local"},
+		"no binary": {func(r *rig) { r.h.bin += ".missing" }, "satchel.missing"},
+	} {
+		t.Run(what, func(t *testing.T) {
+			r := newRig(t)
+			c.prepare(r)
+			err := r.newSession()
+			assert.ErrorContains(t, err, c.says)
+			assert.NotContains(t, r.events, "run")
+			assert.NotContains(t, r.events, "remove")
+			assert.NotContains(t, r.events, "mint")
+		})
+	}
+	assert.Error(t, runNew(context.Background(), newRig(t).h, "Bad Name", ""))
+}
+
+func TestNewCleansUpAndCanBeRunAgain(t *testing.T) {
+	for _, step := range []string{"run", "wait idle", "configure"} {
+		t.Run(step, func(t *testing.T) {
+			r := newRig(t)
+			r.fail[step] = errors.New("boom")
+			// docker can leave a container behind when it cannot start it.
+			if step == "run" {
+				r.h.containers = createsAndFails{r}
+			}
+			err := r.newSession()
+			assert.ErrorContains(t, err, "boom")
+			assert.Contains(t, r.events, "remove")
+			r.noSecrets(err)
+
+			r.fail, r.events, r.h.containers = map[string]error{}, nil, r
+			require.NoError(t, r.newSession())
+		})
+	}
+}
+
+type createsAndFails struct{ *rig }
+
+func (c createsAndFails) Run(ctx context.Context, s runtime.ContainerSpec) error {
+	err := c.rig.Run(ctx, s)
+	c.rig.state.Status = "created"
+	return err
+}
+
+func TestNewSaysWhenItCannotCleanUp(t *testing.T) {
+	r := newRig(t)
+	r.fail["configure"], r.fail["remove"] = errors.New("boom"), errors.New("stuck")
+	err := r.newSession()
+	assert.ErrorContains(t, err, "boom")
+	assert.ErrorContains(t, err, "stuck")
+	assert.ErrorContains(t, err, "satchel-demo")
+}
+
+// Another `new` got there between the look and the run: its container stays.
+func TestNewLeavesAContainerItDidNotMake(t *testing.T) {
+	r := newRig(t)
+	r.fail["run"] = runtime.ErrNameTaken
+	assert.ErrorIs(t, r.newSession(), runtime.ErrNameTaken)
+	assert.NotContains(t, r.events, "remove")
+}
+
+func TestUpRestoresIntoAFreshContainer(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	id := r.save("img:made-with")
+	require.NoError(t, r.up(false))
+	assert.Equal(t, []string{"checkMounts", "join", "mint", "run", "wait idle", "configure", "restore", "wait ready", "leave"}, r.events)
+	assert.Equal(t, "img:made-with", r.specs[0].Image)
+	assert.Equal(t, "img:made-with", r.settings[0].BaseImage)
+	assert.False(t, r.settings[0].NewSession)
+	assert.Contains(t, r.out.String(), "Restored snapshot "+id)
+}
+
+func TestUpRemovesItsContainerIfTheRestoreFails(t *testing.T) {
+	for _, step := range []string{"restore", "wait ready"} {
+		r := newRig(t)
+		r.lease("local")
+		r.save("img")
+		r.fail[step] = errors.New("boom")
+		err := r.up(false)
+		assert.ErrorContains(t, err, "boom")
+		assert.ErrorContains(t, err, "removed")
+		assert.Contains(t, r.events, "remove")
+		r.noSecrets(err)
+	}
+}
+
+func TestUpLease(t *testing.T) {
+	r := newRig(t)
+	r.lease("vast:7")
+	r.save("img")
+	assert.ErrorContains(t, r.up(false), "vast:7")
+	assert.ErrorContains(t, r.up(true), "vast:7", "--take-over only fills a missing lease")
+	assert.Empty(t, r.events)
+
+	r = newRig(t)
+	r.save("img")
+	assert.ErrorContains(t, r.up(false), "--take-over")
+	assert.Empty(t, r.events)
+	assert.Empty(t, r.holder())
+	require.NoError(t, r.up(true))
+	assert.Equal(t, "local", r.holder())
+}
+
+func TestUpWithNothingToUse(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	assert.ErrorContains(t, r.up(false), "satchel new demo")
+	assert.Empty(t, r.events)
+}
+
+func TestUpRefusesALiveContainer(t *testing.T) {
+	for status, says := range map[string]string{"running": "already running", "paused": "unpause", "restarting": "restarting"} {
+		r := newRig(t)
+		r.lease("local")
+		r.save("img")
+		r.state = runtime.State{Status: status, Image: "img"}
+		assert.ErrorContains(t, r.up(false), says)
+		assert.Empty(t, r.events)
+	}
+}
+
+func stopped(t *testing.T) *rig {
+	r := newRig(t)
+	r.lease("local")
+	r.state = runtime.State{Status: "exited", Image: "img:container"}
+	return r
+}
+
+func TestUpStartsAStoppedContainer(t *testing.T) {
+	r := stopped(t)
+	r.save("img:snapshot")
+	r.rekeys = 2
+	require.NoError(t, r.up(false))
+	assert.Equal(t, []string{"join", "start", "mint", "rekey", "mint", "rekey", "mint", "rekey",
+		"wait idle", "configure", "wait idle", "leave"}, r.events)
+	assert.Equal(t, []string{mintedKey, mintedKey, mintedKey}, r.keys)
+	// What the container was made from, whatever was saved or is configured.
+	assert.Equal(t, "img:container", r.settings[0].BaseImage)
+	assert.False(t, r.settings[0].NewSession)
+	assert.Contains(t, r.out.String(), "Started")
+	assert.Contains(t, r.out.String(), "nothing was restored")
+}
+
+func TestUpNewSessionOnlyWhenThereSurelyIsNoSnapshot(t *testing.T) {
+	r := stopped(t)
+	require.NoError(t, r.up(false))
+	assert.True(t, r.settings[0].NewSession)
+
+	r = stopped(t)
+	r.listErr = errors.New("unreachable")
+	require.NoError(t, r.up(false))
+	assert.False(t, r.settings[0].NewSession)
+	assert.Contains(t, r.errOut.String(), "unreachable")
+
+	// Refused by the agent as never restored: the work must not be removed.
+	r = stopped(t)
+	r.listErr = errors.New("unreachable")
+	r.status.NeedsRestore = true
+	err := r.up(false)
+	assert.ErrorContains(t, err, "do not remove")
+	assert.NotContains(t, r.events, "remove")
+}
+
+func TestUpSaysThatARestoreWasUnfinished(t *testing.T) {
+	r := stopped(t)
+	r.save("img")
+	r.status.NeedsRestore = true
+	err := r.up(false)
+	assert.ErrorContains(t, err, "unfinished")
+	assert.ErrorContains(t, err, "rm -f satchel-demo")
+	assert.ErrorContains(t, err, "satchel up demo")
+	assert.NotContains(t, r.events, "remove")
+	assert.NotContains(t, r.events, "restore")
+}
+
+func TestUpNeverRemovesAStoppedContainer(t *testing.T) {
+	for _, step := range []string{"start", "rekey", "wait idle", "configure"} {
+		r := stopped(t)
+		r.h.retryFor = 5 * time.Millisecond
+		r.fail[step] = errors.New("boom")
+		err := r.up(false)
+		assert.ErrorContains(t, err, "boom", step)
+		assert.NotContains(t, r.events, "remove", step)
+		r.noSecrets(err)
+		// It is running now, which `up` would refuse.
+		if step != "start" {
+			assert.ErrorContains(t, err, "stop satchel-demo", step)
+		}
+	}
+}
+
+func TestSnapshot(t *testing.T) {
+	r := newRig(t)
+	r.status = agent.Status{Snapshot: "the-id", Job: job.Status{State: "exited"}}
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	assert.Equal(t, []string{"join", "snapshot", "wait ready", "leave"}, r.events)
+	assert.Equal(t, "the-id\n", r.out.String())
+	assert.Empty(t, r.errOut.String())
+}
+
+func TestSnapshotWarnsWhileAJobRuns(t *testing.T) {
+	r := newRig(t)
+	r.status = agent.Status{Snapshot: "the-id", Job: job.Status{State: "running"}}
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	assert.Contains(t, r.errOut.String(), "checkpoint")
+	assert.Contains(t, r.errOut.String(), "incomplete")
+}
+
+func TestSnapshotWarnsOfFullStorage(t *testing.T) {
+	for _, fail := range []error{nil, store.ErrStorageLimit} {
+		r := newRig(t)
+		replica := r.h.config.Replicas[0].Path
+		r.h.store = store.New([]backend.Backend{backend.NewLocal("local", replica)},
+			map[string]int64{"local": 100}, chunker.Pol(r.h.config.ChunkerPol))
+		require.NoError(t, os.WriteFile(replica+"/blob", make([]byte, 90), 0o600))
+		r.fail["wait ready"] = fail
+		err := runSnapshot(context.Background(), r.h, "demo")
+		assert.ErrorIs(t, err, fail)
+		assert.Contains(t, r.errOut.String(), "WARNING: local")
+	}
+}
+
+func TestRunAndStop(t *testing.T) {
+	ctx := context.Background()
+	r := newRig(t)
+	spec := job.Spec{Command: []string{"python", "train.py"}, Dir: "/work", StopTimeout: time.Minute}
+	require.NoError(t, runJob(ctx, r.h, "demo", spec))
+	require.NoError(t, runJob(ctx, r.h, "demo", job.Spec{}))
+	assert.Equal(t, []string{"join", "startJob", "leave", "join", "resumeJob", "leave"}, r.events)
+	assert.Equal(t, []job.Spec{spec}, r.jobs)
+	assert.Equal(t, 2, strings.Count(r.out.String(), "Follow it with: ssh root@satchel-demo tail -f /work/.satchel/job.log\n"))
+
+	r = newRig(t)
+	r.status.Job.State = "running"
+	require.NoError(t, runStop(ctx, r.h, "demo"))
+	assert.Contains(t, r.out.String(), "Stopped the job")
+	r.status.Job.State = "exited"
+	require.NoError(t, runStop(ctx, r.h, "demo"))
+	assert.Contains(t, r.out.String(), "No job was running")
+
+	r.fail["stopJob"] = job.ErrStopTimeout
+	err := runStop(ctx, r.h, "demo")
+	assert.ErrorIs(t, err, job.ErrStopTimeout)
+	assert.ErrorContains(t, err, "nothing was killed")
+
+	for _, run := range []func() error{
+		func() error { return runJob(ctx, r.h, "Bad Name", spec) },
+		func() error { return runStop(ctx, r.h, "Bad Name") },
+		func() error { return runSnapshot(ctx, r.h, "Bad Name") },
+	} {
+		r.events = nil
+		assert.ErrorContains(t, run(), "invalid session name")
+		assert.Empty(t, r.events)
+	}
+}
+
+func TestRunCommandLine(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		ok   bool
+		want []string
+	}{
+		{[]string{"demo"}, true, nil},
+		{[]string{"demo", "--", "sleep", "--dir", "600"}, true, []string{"sleep", "--dir", "600"}},
+		{[]string{"demo", "sleep", "600"}, false, nil},
+		{[]string{"demo", "sleep", "--", "600"}, false, nil},
+		{[]string{"--", "sleep"}, false, nil},
+		{[]string{"demo", "--dir", "/x"}, false, nil},
+		{[]string{}, false, nil},
+	} {
+		cmd := newRunCmd()
+		require.NoError(t, cmd.ParseFlags(c.args))
+		spec, err := jobSpec(cmd, cmd.Flags().Args())
+		if !c.ok {
+			assert.Error(t, err, c.args)
+			continue
+		}
+		require.NoError(t, err, c.args)
+		assert.True(t, slices.Equal(c.want, spec.Command), c.args)
+		if c.want != nil {
+			assert.Equal(t, "/work", spec.Dir)
+			assert.Equal(t, 10*time.Minute, spec.StopTimeout)
+		}
+	}
+}
+
+func TestCommandsAreRegistered(t *testing.T) {
+	var names []string
+	for _, c := range NewRootCmd().Commands() {
+		names = append(names, c.Name())
+	}
+	assert.Subset(t, names, []string{"new", "run", "stop", "snapshot", "up"})
+}

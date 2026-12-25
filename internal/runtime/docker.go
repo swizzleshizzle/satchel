@@ -1,0 +1,289 @@
+// Package runtime runs a session's container on the home machine with the
+// docker command.
+//
+// The home machine is shared, so nothing here touches a container that is not
+// named as a session's.
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	// prefix starts the name of every container satchel may touch.
+	prefix = "satchel-"
+	// binTarget is where the satchel binary is in a session's container.
+	binTarget = "/opt/satchel/satchel"
+	// stopSeconds is longer than the job's default stop timeout: on SIGTERM the
+	// agent first lets the job save.
+	stopSeconds = 660
+)
+
+var (
+	// ErrNotOurs refuses a container that is not a session's.
+	ErrNotOurs = errors.New("not a satchel container")
+	// ErrNameTaken reports that Run made nothing, as the name is in use.
+	ErrNameTaken = errors.New("a container of that name already exists")
+	// ErrMountsBroken reports that docker mounts paths of this machine as empty.
+	ErrMountsBroken = errors.New("docker mounts files of this machine as empty")
+)
+
+// Runtime controls the containers of sessions.
+type Runtime interface {
+	Run(ctx context.Context, spec ContainerSpec) error
+	Start(ctx context.Context, name string) error
+	State(ctx context.Context, name string) (State, error)
+	Pause(ctx context.Context, name string) error
+	Unpause(ctx context.Context, name string) error
+	Remove(ctx context.Context, name string) error
+	// ReadFile returns the file at path in the container, or false if there is
+	// none.
+	ReadFile(ctx context.Context, name, path string) ([]byte, bool, error)
+	// Rekey gives the agent in the container a new tailnet key.
+	Rekey(ctx context.Context, name, authKey string) error
+}
+
+// ContainerSpec is a session's container.
+type ContainerSpec struct {
+	Name, Hostname, Image string
+	Env                   map[string]string
+	BinPath               string // the satchel binary here, mounted read only
+	Mounts                []Mount
+	GPUs                  bool
+	MemoryGB, ShmGB       int
+}
+
+// Mount is a folder of this machine that the container can write to.
+type Mount struct{ Source, Target string }
+
+// State is what docker says of a container. The zero State is no container.
+type State struct {
+	Status string // such as "running", "paused" or "exited"
+	Image  string // what it was made from
+}
+
+// Command is one run of the docker client.
+type Command struct {
+	Args  []string
+	Env   []string // added to the client's environment, for values that may not be in Args
+	Stdin []byte
+}
+
+// ExecFunc runs the docker client and returns its standard output. Its error
+// says what docker wrote to standard error.
+type ExecFunc func(ctx context.Context, c Command) ([]byte, error)
+
+// Docker is the Runtime of the docker command.
+type Docker struct{ exec ExecFunc }
+
+var _ Runtime = (*Docker)(nil)
+
+// NewDocker returns a Docker that runs the client with exec.
+func NewDocker(exec ExecFunc) *Docker { return &Docker{exec: exec} }
+
+// Exec runs the client at bin against the daemon at host. It takes neither from
+// the environment: on some machines the first docker on PATH mounts Linux paths
+// as empty folders.
+func Exec(bin, host string) ExecFunc {
+	return func(ctx context.Context, c Command) ([]byte, error) {
+		switch {
+		case !filepath.IsAbs(bin):
+			return nil, fmt.Errorf("docker_bin %q is not an absolute path", bin)
+		case host == "":
+			return nil, errors.New("docker_host is empty")
+		}
+		cmd := exec.CommandContext(ctx, bin, c.Args...)
+		env := slices.DeleteFunc(os.Environ(), func(entry string) bool {
+			name, _, _ := strings.Cut(entry, "=")
+			// A context would be used instead of the host.
+			return name == "DOCKER_HOST" || name == "DOCKER_CONTEXT"
+		})
+		cmd.Env = append(append(env, "DOCKER_HOST="+host), c.Env...)
+		if c.Stdin != nil {
+			cmd.Stdin = bytes.NewReader(c.Stdin)
+		}
+		cmd.WaitDelay = time.Second
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+		}
+		return out, nil
+	}
+}
+
+func ours(name string) error {
+	if !strings.HasPrefix(name, prefix) {
+		return fmt.Errorf("%q: %w", name, ErrNotOurs)
+	}
+	return nil
+}
+
+// failed describes err without any of the secrets that went to docker.
+func failed(ctx context.Context, what string, err error, secrets ...string) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("docker %s: %w", what, ctxErr)
+	}
+	text := err.Error()
+	for _, secret := range secrets {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "[redacted]")
+		}
+	}
+	// Not wrapped: the original would still hold them.
+	return fmt.Errorf("docker %s: %s", what, text)
+}
+
+// Run starts the agent in a new container.
+func (d *Docker) Run(ctx context.Context, spec ContainerSpec) error {
+	if err := ours(spec.Name); err != nil {
+		return err
+	}
+	args := []string{"run", "-d", "--init", "--name", spec.Name}
+	if spec.GPUs {
+		args = append(args, "--gpus", "all")
+	}
+	args = append(args,
+		"--memory", strconv.Itoa(spec.MemoryGB)+"g", "--shm-size", strconv.Itoa(spec.ShmGB)+"g",
+		"--stop-timeout", strconv.Itoa(stopSeconds),
+		"-v", spec.BinPath+":"+binTarget+":ro")
+	for _, m := range spec.Mounts {
+		args = append(args, "-v", m.Source+":"+m.Target)
+	}
+	env := maps.Clone(spec.Env)
+	if env == nil {
+		env = map[string]string{}
+	}
+	env["SATCHEL_HOSTNAME"] = spec.Hostname
+	// By name only: arguments show in the process list, and the machine is
+	// shared.
+	var values, secrets []string
+	for _, name := range slices.Sorted(maps.Keys(env)) {
+		args = append(args, "-e", name)
+		values = append(values, name+"="+env[name])
+		if name == "TS_AUTHKEY" {
+			secrets = append(secrets, env[name])
+		}
+	}
+	args = append(args, spec.Image, binTarget, "agent", "serve")
+	if _, err := d.exec(ctx, Command{Args: args, Env: values}); err != nil {
+		if strings.Contains(err.Error(), "is already in use by container") {
+			return fmt.Errorf("docker run %s: %w", spec.Name, ErrNameTaken)
+		}
+		return failed(ctx, "run "+spec.Name, err, secrets...)
+	}
+	return nil
+}
+
+// onContainer runs a docker command whose last argument is a session's
+// container.
+func (d *Docker) onContainer(ctx context.Context, name string, args ...string) error {
+	if err := ours(name); err != nil {
+		return err
+	}
+	if _, err := d.exec(ctx, Command{Args: append(args, name)}); err != nil {
+		return failed(ctx, args[0]+" "+name, err)
+	}
+	return nil
+}
+
+// Start starts a stopped container again.
+func (d *Docker) Start(ctx context.Context, name string) error {
+	return d.onContainer(ctx, name, "start")
+}
+
+// Pause freezes every process in the container.
+func (d *Docker) Pause(ctx context.Context, name string) error {
+	return d.onContainer(ctx, name, "pause")
+}
+
+// Unpause undoes Pause.
+func (d *Docker) Unpause(ctx context.Context, name string) error {
+	return d.onContainer(ctx, name, "unpause")
+}
+
+// Remove destroys the container and what is in it, even if it is running.
+func (d *Docker) Remove(ctx context.Context, name string) error {
+	return d.onContainer(ctx, name, "rm", "-f")
+}
+
+// State returns the zero State if there is no such container. Any other failure
+// is an error: a container that cannot be asked about may well exist.
+func (d *Docker) State(ctx context.Context, name string) (State, error) {
+	if err := ours(name); err != nil {
+		return State{}, err
+	}
+	out, err := d.exec(ctx, Command{Args: []string{
+		"inspect", "--type", "container", "--format", "{{.State.Status}} {{.Config.Image}}", name}})
+	if err != nil {
+		text := strings.ToLower(err.Error())
+		if strings.Contains(text, "no such container") || strings.Contains(text, "no such object") {
+			return State{}, nil
+		}
+		return State{}, failed(ctx, "inspect "+name, err)
+	}
+	status, image, ok := strings.Cut(strings.TrimSpace(string(out)), " ")
+	if !ok || status == "" || image == "" {
+		return State{}, fmt.Errorf("docker inspect %s: unexpected answer %q", name, out)
+	}
+	return State{Status: status, Image: image}, nil
+}
+
+// ReadFile reads a file out of a running container.
+func (d *Docker) ReadFile(ctx context.Context, name, path string) ([]byte, bool, error) {
+	if err := ours(name); err != nil {
+		return nil, false, err
+	}
+	out, err := d.exec(ctx, Command{Args: []string{"exec", name, "cat", path}})
+	if err != nil {
+		if strings.Contains(err.Error(), "cat: "+path+": No such file or directory") {
+			return nil, false, nil
+		}
+		return nil, false, failed(ctx, "exec "+name+" cat "+path, err)
+	}
+	return out, true, nil
+}
+
+// Rekey gives the running agent a new tailnet key, on standard input.
+func (d *Docker) Rekey(ctx context.Context, name, authKey string) error {
+	if err := ours(name); err != nil {
+		return err
+	}
+	c := Command{Args: []string{"exec", "-i", name, binTarget, "agent", "rekey"}, Stdin: []byte(authKey)}
+	if _, err := d.exec(ctx, c); err != nil {
+		return failed(ctx, "rekey "+name, err, authKey)
+	}
+	return nil
+}
+
+// CheckMounts runs a throwaway container that looks for the binary where a
+// session's container would have it.
+func (d *Docker) CheckMounts(ctx context.Context, binPath, image string) error {
+	test := "if [ -f " + binTarget + " ]; then echo mounted; else echo missing; fi"
+	out, err := d.exec(ctx, Command{Args: []string{
+		"run", "--rm", "-v", binPath + ":" + binTarget + ":ro", image, "sh", "-c", test}})
+	if err != nil {
+		return failed(ctx, "run the mount check with "+image, err)
+	}
+	switch answer := strings.TrimSpace(string(out)); answer {
+	case "mounted":
+		return nil
+	case "missing":
+		return fmt.Errorf("%w: %s is not in the container. A docker that is a wrapper around another system's docker "+
+			"does this; set docker_bin and docker_host in the config to the real Linux ones", ErrMountsBroken, binPath)
+	default:
+		return fmt.Errorf("docker run the mount check with %s: unexpected answer %q", image, answer)
+	}
+}
