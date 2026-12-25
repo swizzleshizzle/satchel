@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -39,7 +40,7 @@ func TestDefaults(t *testing.T) {
 }
 
 // Later code compares and re-saves loaded configs, so a save and load must not
-// turn an empty list into an absent one, or bring a default back.
+// turn an empty list into an absent one, or put a default back over it.
 func TestSaveLoadKeepsEmptyAndNilSlices(t *testing.T) {
 	cases := map[string]config.Config{
 		"zero":    {},
@@ -70,7 +71,13 @@ func TestSaveLoadKeepsEmptyAndNilSlices(t *testing.T) {
 			require.NoError(t, config.Save(dir, c))
 			got, err := config.Load(dir)
 			require.NoError(t, err)
-			require.Equal(t, c, got)
+			want := c
+			if name == "zero" {
+				// A nil list is not written, so it loads as the default.
+				d := config.Default()
+				want.ForwardPorts, want.AllowedLogins, want.SecretFiles = d.ForwardPorts, d.AllowedLogins, d.SecretFiles
+			}
+			require.Equal(t, want, got)
 		})
 	}
 }
@@ -93,14 +100,108 @@ func TestLoadMissingFile(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
+func load(t *testing.T, doc string) (config.Config, error) {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.toml"), []byte(doc), 0o600))
+	return config.Load(dir)
+}
+
+func TestLoadFillsDefaults(t *testing.T) {
+	got, err := load(t, "")
+	require.NoError(t, err)
+	require.Equal(t, config.Default(), got)
+
+	// Set keys replace their default, including longer and shorter lists; the
+	// rest of the same table keeps its own.
+	got, err = load(t, `
+forward_ports = [1]
+secret_files = ["/a", "/b"]
+memory_gb = 0
+
+[vast]
+api_key = "k"
+
+[tailscale]
+oauth_client_id = "id"
+`)
+	require.NoError(t, err)
+	want := config.Default()
+	want.ForwardPorts = []int{1}
+	want.SecretFiles = []string{"/a", "/b"}
+	want.MemoryGB = 0
+	want.Vast.APIKey = "k"
+	want.Tailscale.OAuthClientID = "id"
+	require.Equal(t, want, got)
+
+	got, err = load(t, "forward_ports = []\nsecret_files = []\n")
+	require.NoError(t, err)
+	require.Equal(t, []int{}, got.ForwardPorts)
+	require.Equal(t, []string{}, got.SecretFiles)
+}
+
+func TestLoadRejectsUnknownKey(t *testing.T) {
+	cases := map[string]struct{ doc, key, line string }{
+		"top level": {
+			doc: "base_image = \"SECRET-before\"\nmemroy_gb = \"SECRET-on\"\ndocker_bin = \"SECRET-after\"\n",
+			key: "memroy_gb", line: "line 2",
+		},
+		"in replicas": {
+			doc: "[[replicas]]\nname = \"r2\"\naccess_key = \"SECRET-before\"\nlimitgb = \"SECRET-on\"\nsecret_key = \"SECRET-after\"\n",
+			key: "replicas.limitgb", line: "line 4",
+		},
+		"in vast": {
+			doc: "[vast]\napi_key = \"SECRET-before\"\napikey = \"SECRET-on\"\n",
+			key: "vast.apikey", line: "line 3",
+		},
+		"table": {
+			doc: "[tailscal]\noauth_client_secret = \"SECRET-after\"\n",
+			key: "tailscal", line: "line 1",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := load(t, tc.doc)
+			require.ErrorContains(t, err, tc.key)
+			require.ErrorContains(t, err, tc.line)
+			requireNoSecret(t, err)
+		})
+	}
+
+	// Every mistake is listed, so that they can be fixed in one go.
+	_, err := load(t, "one = 1\ntwo = 2\n")
+	require.ErrorContains(t, err, "one")
+	require.ErrorContains(t, err, "two")
+}
+
 // A decode error must not quote the file, which holds keys.
 func TestLoadErrorDoesNotEchoSecrets(t *testing.T) {
-	dir := t.TempDir()
-	bad := "[vast]\napi_key = \"hunter2\" trailing\n"
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.toml"), []byte(bad), 0o600))
-	_, err := config.Load(dir)
-	require.Error(t, err)
-	require.NotContains(t, err.Error(), "hunter2")
+	cases := map[string]string{
+		"syntax":          "[vast]\napi_key = \"SECRET\" trailing\n",
+		"unquoted":        "[vast]\napi_key = SECRET\n",
+		"unterminated":    "[vast]\napi_key = \"SECRET\n",
+		"wrong type":      "memory_gb = \"SECRET\"\n",
+		"number too big":  "memory_gb = 98765432109876543210\n",
+		"negative number": "chunker_pol = -9876543210\n",
+		"duplicate":       "[vast]\napi_key = \"SECRET\"\napi_key = \"SECRET\"\n",
+	}
+	for name, doc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := load(t, doc)
+			require.ErrorContains(t, err, "config.toml")
+			requireNoSecret(t, err)
+		})
+	}
+}
+
+// requireNoSecret checks the whole error chain, since a caller may unwrap it.
+func requireNoSecret(t *testing.T, err error) {
+	t.Helper()
+	for ; err != nil; err = errors.Unwrap(err) {
+		for _, secret := range []string{"SECRET", "987654321"} {
+			require.NotContains(t, err.Error(), secret)
+		}
+	}
 }
 
 func TestDir(t *testing.T) {

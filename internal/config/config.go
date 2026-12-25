@@ -3,10 +3,12 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -94,7 +96,10 @@ func Dir() string {
 
 var errNoDir = errors.New("no config folder: set SATCHEL_HOME or HOME")
 
-// Load reads dir/config.toml. It does not fill in defaults.
+// Load reads dir/config.toml over Default(): a missing key keeps its default and
+// an empty list stays empty. The user edits the file by hand, so an unknown key
+// is an error; a mistyped limit_gb must not go unnoticed. Errors never show a
+// value from the file, which holds keys.
 func Load(dir string) (Config, error) {
 	if dir == "" {
 		return Config{}, errNoDir
@@ -104,12 +109,37 @@ func Load(dir string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("read config: %w", err)
 	}
-	var c Config
-	if err := toml.Unmarshal(data, &c); err != nil {
-		// The error's short form only: its long form quotes the file.
-		return Config{}, fmt.Errorf("parse %s: %w", path, err)
+	c := Default()
+	dec := toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return Config{}, fmt.Errorf("parse %s: %w", path, redact(err))
 	}
 	return c, nil
+}
+
+// redact replaces a decode error with one built only from key names and
+// positions. The library's messages and long forms can quote values, so the
+// original is deliberately not wrapped.
+func redact(err error) error {
+	var unknown *toml.StrictMissingError
+	if errors.As(err, &unknown) {
+		msgs := make([]string, len(unknown.Errors))
+		for i, e := range unknown.Errors {
+			line, _ := e.Position()
+			msgs[i] = fmt.Sprintf("unknown key %q at line %d", strings.Join(e.Key(), "."), line)
+		}
+		return errors.New(strings.Join(msgs, "; "))
+	}
+	var bad *toml.DecodeError
+	if errors.As(err, &bad) {
+		line, column := bad.Position()
+		msg := fmt.Sprintf("invalid TOML or wrong type of value at line %d, column %d", line, column)
+		if key := bad.Key(); len(key) > 0 {
+			msg += fmt.Sprintf(" (key %q)", strings.Join(key, "."))
+		}
+		return errors.New(msg)
+	}
+	return errors.New("a value has the wrong type or is out of range")
 }
 
 // Save writes c to dir/config.toml with mode 0600, replacing any previous file
