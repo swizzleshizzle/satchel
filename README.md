@@ -81,3 +81,7 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 - Rented hosts hold the R2 key and the session's keys while they run. The R2 key can read, write and delete anything in that bucket. Only datacenter hosts are rented.
 - Every session's container can reach the whole first copy of your data, `~/.satchel/replica`. A hostile rented host could therefore delete both copies after a move home, because its files and its job then run there. The protection is [a backup of that folder](docs/setup.md#back-up-the-first-copy) where containers can't reach it.
 - Tailnets that require network flow or audit logging refuse satchel's nodes, because satchel turns Tailscale's log upload off.
+
+## License
+
+[Apache License 2.0](LICENSE)
