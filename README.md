@@ -72,7 +72,7 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 
 - An image covers one range of GPU architectures. RTX 50 cards don't work with the default image, and satchel won't rent them.
 - A session with a very busy home folder may fail to save with `filesystem kept changing during the scan`. Try again when it's quieter.
-- `satchel move` was tested end to end against a stand-in for Vast on the home server, not yet with a paid rental.
+- `satchel move` has made one real round trip to a rented Vast machine (see `docs/preflight.md`). Failures such as a host dying mid-move were tested only against a stand-in for Vast.
 - One home machine per store. Two home machines sharing a bucket are not protected from each other.
 - Sessions' SSH forwards ports only to the session's own `localhost`. Remote (`-R`), agent and X11 forwarding are refused. VS Code Remote-SSH should work, but has not been tried with a real VS Code yet.
 
