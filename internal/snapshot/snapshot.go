@@ -166,12 +166,24 @@ func Save(ctx context.Context, st *store.Store, d crypt.Domain, m Manifest, idx 
 	if m.Parent != "" && m.ID <= m.Parent {
 		return fmt.Errorf("save snapshot %s: it does not sort after its parent %s", m.ID, m.Parent)
 	}
+	if err := checkIndexEntries(len(idx.Entries)); err != nil {
+		return fmt.Errorf("save snapshot %s: %w", m.ID, err)
+	}
+	for _, e := range idx.Entries {
+		if len(e.Chunks) > maxFileChunks {
+			return fmt.Errorf("save snapshot %s: %w: %q has %d chunks, and %d is the most",
+				m.ID, ErrIndexTooLarge, e.Path, len(e.Chunks), maxFileChunks)
+		}
+	}
 	if _, err := checkEntries(idx.Entries); err != nil {
 		return fmt.Errorf("save snapshot %s: %w", m.ID, err)
 	}
 	data, err := json.Marshal(idx)
 	if err != nil {
 		return fmt.Errorf("save snapshot %s: encode index: %w", m.ID, err)
+	}
+	if int64(len(data)) > maxIndexBytes {
+		return fmt.Errorf("save snapshot %s: %w: it takes %d bytes, and %d is the most", m.ID, ErrIndexTooLarge, len(data), maxIndexBytes)
 	}
 	if m.Index, _, err = st.PutBlob(ctx, d, bytes.NewReader(data)); err != nil {
 		return fmt.Errorf("save snapshot %s: index: %w", m.ID, err)
@@ -251,16 +263,118 @@ func latestID(ctx context.Context, st *store.Store, session string) (string, err
 	return "", fmt.Errorf("session %q: %w", session, ErrNoSnapshot)
 }
 
+// What Latest reads of an index at most, and so what Save stores: a rented host
+// can have stored any, and chunks can repeat, so what is stored says little of
+// what it would take to read. A file takes some 200 bytes here and another 67
+// for each chunk, of about 1 MiB. Variables so that tests can lower them.
+var (
+	maxIndexBytes   int64 = 512 << 20
+	maxIndexEntries       = 4_000_000
+	maxFileChunks         = 900_000 // about 1.3 TB
+)
+
+// maxEntryBytes bounds one entry, which the decoder holds as a whole: it is
+// more than the chunks and the path and link of any file take.
+const maxEntryBytes = 64 << 20
+
+// ErrIndexTooLarge reports a session of too many files for one snapshot.
+var ErrIndexTooLarge = errors.New("the snapshot's list of files is too large")
+
+// loadIndex decodes the index as it is read, so that its limits are checked
+// before memory is used for what is beyond them.
 func loadIndex(ctx context.Context, st *store.Store, d crypt.Domain, m Manifest) (Index, error) {
-	var data bytes.Buffer
-	if err := st.GetBlob(ctx, d, m.Index, &data); err != nil {
+	r, w := io.Pipe()
+	read := make(chan struct{})
+	go func() {
+		defer close(read)
+		limited := &atMost{w: w, left: maxIndexBytes, beyond: ErrIndexTooLarge}
+		_ = w.CloseWithError(st.GetBlob(ctx, d, m.Index, limited)) // always nil
+	}()
+	idx, err := decodeIndex(r)
+	// Ends the reading if the decoder has given up.
+	_ = r.Close() // always nil
+	<-read
+	if err != nil {
 		return Index{}, fmt.Errorf("index: %w", err)
 	}
+	return idx, nil
+}
+
+// perEntry reads from r at most left bytes, which is set anew for each entry.
+type perEntry struct {
+	r    io.Reader
+	left int
+}
+
+func (p *perEntry) Read(b []byte) (int, error) {
+	if p.left <= 0 {
+		return 0, fmt.Errorf("%w: one entry takes more than %d bytes", ErrIndexTooLarge, maxEntryBytes)
+	}
+	n, err := p.r.Read(b[:min(len(b), p.left)])
+	p.left -= n
+	return n, err
+}
+
+// decodeIndex decodes what json.Marshal makes of an Index. Each entry is checked
+// before the next is read: one that holds nothing takes far more memory than text.
+func decodeIndex(r io.Reader) (Index, error) {
+	limited := &perEntry{r: r, left: maxEntryBytes}
+	dec := json.NewDecoder(limited)
+	next := func(want ...json.Token) (json.Token, error) {
+		got, err := dec.Token()
+		if err == nil && !slices.Contains(want, got) {
+			err = errors.New("not a list of files")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode: %w", err)
+		}
+		return got, nil
+	}
+	if _, err := next(json.Delim('{')); err != nil {
+		return Index{}, err
+	}
+	if _, err := next("Entries"); err != nil {
+		return Index{}, err
+	}
+	list, err := next(json.Delim('['), nil)
+	if err != nil {
+		return Index{}, err
+	}
 	var idx Index
-	if err := json.Unmarshal(data.Bytes(), &idx); err != nil {
-		return Index{}, fmt.Errorf("decode index: %w", err)
+	if list != nil {
+		idx.Entries = []Entry{}
+		for dec.More() {
+			if len(idx.Entries) == maxIndexEntries {
+				return Index{}, fmt.Errorf("%w: more than %d entries", ErrIndexTooLarge, maxIndexEntries)
+			}
+			var e Entry
+			if err := dec.Decode(&e); err != nil {
+				return Index{}, fmt.Errorf("decode: %w", err)
+			}
+			if err := checkEntry(&e); err != nil {
+				return Index{}, fmt.Errorf("entry %q: %w", e.Path, err)
+			}
+			idx.Entries = append(idx.Entries, e)
+			limited.left = maxEntryBytes
+		}
+		if _, err := next(json.Delim(']')); err != nil {
+			return Index{}, err
+		}
+	}
+	if _, err := next(json.Delim('}')); err != nil {
+		return Index{}, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return Index{}, errors.Join(errors.New("decode: more than a list of files"), err)
 	}
 	return idx, nil
+}
+
+func checkIndexEntries(n int) error {
+	if n > maxIndexEntries {
+		return fmt.Errorf("%w: it has %d entries, and %d is the most", ErrIndexTooLarge, n, maxIndexEntries)
+	}
+	return nil
 }
 
 // errChanged marks an attempt during which a path vanished or changed type.
@@ -317,6 +431,9 @@ func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root stri
 		return Index{}, err
 	}
 	defer t.close()
+	if err := checkIndexEntries(len(entries)); err != nil {
+		return Index{}, err
+	}
 	if err := checkRoom(ctx, st, d, t, entries); err != nil {
 		return Index{}, err
 	}

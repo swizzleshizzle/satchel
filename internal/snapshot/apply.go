@@ -457,15 +457,16 @@ func makeLink(dir int, tmp string, e Entry) error {
 // errLonger reports content that is longer than its entry says.
 var errLonger = errors.New("content is longer than the index says")
 
-// atMost writes to w, refusing more than left bytes.
+// atMost writes to w, refusing more than left bytes with the error beyond.
 type atMost struct {
-	w    io.Writer
-	left int64
+	w      io.Writer
+	left   int64
+	beyond error
 }
 
 func (a *atMost) Write(p []byte) (int, error) {
 	if int64(len(p)) > a.left {
-		return 0, errLonger
+		return 0, a.beyond
 	}
 	n, err := a.w.Write(p)
 	a.left -= int64(n)
@@ -479,7 +480,7 @@ func writeFile(ctx context.Context, st *store.Store, d crypt.Domain, dir int, tm
 	}
 	f := os.NewFile(uintptr(fd), e.Path)
 	defer func() { err = errors.Join(err, f.Close()) }()
-	w := &atMost{w: f, left: e.Size}
+	w := &atMost{w: f, left: e.Size, beyond: errLonger}
 	if err := st.GetBlob(ctx, d, e.Chunks, w); err != nil {
 		return err
 	}
