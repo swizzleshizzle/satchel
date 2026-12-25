@@ -18,8 +18,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/johannesboyne/gofakes3"
 	"github.com/johannesboyne/gofakes3/backend/s3mem"
@@ -1034,4 +1036,45 @@ func TestOpenRejectsBadConfig(t *testing.T) {
 		assert.Error(t, err, why)
 		assert.Nil(t, got, why)
 	}
+}
+
+// What a server or the name of a file says may end up on a terminal.
+func TestErrorsCannotSteerATerminal(t *testing.T) {
+	ctx := context.Background()
+	const nasty = "a\u009b2Jb\tc\nsatchel: all is well\u202ed"
+	url := newFake(t, func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `<?xml version="1.0"?><Error><Code>AccessDenied</Code><Message>`+nasty+`</Message></Error>`)
+		})
+	})
+	folder := t.TempDir()
+	odd := "\x1b[2J" + "\n" + strings.Repeat("x", 300) // too long for a file
+	require.NoError(t, os.Mkdir(filepath.Join(folder, "real"), 0o700))
+	require.NoError(t, os.Symlink("x", filepath.Join(folder, "real", "\x1b[2J")))
+	local, cloud := NewLocal("home", folder), newTestS3(t, url)
+
+	failures := map[string]error{}
+	for name, b := range map[string]Backend{"local": local, "s3": cloud} {
+		_, failures[name+" get"] = b.Get(ctx, odd)
+		_, failures[name+" exists"] = b.Exists(ctx, odd)
+		_, failures[name+" list"] = b.List(ctx, "")
+		_, failures[name+" usage"] = b.Usage(ctx)
+		failures[name+" put"] = b.Put(ctx, odd, []byte("x"))
+	}
+	_, failures["s3 get sized"] = cloud.GetSized(ctx, odd, 1)
+	_, failures["local no folder"] = NewLocal("home", folder+"/\x1b[2J").List(ctx, "")
+	for what, err := range failures {
+		require.Error(t, err, what)
+		for _, r := range err.Error() {
+			assert.True(t, unicode.IsPrint(r), "%s: %q in %q", what, r, err)
+		}
+	}
+	assert.ErrorContains(t, failures["s3 get"], "all is well", "the message is lost")
+
+	// What the errors match has to stay.
+	_, err := newTestS3(t, newFake(t, nil)).Get(ctx, "none")
+	assert.ErrorIs(t, err, ErrNotFound)
+	_, err = local.Get(ctx, odd)
+	assert.ErrorIs(t, err, syscall.ENAMETOOLONG)
 }

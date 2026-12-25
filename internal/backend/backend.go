@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/restic/chunker"
 
@@ -31,7 +33,7 @@ var ErrOtherSize = errors.New("object has another size")
 
 // Backend stores named objects. Names are slash-separated and relative to the
 // backend's root. There is deliberately no Delete: nothing stored is removed.
-// Implementations are safe for concurrent use.
+// Implementations are safe for concurrent use, and their errors to print.
 type Backend interface {
 	Name() string
 	Put(ctx context.Context, name string, data []byte) error
@@ -75,4 +77,27 @@ func readObject(r io.Reader, size int64) ([]byte, error) {
 		return nil, fmt.Errorf("got %d of %d bytes: %w", len(data), size, io.ErrUnexpectedEOF)
 	}
 	return data, nil
+}
+
+// printable is an error whose text may be shown on a terminal. It matches what
+// the original did.
+type printable struct {
+	text string
+	err  error
+}
+
+func (e printable) Error() string { return e.text }
+func (e printable) Unwrap() error { return e.err }
+
+// clean makes an error of a backend fit to show, as one line. A server, or the
+// name of a file that a rented machine chose, can have put anything into it, and
+// must neither steer the terminal nor write lines that look like satchel's.
+func clean(err error) error {
+	text := strings.ReplaceAll(err.Error(), "\n", "; ")
+	return printable{strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return ' '
+	}, text), err}
 }

@@ -284,7 +284,7 @@ func (l *Local) List(ctx context.Context, prefix string) ([]string, error) {
 	// The prefix is only compared with names, never opened. These are refused
 	// because they can only be a caller's mistake.
 	if strings.HasPrefix(prefix, "/") || strings.Contains(prefix, "//") || strings.Contains(prefix, "..") {
-		return nil, fmt.Errorf("replica %q: list %q: invalid prefix", l.name, prefix)
+		return nil, clean(fmt.Errorf("replica %q: list %q: invalid prefix", l.name, prefix))
 	}
 	var names []string
 	err := l.walk(ctx, func(name string, d fs.DirEntry) error {
@@ -294,7 +294,7 @@ func (l *Local) List(ctx context.Context, prefix string) ([]string, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("replica %q: list %q: %w", l.name, prefix, err)
+		return nil, clean(fmt.Errorf("replica %q: list %q: %w", l.name, prefix, err))
 	}
 	// The walk goes folder by folder, which is not the order of whole names.
 	slices.Sort(names)
@@ -313,7 +313,7 @@ func (l *Local) Usage(ctx context.Context) (int64, error) {
 		return nil
 	})
 	if err != nil {
-		return 0, fmt.Errorf("replica %q: measure usage: %w", l.name, err)
+		return 0, clean(fmt.Errorf("replica %q: measure usage: %w", l.name, err))
 	}
 	return total, nil
 }
@@ -384,5 +384,5 @@ func (l *Local) path(ctx context.Context, name string) (string, error) {
 }
 
 func (l *Local) fail(op, name string, err error) error {
-	return fmt.Errorf("replica %q: %s %q: %w", l.name, op, name, err)
+	return clean(fmt.Errorf("replica %q: %s %q: %w", l.name, op, name, err))
 }

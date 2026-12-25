@@ -190,7 +190,7 @@ func (s *S3) List(ctx context.Context, prefix string) ([]string, error) {
 	var names []string
 	err := s.each(ctx, prefix, func(o minio.ObjectInfo) { names = append(names, o.Key) })
 	if err != nil {
-		return nil, fmt.Errorf("replica %q: list %q: %w", s.name, prefix, err)
+		return nil, clean(fmt.Errorf("replica %q: list %q: %w", s.name, prefix, err))
 	}
 	slices.Sort(names)
 	return names, nil
@@ -206,7 +206,7 @@ func (s *S3) Usage(ctx context.Context) (int64, error) {
 		err = s.each(ctx, "", func(o minio.ObjectInfo) { total += o.Size })
 	}
 	if err != nil {
-		return 0, fmt.Errorf("replica %q: measure usage: %w", s.name, err)
+		return 0, clean(fmt.Errorf("replica %q: measure usage: %w", s.name, err))
 	}
 	return total, nil
 }
@@ -294,5 +294,5 @@ func (s *S3) PresignGet(ctx context.Context, name string, ttl time.Duration) (st
 }
 
 func (s *S3) fail(op, name string, err error) error {
-	return fmt.Errorf("replica %q: %s %q: %w", s.name, op, name, err)
+	return clean(fmt.Errorf("replica %q: %s %q: %w", s.name, op, name, err))
 }
