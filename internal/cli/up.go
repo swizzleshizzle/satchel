@@ -106,6 +106,11 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 		if leased && lost == "" {
 			expect = "local"
 		}
+		// What follows needs the records. If they cannot be read, nothing would run
+		// here, and the lease must not say that it does.
+		if _, err := h.starts.Of(name); err != nil {
+			return err
+		}
 		if err := session.SetLease(ctx, h.store, d,
 			session.Lease{Session: name, Holder: "local", Since: time.Now().UTC()}, expect); err != nil {
 			return err

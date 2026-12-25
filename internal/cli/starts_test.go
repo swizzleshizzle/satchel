@@ -307,3 +307,16 @@ func TestAFailedTakeOverOfAMachineThatIsGoneCanBeRepeated(t *testing.T) {
 	require.NoError(t, r.up(true))
 	assert.Equal(t, "local", r.holder())
 }
+
+func TestADamagedRecordStopsATakeOverBeforeTheLease(t *testing.T) {
+	r, dir := newRig(t), t.TempDir()
+	r.h.starts = starts.New(dir)
+	r.lease("vast:7")
+	r.save(r.h.config.BaseImage)
+	r.h.rentals = deadRental{}
+	r.started("satchel-demo-0badcafe", "vast:7", "n7")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "demo", "00112233445566ff"), []byte("{}"), 0o600))
+	assert.ErrorContains(t, r.up(true), "damaged")
+	assert.Equal(t, "vast:7", r.holder())
+	assert.Empty(t, r.unplugged)
+}
