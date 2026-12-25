@@ -32,7 +32,7 @@ func newListCmd() *cobra.Command {
 		Short: "List the sessions, where they run and how safe they are",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			e, err := loadEnv()
+			e, err := loadEnv(cmd.ErrOrStderr())
 			if err == nil {
 				err = runList(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), e.store, e.domain, time.Now())
 				warnSharedAccount(cmd.ErrOrStderr(), e.config.Replicas)

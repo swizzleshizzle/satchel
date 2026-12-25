@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -37,11 +36,7 @@ func NewS3(rc config.ReplicaConfig) (*S3, error) {
 			return nil, fmt.Errorf("replica %q: %s is empty", rc.Name, field.key)
 		}
 	}
-	host, secure := strings.CutPrefix(rc.Endpoint, "http://")
-	secure = !secure
-	if secure {
-		host = strings.TrimPrefix(host, "https://")
-	}
+	address, secure := rc.Address()
 	region := rc.Region
 	if region == "" {
 		region = "auto"
@@ -50,7 +45,7 @@ func NewS3(rc config.ReplicaConfig) (*S3, error) {
 	if err != nil {
 		return nil, fmt.Errorf("replica %q: %w", rc.Name, err)
 	}
-	client, err := minio.New(strings.TrimSuffix(host, "/"), &minio.Options{
+	client, err := minio.New(address, &minio.Options{
 		Creds:  credentials.NewStaticV4(rc.AccessKey, rc.SecretKey, ""),
 		Secure: secure,
 		// With the region given, the client never has to ask for it.

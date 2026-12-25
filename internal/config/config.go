@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,6 +50,35 @@ type ReplicaConfig struct {
 	// LimitGB caps the replica's size. For s3, 0 means 9, never "unlimited";
 	// for local, 0 means no limit.
 	LimitGB float64 `toml:"limit_gb"`
+}
+
+// Address returns the host, with the port if any, of an s3 replica's endpoint,
+// and whether it is reached over https, which it is unless it says http://.
+func (r ReplicaConfig) Address() (address string, secure bool) {
+	address, plain := strings.CutPrefix(r.Endpoint, "http://")
+	if !plain {
+		address = strings.TrimPrefix(address, "https://")
+	}
+	return strings.TrimSuffix(address, "/"), !plain
+}
+
+// Unprotected reports an s3 replica that is reached over a network without
+// encryption.
+func (r ReplicaConfig) Unprotected() bool {
+	address, secure := r.Address()
+	if r.Kind != "s3" || secure {
+		return false
+	}
+	u, err := url.Parse("http://" + address)
+	return err != nil || !isLocal(u)
+}
+
+// isLocal reports a URL that names this machine itself. No name but localhost is
+// looked up or trusted.
+func isLocal(u *url.URL) bool {
+	host := u.Hostname()
+	ip, err := netip.ParseAddr(host)
+	return strings.EqualFold(host, "localhost") || err == nil && ip.IsLoopback()
 }
 
 // VastConfig holds Vast.ai access.
@@ -123,7 +154,24 @@ func Load(dir string) (Config, error) {
 	if err := c.checkSecretFiles(); err != nil {
 		return Config{}, fmt.Errorf("%s: %w", path, err)
 	}
+	if err := c.Vast.check(); err != nil {
+		return Config{}, fmt.Errorf("%s: %w", path, err)
+	}
 	return c, nil
+}
+
+// check refuses an address that would send the key over a network unencrypted.
+// Without an address nothing can be sent. The value is not shown.
+func (v VastConfig) check() error {
+	if v.BaseURL == "" {
+		return nil
+	}
+	u, err := url.Parse(v.BaseURL)
+	if err != nil || u.Host == "" || u.Scheme != "https" && (u.Scheme != "http" || !isLocal(u)) {
+		return errors.New("base_url under [vast] must start with https://, as your key for Vast is sent there " +
+			"(http:// is allowed only to this machine itself)")
+	}
+	return nil
 }
 
 // MaxSecretFiles is how many secret files a session may have.

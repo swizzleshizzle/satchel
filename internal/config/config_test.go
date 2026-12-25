@@ -271,3 +271,53 @@ func TestLoadChecksSecretFiles(t *testing.T) {
 	_, err := config.Load(dir)
 	require.NoError(t, err)
 }
+
+// The key for Vast goes with every request, and can rent machines.
+func TestLoadWantsHTTPSForVast(t *testing.T) {
+	for url, fine := range map[string]bool{
+		"https://console.vast.ai": true, "HTTPS://vast.example.com:8443/api": true, "": true,
+		"http://127.0.0.1:4010": true, "http://localhost:4010": true, "http://[::1]:4010/": true,
+		"http://console.vast.ai": false, "http://192.0.2.7:4010": false, "http://[2001:db8::1]": false,
+		"http://127.0.0.1.example.com": false, "http://127.0.0.1@vast.example.com": false, "http://localhost.example.com": false,
+		"console.vast.ai": false, "ftp://127.0.0.1": false, "https://": false, "https:console.vast.ai": false,
+		"http://0.0.0.0:1": false, "://pasted-KEY": false,
+	} {
+		dir := t.TempDir()
+		c := config.Default()
+		c.Vast.BaseURL = url
+		require.NoError(t, config.Save(dir, c))
+		_, err := config.Load(dir)
+		if fine {
+			require.NoError(t, err, url)
+			continue
+		}
+		require.ErrorContains(t, err, "base_url", url)
+		require.ErrorContains(t, err, "https://", url)
+		require.NotContains(t, err.Error(), "KEY")
+	}
+}
+
+func TestAddress(t *testing.T) {
+	for endpoint, want := range map[string]struct {
+		address           string
+		secure, unguarded bool
+	}{
+		"account.example.com":           {"account.example.com", true, false},
+		"https://account.example.com/":  {"account.example.com", true, false},
+		"http://account.example.com:90": {"account.example.com:90", false, true},
+		"http://192.0.2.7/":             {"192.0.2.7", false, true},
+		"http://127.0.0.1.example.com":  {"127.0.0.1.example.com", false, true},
+		"http://127.0.0.1:9000":         {"127.0.0.1:9000", false, false},
+		"http://127.8.8.8":              {"127.8.8.8", false, false},
+		"http://LocalHost:9000/":        {"LocalHost:9000", false, false},
+		"http://[::1]:9000":             {"[::1]:9000", false, false},
+	} {
+		r := config.ReplicaConfig{Kind: "s3", Endpoint: endpoint}
+		address, secure := r.Address()
+		require.Equal(t, want.address, address, endpoint)
+		require.Equal(t, want.secure, secure, endpoint)
+		require.Equal(t, want.unguarded, r.Unprotected(), endpoint)
+		r.Kind = "local"
+		require.False(t, r.Unprotected(), "a folder has no endpoint")
+	}
+}

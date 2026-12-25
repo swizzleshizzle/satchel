@@ -101,7 +101,7 @@ type home struct {
 }
 
 func loadHome(cmd *cobra.Command) (home, error) {
-	e, err := loadEnv()
+	e, err := loadEnv(cmd.ErrOrStderr())
 	if err != nil {
 		return home{}, err
 	}

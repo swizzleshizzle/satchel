@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"path/filepath"
 
@@ -26,7 +27,9 @@ type env struct {
 	domain func(name string) (crypt.Domain, error)
 }
 
-func loadEnv() (env, error) {
+// loadEnv also warns, on errOut, of what in the config puts the user's data at
+// risk. It is called once by each command.
+func loadEnv(errOut io.Writer) (env, error) {
 	dir := config.Dir()
 	c, err := config.Load(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -48,6 +51,7 @@ func loadEnv() (env, error) {
 	if err != nil {
 		return env{}, fmt.Errorf("open replicas: %w", err)
 	}
+	warnUnprotected(errOut, c.Replicas)
 	root, err := crypt.LoadRoot(filepath.Join(dir, rootKeyName))
 	if err != nil {
 		return env{}, err
@@ -64,4 +68,16 @@ func loadEnv() (env, error) {
 			return crypt.SessionDomain(root, name), nil
 		},
 	}, nil
+}
+
+// warnUnprotected warns of replicas that are reached without encryption. The
+// secret key itself is never sent, only what is signed with it.
+func warnUnprotected(w io.Writer, replicas []config.ReplicaConfig) {
+	for _, r := range replicas {
+		if r.Unprotected() {
+			fmt.Fprintf(w, "WARNING: replica %q is reached over plain http://, so anyone on the way there can read the "+
+				"access key ID and the names of what is stored, repeat a signed request while its signature is valid, "+
+				"and change or hold back what is sent: use an https:// endpoint\n", r.Name)
+		}
+	}
 }

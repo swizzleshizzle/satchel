@@ -27,7 +27,7 @@ func newDebugCmd() *cobra.Command {
 		Short: "Print every path in a session's latest snapshot",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			e, err := loadEnv()
+			e, err := loadEnv(cmd.ErrOrStderr())
 			var d crypt.Domain
 			if err == nil {
 				d, err = e.domain(args[0])

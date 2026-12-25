@@ -33,7 +33,7 @@ func newDestroyCmd() *cobra.Command {
 				if err != nil || id <= 0 {
 					return fmt.Errorf("%q is not an instance ID", args[0])
 				}
-				e, err := loadEnv()
+				e, err := loadEnv(cmd.ErrOrStderr())
 				if err != nil {
 					return err
 				}

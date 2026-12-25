@@ -27,7 +27,7 @@ func newCheckCmd() *cobra.Command {
 		Short: "Verify every copy of a session's latest snapshot and repair what can be",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			e, err := loadEnv()
+			e, err := loadEnv(cmd.ErrOrStderr())
 			var d crypt.Domain
 			if err == nil {
 				d, err = e.domain(args[0])
