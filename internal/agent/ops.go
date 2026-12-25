@@ -272,6 +272,9 @@ func (s *Server) save(ctx context.Context, c *configuration) error {
 }
 
 func (s *Server) setSnapshot(id string) {
+	// A record being written must not put the previous ID back.
+	s.recordMu.Lock()
+	defer s.recordMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.snapshot = id

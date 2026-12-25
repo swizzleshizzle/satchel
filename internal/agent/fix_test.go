@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -552,22 +553,50 @@ func (r manifestFails) Put(ctx context.Context, name string, data []byte) error 
 	return r.Backend.Put(ctx, name, data)
 }
 
-// lockRecord stops the session's record from being written.
+// lockRecord stops the session's record from being written, by root too: a
+// folder that is not empty stands where the file goes.
 func lockRecord(t *testing.T, h *harness) (unlock func()) {
 	t.Helper()
-	dir := filepath.Dir(h.s.statePath)
-	require.NoError(t, os.Chmod(dir, 0o500))
-	unlock = func() { require.NoError(t, os.Chmod(dir, 0o700)) }
-	// In case the test ends before it has unlocked; the folder may be gone.
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	return unlock
+	path, aside := h.s.statePath, h.s.statePath+".aside"
+	moved := os.Rename(path, aside)
+	if !errors.Is(moved, fs.ErrNotExist) {
+		require.NoError(t, moved)
+	}
+	require.NoError(t, os.MkdirAll(filepath.Join(path, "in-the-way"), 0o700))
+	return func() {
+		require.NoError(t, os.RemoveAll(path))
+		if moved == nil {
+			require.NoError(t, os.Rename(aside, path))
+		}
+	}
+}
+
+// An ID set while the record is being written must not be written back over.
+func TestRecordWriteKeepsANewerSnapshotID(t *testing.T) {
+	h := newHarness(t)
+	const id = "20260102T030405Z-0a0b0c0d"
+	set := make(chan struct{})
+	require.NoError(t, h.s.writeRecord(func(r *sessionRecord) {
+		r.Own = true
+		go func() {
+			defer close(set)
+			h.s.setSnapshot(id)
+		}()
+		// Long enough for it to happen now, if nothing holds it back.
+		select {
+		case <-set:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}))
+	<-set
+	assert.Equal(t, id, h.s.status().Snapshot)
 }
 
 // A first save that half succeeds leaves a snapshot behind, so the home machine
 // no longer calls the session new. Its tree must stay usable all the same.
 func TestOwnSessionStaysOpenAfterAFailedFirstSave(t *testing.T) {
-	for name, fail := range map[string]func(h *harness) (mend func()){
-		"the last manifest write": func(h *harness) func() {
+	for name, fail := range map[string]func(t *testing.T, h *harness) (mend func()){
+		"the last manifest write": func(t *testing.T, h *harness) func() {
 			c := h.s.configured()
 			replicas, err := backend.Open(c.Replicas)
 			require.NoError(t, err)
@@ -576,7 +605,7 @@ func TestOwnSessionStaysOpenAfterAFailedFirstSave(t *testing.T) {
 			c.store = store.New(replicas, store.LimitsFor(c.Replicas), testPol)
 			return func() {}
 		},
-		"the record write": func(h *harness) func() { return lockRecord(t, h) },
+		"the record write": lockRecord,
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
@@ -586,7 +615,7 @@ func TestOwnSessionStaysOpenAfterAFailedFirstSave(t *testing.T) {
 			s.Replicas = append(s.Replicas, config.ReplicaConfig{Name: "second", Kind: "local", Path: t.TempDir()})
 			configure(t, c, s)
 			h.put("work/a", "a")
-			mend := fail(h)
+			mend := fail(t, h)
 			require.NoError(t, c.Snapshot(t.Context()))
 			_, err := c.WaitState(t.Context(), "ready", wait)
 			require.Error(t, err)
