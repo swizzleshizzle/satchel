@@ -12,6 +12,7 @@ import (
 
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/envknob"
+	"tailscale.com/ipn"
 	"tailscale.com/logtail"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tsnet"
@@ -29,6 +30,7 @@ type Node struct {
 	listen func(network, addr string) (net.Listener, error)
 	dial   dialFunc
 	whois  func(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error)
+	rename func(ctx context.Context, hostname string) error
 	close  func() error
 }
 
@@ -62,7 +64,11 @@ func Start(ctx context.Context, hostname, authKey, stateDir string) (*Node, erro
 		listen: srv.Listen,
 		dial:   splitDial(srv.LookupIP, srv.Dial, (&net.Dialer{}).DialContext),
 		whois:  client.WhoIs,
-		close:  srv.Close,
+		rename: func(ctx context.Context, hostname string) error {
+			_, err := client.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{Hostname: hostname}, HostnameSet: true})
+			return err
+		},
+		close: srv.Close,
 	}, nil
 }
 
@@ -84,6 +90,22 @@ func startError(ctx context.Context, err error, authKey string) error {
 		return fmt.Errorf("join tailnet: %w", ctxErr)
 	}
 	return fmt.Errorf("join tailnet: %s", redact(err.Error(), authKey))
+}
+
+// Rename gives the node a new hostname while it stays connected. An ephemeral
+// node must not be restarted for this: closing it logs it out.
+func (n *Node) Rename(ctx context.Context, hostname string) error {
+	switch {
+	case hostname == "":
+		// Tailscale would fall back to the machine's own name.
+		return errors.New("rename node: no hostname")
+	case n.rename == nil:
+		return errors.New("rename node: not joined to a tailnet")
+	}
+	if err := n.rename(ctx, hostname); err != nil {
+		return fmt.Errorf("rename node to %s: %w", hostname, err)
+	}
+	return nil
 }
 
 // Listen accepts connections made to this node over the tailnet.

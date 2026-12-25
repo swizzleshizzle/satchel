@@ -7,6 +7,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -90,7 +91,7 @@ type Server struct {
 	mu        sync.Mutex
 	hostname  string
 	authKey   string
-	conf      *configuration // nil until configure; never changed once set
+	conf      *configuration // nil until configure; replaced, never changed
 	secrets   []string       // everything that must not appear in a message
 	state     string
 	snapshot  string
@@ -253,7 +254,7 @@ func runCommand(ctx context.Context, args ...string) ([]byte, error) {
 
 // writeReply sends v as JSON.
 func writeReply(w http.ResponseWriter, code int, v any) {
-	data, err := marshal(v)
+	data, err := json.Marshal(v)
 	if err != nil {
 		log.Printf("encode a reply: %v", err)
 		code, data = http.StatusInternalServerError, []byte(`{"error":"could not encode the reply"}`)

@@ -915,6 +915,29 @@ func TestSecondOperationRefused(t *testing.T) {
 	waitState(t, c, "ready")
 }
 
+func TestRestoreRefusedWhileAJobRuns(t *testing.T) {
+	h := newHarness(t)
+	c := h.serve(allowAll)
+	configure(t, c, settings(t))
+	h.put("work/a", "a")
+	require.NoError(t, c.Snapshot(t.Context()))
+	waitState(t, c, "ready")
+	require.NoError(t, os.Remove(filepath.Join(h.root, "work/a")))
+	dir := startJob(t, c, stubbornJob, time.Minute)
+
+	err := c.Restore(t.Context())
+	require.ErrorContains(t, err, "409")
+	assert.ErrorContains(t, err, "job is already running")
+	assert.Equal(t, "ready", waitState(t, c, "ready").State)
+	assert.NoFileExists(t, filepath.Join(h.root, "work/a"))
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "quit"), nil, 0o600))
+	require.Eventually(t, func() bool { return h.s.jobs.Status().State == "exited" }, wait, tick)
+	require.NoError(t, c.Restore(t.Context()))
+	waitState(t, c, "ready")
+	assert.Equal(t, "a", h.read("work/a"))
+}
+
 func TestErrorKindsSurviveTheAPI(t *testing.T) {
 	for _, target := range []error{store.ErrStorageLimit, job.ErrStopTimeout, job.ErrNotSaved, snapshot.ErrNoSnapshot, envdiff.ErrBusy} {
 		data, err := json.Marshal((&Server{}).failure(errors.Join(errors.New("while testing"), target)))
@@ -1073,6 +1096,8 @@ func TestFailedRekeyTakesAnotherKey(t *testing.T) {
 	require.ErrorContains(t, err, "refused")
 	assert.NotContains(t, err.Error(), "tskey-used")
 
+	// The first join, the refused one and the agent's own retry.
+	require.Eventually(t, func() bool { return len(h.joins()) >= 3 }, wait, tick)
 	require.NoError(t, Rekey(t.Context(), h.s.socket, "tskey-good"))
 	assert.True(t, h.serving())
 	assert.Equal(t, "tskey-good", h.node().key)

@@ -1,0 +1,175 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"time"
+
+	"satchel/internal/compat"
+	"satchel/internal/job"
+)
+
+// The control API.
+
+// factsTimeout is below the client's own limit, so that it hears why.
+const factsTimeout = 25 * time.Second
+
+// Gate says whether the sender of a request may control the agent.
+type Gate func(r *http.Request) bool
+
+// handler serves the API to those gate lets through.
+func (s *Server) handler(gate Gate) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, _ *http.Request) {
+		writeReply(w, http.StatusOK, s.status())
+	})
+	mux.HandleFunc("GET /v1/facts", s.handleFacts)
+	mux.HandleFunc("POST /v1/configure", s.handleConfigure)
+	for path, h := range map[string]http.HandlerFunc{
+		"/v1/secrets":    s.handleSecrets,
+		"/v1/restore":    s.accept(s.restore),
+		"/v1/snapshot":   s.accept(s.snapshotNow),
+		"/v1/promote":    s.handlePromote,
+		"/v1/job/start":  s.handleStart,
+		"/v1/job/resume": s.handleResume,
+		"/v1/job/stop":   s.accept(s.stopJob),
+	} {
+		mux.HandleFunc("POST "+path, s.needConfigured(h))
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !gate(r) {
+			writeReply(w, http.StatusForbidden, Failure{Message: "not allowed to control this agent"})
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// needConfigured answers before the request is looked at.
+func (s *Server) needConfigured(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.configured() == nil {
+			s.refuse(w, http.StatusConflict, errNotConfigured)
+			return
+		}
+		h(w, r)
+	}
+}
+
+// refuse answers with err. code is used unless err says that the request came
+// at the wrong time.
+func (s *Server) refuse(w http.ResponseWriter, code int, err error) {
+	for _, conflict := range []error{errNotConfigured, errBusy, errOtherSession, job.ErrRunning, job.ErrNoJob} {
+		if errors.Is(err, conflict) {
+			code = http.StatusConflict
+		}
+	}
+	writeReply(w, code, s.failure(err))
+}
+
+// decode reads a body of at most limit bytes into v, and answers if it cannot.
+// The decoder's own message is not passed on: it may quote a key.
+func (s *Server) decode(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(v)
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		s.refuse(w, http.StatusRequestEntityTooLarge, fmt.Errorf("the request is larger than %d bytes", limit))
+	case err != nil:
+		s.refuse(w, http.StatusBadRequest, errors.New("the request is not the JSON expected"))
+	}
+	return err == nil
+}
+
+// done answers a request that has been carried out, or says why it was not.
+func (s *Server) done(w http.ResponseWriter, code int, err error) {
+	if err != nil {
+		s.refuse(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeReply(w, code, struct{}{})
+}
+
+// accept starts an operation; its result is in the status.
+func (s *Server) accept(begin func() error) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		s.done(w, http.StatusAccepted, begin())
+	}
+}
+
+func (s *Server) handleConfigure(w http.ResponseWriter, r *http.Request) {
+	var wire wireSettings
+	if !s.decode(w, r, maxBody, &wire) {
+		return
+	}
+	settings, err := wire.settings()
+	if err == nil {
+		err = s.configure(settings)
+	}
+	if err != nil {
+		s.refuse(w, http.StatusBadRequest, err)
+		return
+	}
+	writeReply(w, http.StatusOK, struct{}{})
+}
+
+func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request) {
+	var req secretsRequest
+	if !s.decode(w, r, maxSecretsBody, &req) {
+		return
+	}
+	if err := checkSecrets(s.Root, s.ShmDir, req.Files); err != nil {
+		s.refuse(w, http.StatusBadRequest, err)
+		return
+	}
+	s.done(w, http.StatusOK, writeSecrets(s.Root, s.ShmDir, req.Files))
+}
+
+func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
+	var req promoteRequest
+	if !s.decode(w, r, maxBody, &req) {
+		return
+	}
+	if !validHostname.MatchString(req.Hostname) {
+		s.refuse(w, http.StatusBadRequest, fmt.Errorf("%q is not a hostname", req.Hostname))
+		return
+	}
+	s.done(w, http.StatusOK, s.rename(r.Context(), req.Hostname))
+}
+
+func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
+	var spec job.Spec
+	if !s.decode(w, r, maxBody, &spec) {
+		return
+	}
+	if len(spec.Command) == 0 {
+		s.refuse(w, http.StatusBadRequest, errors.New("empty command"))
+		return
+	}
+	s.done(w, http.StatusOK, s.startJob(func() error { return s.jobs.Start(spec) }))
+}
+
+func (s *Server) handleResume(w http.ResponseWriter, _ *http.Request) {
+	s.done(w, http.StatusOK, s.startJob(s.jobs.Resume))
+}
+
+func (s *Server) handleFacts(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), factsTimeout)
+	defer cancel()
+	cpuinfo, err := os.Open(s.cpuinfo)
+	if err != nil {
+		s.refuse(w, http.StatusInternalServerError, err)
+		return
+	}
+	defer cpuinfo.Close()
+	facts, err := compat.Collect(ctx, s.run, cpuinfo)
+	if err != nil {
+		s.refuse(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeReply(w, http.StatusOK, facts)
+}

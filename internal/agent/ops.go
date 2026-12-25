@@ -129,6 +129,10 @@ func (s *Server) begin(state string, fn func(ctx context.Context, c *configurati
 		return errNotConfigured
 	case s.busy():
 		return errBusy
+	// A restore would write under the job's feet. opGate keeps one from
+	// starting between this look and the change of state.
+	case state == stateRestoring && s.jobs.Status().State == "running":
+		return job.ErrRunning
 	}
 	c := s.conf
 	s.state, s.lastError = state, nil
