@@ -9,6 +9,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"satchel/internal/job"
 	"satchel/internal/proof"
 )
 
@@ -74,6 +77,7 @@ func everything(ctx context.Context, c *Client, s Settings) map[string]error {
 		"status": status, "wait": waited, "fetch": fetched, "facts": facts, "stop": stopped,
 		"configure": c.Configure(ctx, s), "secrets": c.PushSecrets(ctx, []SecretFile{{Path: "/a", Data: []byte("b")}}),
 		"restore": c.Restore(ctx), "snapshot": c.Snapshot(ctx), "resume": c.ResumeJob(ctx),
+		"start":   c.StartJob(ctx, job.Spec{Command: []string{"a"}}),
 		"promote": c.Promote(ctx, "satchel-demo"),
 	}
 }
@@ -345,4 +349,42 @@ func TestARefusalFromAnotherDeviceIsANewOne(t *testing.T) {
 	cl.refusedFor = 10 * tick
 	_, err := cl.WaitState(t.Context(), "idle", 60*tick)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+// localAt is a listener whose connections say that they arrived at local, as those
+// of a tailnet node say its address.
+type localAt struct {
+	net.Listener
+	local net.Addr
+}
+
+type localConn struct {
+	net.Conn
+	local net.Addr
+}
+
+func (l localAt) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	return localConn{conn, l.local}, err
+}
+
+func (c localConn) LocalAddr() net.Addr { return c.local }
+
+// Both ends have to call the address the same, or no agent could prove itself. The
+// peers are as mesh.LookupSession returns them, which its own test shows.
+func TestProofUnderTheAddressesOfATailnet(t *testing.T) {
+	for peer, arrived := range map[string]string{
+		"100.64.0.1": "100.64.0.1:7777", "fd7a:115c:a1e0::1": "[fd7a:115c:a1e0:0::1]:7777",
+	} {
+		h := newHarness(t)
+		require.NoError(t, h.s.load())
+		srv := httptest.NewUnstartedServer(h.s.handler(allowAll))
+		srv.Config.ConnContext = arrivedAt
+		srv.Listener = localAt{srv.Listener, net.TCPAddrFromAddrPort(netip.MustParseAddrPort(arrived))}
+		srv.Start()
+		t.Cleanup(srv.Close)
+		c := newTestClient(peers{order: []string{peer}, dials: map[string]func(context.Context) (net.Conn, error){peer: at(srv).dial}})
+		_, err := c.Status(t.Context())
+		assert.NoError(t, err, peer)
+	}
 }
