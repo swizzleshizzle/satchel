@@ -218,6 +218,30 @@ func TestUpReconnectsAContainerRestartedByHand(t *testing.T) {
 	}
 }
 
+// A second copy of a session that runs elsewhere must not get back on the tailnet.
+func TestUpNeverReconnectsAContainerOfASessionThatIsElsewhere(t *testing.T) {
+	for name, machine := range map[string]rented{
+		"running": {in: vast.Instance{ID: 7, Status: "running"}},
+		// Then only one that answers may be taken for the session.
+		"gone": {err: vast.ErrNoInstance},
+	} {
+		for _, takeOver := range []bool{false, true} {
+			r := newRig(t)
+			r.lease("vast:7")
+			r.save("img:1")
+			r.state = runtime.State{Status: "running", Image: "img:1"}
+			r.answers = map[string]agent.Status{}
+			r.h.containers = restartedByHand{r}
+			r.h.rentals = machine
+			require.Error(t, r.up(takeOver), name)
+			assert.NotContains(t, r.events, "mint", name)
+			assert.NotContains(t, r.events, "rekey", name)
+			assert.Empty(t, r.forgot, name)
+			assert.Equal(t, "vast:7", r.holder(), name)
+		}
+	}
+}
+
 func TestUpAfterAKilledRollbackSaysThatTheJobIsStopped(t *testing.T) {
 	r, _ := leftover(t)
 	require.NoError(t, r.up(true))
