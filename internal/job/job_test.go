@@ -35,14 +35,23 @@ func sh(dir, script string) Spec {
 	return Spec{Command: []string{"sh", "-c", script}, Dir: dir, StopTimeout: 5 * time.Second}
 }
 
-// cleanup kills the current job's whole group. Only tests may SIGKILL.
+// cleanup kills whatever job m has when the test ends. It is registered before
+// the job starts, so that a failing Start assertion cannot leak a process. Only
+// tests may SIGKILL.
 func cleanup(t *testing.T, m *Manager) {
 	t.Helper()
-	m.mu.Lock()
-	r := m.cur
-	m.mu.Unlock()
-	require.NotNil(t, r)
 	t.Cleanup(func() {
+		m.mu.Lock()
+		r := m.cur
+		m.mu.Unlock()
+		if r == nil {
+			return
+		}
+		select {
+		case <-r.done:
+			return
+		default:
+		}
 		_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGKILL) // already gone is fine
 		select {
 		case <-r.done:
@@ -54,8 +63,8 @@ func cleanup(t *testing.T, m *Manager) {
 
 func start(t *testing.T, m *Manager, s Spec) {
 	t.Helper()
-	require.NoError(t, m.Start(s))
 	cleanup(t, m)
+	require.NoError(t, m.Start(s))
 }
 
 func waitFile(t *testing.T, path string) {
@@ -152,7 +161,10 @@ func TestStopAgainAfterTimeoutSignalsAgain(t *testing.T) {
 func TestStopCancelled(t *testing.T) {
 	work := t.TempDir()
 	m := New(t.TempDir())
-	start(t, m, sh(work, exitOnSecondTerm))
+	start(t, m, sh(work, `trap 'echo x >> terms' TERM
+echo > ready
+i=0; while [ ! -e go ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done
+exit 7`))
 	waitFile(t, filepath.Join(work, "ready"))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -160,6 +172,9 @@ func TestStopCancelled(t *testing.T) {
 	wasRunning, _, err := m.Stop(ctx)
 	require.ErrorIs(t, err, context.Canceled)
 	assert.True(t, wasRunning)
+	// Long enough for the trap to run, so a TERM sent in error is counted
+	// rather than merged with the next one.
+	time.Sleep(200 * time.Millisecond)
 	assert.NoFileExists(t, filepath.Join(work, "terms"), "an already cancelled Stop must not signal")
 
 	// Cancelled while waiting: the job stays, and a later Stop signals again.
@@ -170,9 +185,12 @@ func TestStopCancelled(t *testing.T) {
 	require.ErrorIs(t, (<-first).err, context.Canceled)
 	assert.Equal(t, "running", m.Status().State)
 
-	_, st, err := m.Stop(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, 7, st.ExitCode)
+	second := stopAsync(m, context.Background())
+	require.Eventually(t, func() bool { return read(t, filepath.Join(work, "terms")) == "x\nx\n" },
+		5*time.Second, 5*time.Millisecond)
+	require.NoError(t, os.WriteFile(filepath.Join(work, "go"), nil, 0o600))
+	assert.Equal(t, 7, (<-second).st.ExitCode)
+	assert.Equal(t, "x\nx\n", read(t, filepath.Join(work, "terms")))
 }
 
 func TestConcurrentStopStatusAndStart(t *testing.T) {
@@ -247,15 +265,15 @@ func TestResumeFromSavedSpec(t *testing.T) {
 
 	next := New(dir)
 	assert.Equal(t, Status{State: "none"}, next.Status())
-	require.NoError(t, next.Resume())
 	cleanup(t, next)
+	require.NoError(t, next.Resume())
 	waitExited(t, next)
 
 	assert.Equal(t, "x\nx\n", read(t, filepath.Join(work, "runs")))
 	log := read(t, filepath.Join(dir, "job.log"))
 	assert.Contains(t, log, "run 1 oops\ntail\n")
 	assert.Contains(t, log, "run 2 oops\ntail\n")
-	assert.Equal(t, 2, strings.Count(log, "job started"))
+	assert.Equal(t, 2, strings.Count(log, "job starting"))
 	assert.Equal(t, 2, strings.Count(log, "job ended: exit status 0"))
 }
 
@@ -328,13 +346,15 @@ echo > ready
 `+idle))
 	waitFile(t, filepath.Join(work, "ready"))
 
-	_, _, err := m.Stop(context.Background())
-	require.NoError(t, err)
+	stopped := stopAsync(m, context.Background())
+	// The main process has gone and the child is still at work.
+	waitLog(t, m, "still running")
 	before := len(read(t, filepath.Join(work, "ticks")))
 	require.Eventually(t, func() bool { return len(read(t, filepath.Join(work, "ticks"))) > before+2 },
 		5*time.Second, 10*time.Millisecond, "the child is gone")
 	assert.NoFileExists(t, filepath.Join(work, "child-term"))
 	require.NoError(t, os.WriteFile(filepath.Join(work, "quit"), nil, 0o600))
+	require.NoError(t, (<-stopped).err)
 }
 
 func TestJobDoesNotSeeAgentSecrets(t *testing.T) {
@@ -397,12 +417,256 @@ func TestUnsavedJobIsStillTracked(t *testing.T) {
 	// A folder where job.json belongs makes the final rename fail.
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "job.json"), 0o700))
 	m := New(dir)
-	err := m.Start(sh(t.TempDir(), idle))
-	require.ErrorContains(t, err, "started but not saved")
 	cleanup(t, m)
+	err := m.Start(sh(t.TempDir(), idle))
+	require.ErrorIs(t, err, ErrNotSaved)
 	assert.Equal(t, "running", m.Status().State)
 
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	assert.Len(t, entries, 2, "no temporary file left behind")
+}
+
+func TestStartAgainAfterStop(t *testing.T) {
+	work := t.TempDir()
+	m := New(t.TempDir())
+	start(t, m, sh(work, saveOnTerm))
+	waitFile(t, filepath.Join(work, "ready"))
+	_, _, err := m.Stop(context.Background())
+	require.NoError(t, err)
+
+	require.NoError(t, os.Remove(filepath.Join(work, "ready")))
+	require.NoError(t, m.Start(sh(work, saveOnTerm)))
+	waitFile(t, filepath.Join(work, "ready"))
+	assert.Equal(t, Status{State: "running"}, m.Status())
+	wasRunning, st, err := m.Stop(context.Background())
+	require.NoError(t, err)
+	assert.True(t, wasRunning)
+	assert.Equal(t, Status{State: "exited"}, st)
+}
+
+// A slow disk during Start must not hold up Status, nor a Stop that gives up.
+func TestSlowStartBlocksNeitherStatusNorCancel(t *testing.T) {
+	m := New(t.TempDir())
+	syncing, release := make(chan struct{}), make(chan struct{})
+	m.sync = func(f *os.File) error {
+		close(syncing)
+		<-release
+		return f.Sync()
+	}
+	cleanup(t, m)
+	started := make(chan error, 1)
+	work := t.TempDir()
+	go func() { started <- m.Start(sh(work, saveOnTerm)) }()
+	<-syncing
+
+	status := make(chan Status, 1)
+	go func() { status <- m.Status() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	cancelled := stopAsync(m, ctx)
+	select {
+	case st := <-status:
+		assert.Equal(t, Status{State: "none"}, st)
+	case <-time.After(2 * time.Second):
+		t.Error("Status waited for the disk")
+	}
+	select {
+	case r := <-cancelled:
+		assert.ErrorIs(t, r.err, context.DeadlineExceeded)
+	case <-time.After(2 * time.Second):
+		t.Error("a cancelled Stop waited for the disk")
+	}
+
+	// A Stop that does wait must stop the job being started, not miss it.
+	waiting := stopAsync(m, context.Background())
+	select {
+	case <-waiting:
+		t.Error("Stop returned while the job was still being started")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	require.NoError(t, <-started)
+	r := <-waiting
+	require.NoError(t, r.err)
+	assert.True(t, r.wasRunning)
+}
+
+// exists reports the file without failing the test.
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func TestStopReachesTrainerBehindWrapper(t *testing.T) {
+	work := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(work, "train.sh"), []byte(saveOnTerm), 0o600))
+	m := New(t.TempDir())
+	// The second command keeps sh from handing its process over to the script.
+	start(t, m, sh(work, "sh train.sh\necho after"))
+	waitFile(t, filepath.Join(work, "ready"))
+
+	wasRunning, st, err := m.Stop(context.Background())
+	require.NoError(t, err)
+	assert.True(t, wasRunning)
+	assert.Equal(t, Status{State: "exited", ExitCode: -1, Signaled: true}, st)
+	assert.True(t, exists(filepath.Join(work, "saved")), "Stop returned before the save")
+}
+
+// leftover ends its main process with status 0 while a child lives on until the
+// file "quit" appears or it gets SIGTERM.
+const leftover = `sh -c 'trap "echo > child-term; exit 0" TERM
+echo > child-ready
+i=0; while [ ! -e quit ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done' &
+i=0; while [ ! -e child-ready ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done`
+
+func waitLog(t *testing.T, m *Manager, text string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		b, err := os.ReadFile(filepath.Join(m.dir, "job.log"))
+		return err == nil && strings.Contains(string(b), text)
+	}, 5*time.Second, 5*time.Millisecond, "waiting for %q in the log", text)
+}
+
+func TestLeftoverKeepsJobRunning(t *testing.T) {
+	work := t.TempDir()
+	m := New(t.TempDir())
+	start(t, m, sh(work, leftover))
+	waitLog(t, m, "job ended: exit status 0; other processes are still running")
+
+	assert.Equal(t, Status{State: "running"}, m.Status())
+	assert.ErrorIs(t, m.Start(sh(work, "true")), ErrRunning)
+	assert.NotContains(t, read(t, filepath.Join(m.dir, "job.log")), "last process")
+
+	require.NoError(t, os.WriteFile(filepath.Join(work, "quit"), nil, 0o600))
+	waitExited(t, m)
+	assert.Contains(t, read(t, filepath.Join(m.dir, "job.log")), "the last process is gone")
+	assert.NoFileExists(t, filepath.Join(work, "child-term"))
+}
+
+func TestStopEndsLeftoverAtOnce(t *testing.T) {
+	work := t.TempDir()
+	m := New(t.TempDir())
+	// The default grace is far longer than StopTimeout: only an immediate
+	// SIGTERM can succeed.
+	start(t, m, sh(work, leftover+"\nexit 5"))
+	waitLog(t, m, "still running")
+
+	wasRunning, st, err := m.Stop(context.Background())
+	require.NoError(t, err)
+	assert.True(t, wasRunning)
+	assert.Equal(t, Status{State: "exited", ExitCode: 5}, st)
+	assert.FileExists(t, filepath.Join(work, "child-term"))
+}
+
+// busyChild traps TERM in the main process, which exits 0 and leaves a child
+// working until the file "quit" appears or it gets SIGTERM.
+const busyChild = `trap 'echo > main-got-term; exit 0' TERM
+sh -c 'trap "echo > child-term; exit 0" TERM
+echo > child-ready
+i=0; while [ ! -e quit ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done' &
+i=0; while [ ! -e child-ready ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done
+echo > ready
+` + idle
+
+func TestBackgroundSaveGetsGrace(t *testing.T) {
+	work := t.TempDir()
+	m := New(t.TempDir())
+	start(t, m, sh(work, `trap 'echo > main-got-term; exit 0' TERM
+sh -c 'trap "echo > child-term" TERM
+echo > child-ready
+i=0; while [ ! -e main-got-term ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done
+sleep 0.3; echo > saved' &
+i=0; while [ ! -e child-ready ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done
+echo > ready
+`+idle))
+	waitFile(t, filepath.Join(work, "ready"))
+
+	_, st, err := m.Stop(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, Status{State: "exited"}, st)
+	assert.True(t, exists(filepath.Join(work, "saved")), "Stop returned before the save")
+	assert.NoFileExists(t, filepath.Join(work, "child-term"))
+}
+
+func TestGraceRunsOut(t *testing.T) {
+	work := t.TempDir()
+	m := New(t.TempDir())
+	m.grace = 300 * time.Millisecond
+	start(t, m, sh(work, busyChild))
+	waitFile(t, filepath.Join(work, "ready"))
+
+	began := time.Now()
+	_, st, err := m.Stop(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, Status{State: "exited"}, st)
+	assert.GreaterOrEqual(t, time.Since(began), m.grace)
+	assert.FileExists(t, filepath.Join(work, "child-term"))
+}
+
+func TestCancelDuringGraceSignalsNothing(t *testing.T) {
+	work := t.TempDir()
+	m := New(t.TempDir())
+	m.grace = 200 * time.Millisecond
+	start(t, m, sh(work, busyChild))
+	waitFile(t, filepath.Join(work, "ready"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	first := stopAsync(m, ctx)
+	waitLog(t, m, "still running")
+	cancel()
+	require.ErrorIs(t, (<-first).err, context.Canceled)
+	time.Sleep(2 * m.grace)
+	assert.NoFileExists(t, filepath.Join(work, "child-term"))
+	assert.Equal(t, "running", m.Status().State)
+}
+
+func TestStopTimeoutWithStubbornLeftover(t *testing.T) {
+	work := t.TempDir()
+	m := New(t.TempDir())
+	s := sh(work, `sh -c 'trap "echo x >> child-terms" TERM
+echo > child-ready
+i=0; while [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done' &
+i=0; while [ ! -e child-ready ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done`)
+	s.StopTimeout = 300 * time.Millisecond
+	start(t, m, s)
+	waitLog(t, m, "still running")
+
+	for _, terms := range []string{"x\n", "x\nx\n"} {
+		wasRunning, st, err := m.Stop(context.Background())
+		require.ErrorIs(t, err, ErrStopTimeout)
+		assert.True(t, wasRunning)
+		assert.Equal(t, "running", st.State)
+		assert.Equal(t, terms, read(t, filepath.Join(work, "child-terms")), "one SIGTERM per Stop")
+	}
+}
+
+// On a rented host nothing may reap orphans, and a zombie still answers signal 0.
+func TestZombieDoesNotKeepJobRunning(t *testing.T) {
+	work := t.TempDir()
+	m := New(t.TempDir())
+	// The holder leaves the group without ever reaping its child, which stays
+	// behind in the group as a zombie.
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(filepath.Join(work, "holder")); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	start(t, m, sh(work, `sh -c 'sleep 0.05 & echo $$ > holder; exec setsid sleep 20' &
+sleep 0.3`))
+	waitExited(t, m)
+
+	pgid := m.cur.cmd.Process.Pid
+	assert.NoError(t, syscall.Kill(-pgid, 0), "no zombie left, so this test proves nothing")
+}
+
+func TestParseStat(t *testing.T) {
+	state, pgrp, err := parseStat([]byte("12 (a) Z 9 (b c)) S 1 34 34 0 -1"))
+	require.NoError(t, err)
+	assert.Equal(t, byte('S'), state)
+	assert.Equal(t, 34, pgrp)
+	_, _, err = parseStat([]byte("garbage"))
+	assert.Error(t, err)
 }
