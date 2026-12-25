@@ -166,6 +166,8 @@ func TestGetHealthRejectsNonsense(t *testing.T) {
 		"no copies":        {Health: store.Health{Replicas: 2, Chunks: 3}},
 		"negative copies":  {Health: store.Health{Replicas: 2, Chunks: 3, Lost: 1, MinCopies: -1}},
 		"negative lost":    {Health: store.Health{Replicas: 2, Chunks: 3, Lost: -1, MinCopies: 2}},
+		"more copies":      {Health: store.Health{Replicas: 2, Chunks: 3, MinCopies: 3}},
+		"more lost":        {Health: store.Health{Replicas: 2, Chunks: 3, Lost: 4}},
 		"negative, unread": {Health: store.Health{MinCopies: -1}, Unreadable: true},
 		"odd snapshot":     {Health: ok, Snapshot: "\x1b[2J"},
 	} {

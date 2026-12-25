@@ -255,6 +255,73 @@ func TestCheckLeavesTheRecordWhenAReplicaDoesNotAnswer(t *testing.T) {
 	assert.Equal(t, before, saved(t, f, "demo"))
 }
 
+// The chunks were checked and the manifest then could not be: what is lost must
+// not be forgotten with it.
+func TestCheckKeepsTheDamageWhenTheManifestCannotBeChecked(t *testing.T) {
+	f := newFixture(t, nil)
+	m := f.save(t, "demo", time.Now(), map[string]string{"/a": "one"})
+	_, _, err := check(t, f, "demo")
+	require.NoError(t, err)
+	remove(t, fileChunk(t, f, "demo", "/a").Chunks[0], f.home, f.remote)
+	require.NoError(t, os.Remove(manifestFile(f.remote, m)))
+	// The manifest is missing there, and cannot be put back.
+	stuck := f
+	stuck.st = store.New([]backend.Backend{backend.NewLocal("home", f.home), readOnly{backend.NewLocal("r2", f.remote)}}, nil, testPol)
+
+	out, errOut, err := check(t, stuck, "demo")
+	require.ErrorContains(t, err, "read only")
+	require.ErrorContains(t, err, "are lost")
+	assert.True(t, strings.HasPrefix(out, "demo: DAMAGED: 1 of "), out)
+	assert.Contains(t, errOut, "  /a\n")
+	assert.Equal(t, 1, saved(t, f, "demo").Lost)
+}
+
+// With nothing lost there is no result to keep: half a check says nothing of
+// whether the work is safe.
+func TestCheckSaysTheOldResultStandsWhenTheManifestCannotBeChecked(t *testing.T) {
+	f := newFixture(t, nil)
+	m := f.save(t, "demo", time.Now(), map[string]string{"/a": "one"})
+	_, _, err := check(t, f, "demo")
+	require.NoError(t, err)
+	before := saved(t, f, "demo")
+	require.NoError(t, os.Remove(manifestFile(f.remote, m)))
+	stuck := f
+	stuck.st = store.New([]backend.Backend{backend.NewLocal("home", f.home), readOnly{backend.NewLocal("r2", f.remote)}}, nil, testPol)
+
+	out, _, err := check(t, stuck, "demo")
+	require.ErrorContains(t, err, "read only")
+	require.ErrorContains(t, err, "may still show an older result")
+	assert.Empty(t, out)
+	assert.Equal(t, before, saved(t, f, "demo"))
+}
+
+// readOnly is a replica that takes no manifest.
+type readOnly struct{ backend.Backend }
+
+func (r readOnly) Put(ctx context.Context, name string, data []byte) error {
+	if strings.HasPrefix(name, "snapshots/") {
+		return errors.New("read only")
+	}
+	return r.Backend.Put(ctx, name, data)
+}
+
+// A replica that does not answer for manifests, while home has a good one, is
+// not damage either.
+func TestCheckLeavesTheRecordWhenTheSecondReplicaDoesNotAnswer(t *testing.T) {
+	f := newFixture(t, nil)
+	f.save(t, "demo", time.Now(), map[string]string{"/a": "one"})
+	_, _, err := check(t, f, "demo")
+	require.NoError(t, err)
+	before := saved(t, f, "demo")
+
+	quiet := f
+	quiet.st = store.New([]backend.Backend{backend.NewLocal("home", f.home), silent{backend.NewLocal("r2", f.remote)}}, nil, testPol)
+	out, _, err := check(t, quiet, "demo")
+	require.ErrorContains(t, err, "no answer")
+	assert.Empty(t, out)
+	assert.Equal(t, before, saved(t, f, "demo"))
+}
+
 func TestCheckSavesItsResultWhenAReplicaIsFull(t *testing.T) {
 	f := newFixture(t, nil)
 	f.save(t, "demo", time.Now(), map[string]string{"/a": "one"})

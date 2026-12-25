@@ -83,15 +83,20 @@ func runCheck(ctx context.Context, out, errOut io.Writer, st *store.Store, d cry
 	}
 	// A replica that lacks the manifest can restore nothing, whatever chunks it
 	// has, so its copies count too.
-	manifest, err := st.CheckSealed(ctx, d, "snapshots/"+name+"/"+m.ID)
-	if err != nil {
-		return err
-	}
-	if manifest.Valid == 0 {
+	manifest, manifestErr := st.CheckSealed(ctx, d, "snapshots/"+name+"/"+m.ID)
+	switch {
+	case manifestErr != nil:
+		// Half a check cannot call the work safe, but it can say that it is
+		// damaged, and that must not be lost with the error.
+		if health.Lost == 0 {
+			return fmt.Errorf("%w; `satchel ls` may still show an older result", manifestErr)
+		}
+	case manifest.Valid == 0:
 		return errors.Join(fmt.Errorf("read snapshot %s of %q: %w", m.ID, name, store.ErrCorrupt),
 			saveRecord(ctx, out, st, d, name, session.HealthRecord{Snapshot: m.ID, Unreadable: true}))
+	default:
+		health.MinCopies = min(health.MinCopies, manifest.Valid)
 	}
-	health.MinCopies = min(health.MinCopies, manifest.Valid)
 
 	saveErr := saveRecord(ctx, out, st, d, name, session.HealthRecord{Health: health, Snapshot: m.ID})
 	printFull(errOut, found.Full, manifest.Full, configPath, name)
@@ -104,7 +109,7 @@ func runCheck(ctx context.Context, out, errOut io.Writer, st *store.Store, d cry
 		printLostFiles(errOut, idx, found.Lost)
 	}
 	return errors.Join(fmt.Errorf("%d of %d chunks are lost: the latest snapshot of %q cannot be fully restored",
-		health.Lost, health.Chunks, name), saveErr)
+		health.Lost, health.Chunks, name), manifestErr, saveErr)
 }
 
 // saveRecord dates a result, keeps it and prints it. It is printed even if it

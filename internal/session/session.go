@@ -178,7 +178,7 @@ func (h HealthRecord) plausible() bool {
 	if h.Snapshot != "" && !snapshot.ValidID(h.Snapshot) {
 		return false
 	}
-	if h.MinCopies < 0 || h.Lost < 0 {
+	if h.MinCopies < 0 || h.MinCopies > h.Replicas || h.Lost < 0 || h.Lost > h.Chunks {
 		return false
 	}
 	// An unreadable snapshot has no chunks or copies to count.
