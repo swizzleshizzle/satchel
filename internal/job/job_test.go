@@ -874,8 +874,10 @@ func TestStopReachesTrainerInPipeline(t *testing.T) {
 echo > ready
 ` + idle})
 	m := New(t.TempDir())
-	start(t, m, sh(work, "sh train.sh | cat"))
+	// The trainer can be ready before its reader has even started.
+	start(t, m, sh(work, "sh train.sh | { echo > reading; exec cat; }"))
 	waitFile(t, filepath.Join(work, "ready"))
+	waitFile(t, filepath.Join(work, "reading"))
 
 	_, _, err := m.Stop(context.Background())
 	require.NoError(t, err)
@@ -891,7 +893,9 @@ echo > ready
 
 func TestStopSignalsReaderWhoseWriterIsGone(t *testing.T) {
 	work := t.TempDir()
-	writeScripts(t, work, map[string]string{"reader.sh": pipeReader})
+	// cat returns only once no one holds the write end, so "ready" also says the
+	// writer has gone.
+	writeScripts(t, work, map[string]string{"reader.sh": "cat > /dev/null\n" + pipeReader})
 	m := New(t.TempDir())
 	start(t, m, sh(work, "true | sh reader.sh"))
 	waitFile(t, filepath.Join(work, "ready"))
