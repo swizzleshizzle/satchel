@@ -64,3 +64,14 @@ Tested 2026-12-24 on the home GPU with a small PyTorch project: 800 updates, a c
 - One run was stopped with `SIGTERM` at update 351, its files copied to a new folder, and continued in a new container
 - **All 800 losses and the final weights were identical** to an uninterrupted run. Two uninterrupted runs were identical too
 - This was one GPU. A different GPU model probably won't match exactly
+
+## A real move to Vast and back
+
+Tested 2026-12-25 with the finished code and `examples/finetune` (the real model, Qwen2.5-0.5B).
+
+- The home GPU, with 8 GB, trained at about 1 step per second and used 6,963 MiB
+- The session moved to a rented RTX 3090 at $0.382 per hour and came home while training: **1,020 steps, none missing or repeated**, across two moves and one plain stop
+- To Vast took 341 s, about 2.5 minutes of it the host downloading the image. Home took 105 s
+- Files, `pip` and `apt` packages, a tool installed on the rented machine, and a secret renewed there all came home. The packages included `curl`, which Vast's launcher installs too
+- satchel ended the rental itself, and Vast's list confirmed it. The whole test cost about $0.05
+- `satchel check` took 12.5 minutes for 232 MB in 5,000 pieces, because it reads them from R2 one at a time
