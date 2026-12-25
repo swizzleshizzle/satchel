@@ -49,7 +49,7 @@ func (s *Server) status() Status {
 	defer s.mu.Unlock()
 	st := Status{
 		State: s.state, Snapshot: s.snapshot, Error: s.lastError, Job: jobStatus, Stop: s.stopped,
-		Session: s.session, Hostname: s.hostname,
+		Session: s.session, Hostname: s.hostname, Holder: s.holder,
 		// Before configure nothing is known but what a restore left undone.
 		NeedsRestore: s.partial || s.conf != nil && s.mustRestore() != nil,
 	}
@@ -109,6 +109,13 @@ func (s *Server) configure(set Settings) error {
 
 	if err := s.adopt(c); err != nil {
 		return err
+	}
+	// Kept: a copy that was never given its name has to be told from others
+	// after a restart too.
+	if set.Holder != "" {
+		if err := s.recordHolder(set.Holder); err != nil {
+			return err
+		}
 	}
 
 	if set.NewSession {

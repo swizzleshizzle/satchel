@@ -66,6 +66,38 @@ type rig struct {
 	now       agent.Status // what the agent says when just asked
 	jobs      []job.Spec
 	forgot    []string
+	// answers, if not nil, says who answers to which name.
+	answers  map[string]agent.Status
+	promoted []string
+}
+
+// named is the agent asked for under one hostname.
+type named struct {
+	*rig
+	hostname string
+}
+
+func (a named) Status(context.Context) (agent.Status, error) {
+	if a.answers == nil {
+		return a.now, a.fail["status"]
+	}
+	st, ok := a.answers[a.hostname]
+	if !ok {
+		return agent.Status{}, errors.New("no answer")
+	}
+	return st, nil
+}
+
+// Promote moves the answer to the new name.
+func (a named) Promote(_ context.Context, hostname string) error {
+	a.promoted = append(a.promoted, a.hostname+" to "+hostname)
+	if a.answers != nil {
+		st := a.answers[a.hostname]
+		st.Hostname = hostname
+		delete(a.answers, a.hostname)
+		a.answers[hostname] = st
+	}
+	return a.event("promote")
 }
 
 func newRig(t *testing.T) *rig {
@@ -91,8 +123,8 @@ func newRig(t *testing.T) *rig {
 				return nil, nil, err
 			}
 			return func(hostname string) sessionAgent {
-				assert.Equal(t, "satchel-demo", hostname)
-				return r
+				assert.Contains(t, []string{"satchel-demo", "satchel-demo-incoming"}, hostname)
+				return named{r, hostname}
 			}, func() error { return r.event("leave") }, nil
 		},
 		mint: func(context.Context) (string, error) { return mintedKey, r.event("mint") },
@@ -393,7 +425,7 @@ func TestUpWithNothingToUse(t *testing.T) {
 }
 
 func TestUpRefusesALiveContainer(t *testing.T) {
-	for status, says := range map[string]string{"running": "satchel up demo", "paused": "a move", "restarting": "restarting"} {
+	for status, says := range map[string]string{"running": "satchel up demo", "restarting": "restarting"} {
 		r := newRig(t)
 		r.lease("local")
 		r.save(r.h.config.BaseImage)
@@ -402,8 +434,10 @@ func TestUpRefusesALiveContainer(t *testing.T) {
 		if status == "running" {
 			assert.ErrorContains(t, r.up(false), r.h.docker()+" stop satchel-demo")
 		}
-		assert.Empty(t, r.events)
-		assert.NotContains(t, r.up(false).Error(), "docker unpause", "that could make a second live copy")
+		// The tailnet is joined to see whether it only lacks its name; that is all.
+		for _, e := range r.events {
+			assert.Contains(t, []string{"join", "leave"}, e)
+		}
 	}
 }
 

@@ -108,8 +108,37 @@ func (i Instance) Dead() bool {
 
 // Onstart is the script a rented machine runs to start the satchel agent.
 func Onstart() string {
-	return `mkdir -p /opt/satchel && curl -fsSL "$SATCHEL_BIN_URL" -o /opt/satchel/satchel && chmod +x /opt/satchel/satchel && nohup /opt/satchel/satchel agent serve >/var/log/satchel.log 2>&1 &`
+	return onstart
 }
+
+// The base image may have none of the tools but python. What they print is
+// thrown away, as it can hold the link, which is a credential.
+const onstart = `mkdir -p /opt/satchel
+get() {
+  if command -v curl; then curl -fsSL "$SATCHEL_BIN_URL" -o "$1"
+  elif command -v wget; then wget -q -O "$1" "$SATCHEL_BIN_URL"
+  else
+    py=python3; command -v $py || py=python
+    $py -c 'import os, sys
+try:
+    from urllib.request import urlopen
+except ImportError:
+    from urllib2 import urlopen
+open(sys.argv[1], "wb").write(urlopen(os.environ["SATCHEL_BIN_URL"]).read())' "$1"
+  fi
+} >/dev/null 2>&1
+n=0
+until get /opt/satchel/satchel.part; do
+  n=$((n+1))
+  [ $n -ge 5 ] && break
+  sleep 5
+done
+if [ $n -lt 5 ] && mv /opt/satchel/satchel.part /opt/satchel/satchel && chmod +x /opt/satchel/satchel; then
+  nohup /opt/satchel/satchel agent serve >/var/log/satchel.log 2>&1 &
+else
+  echo "satchel: could not download the satchel binary, so the agent was not started" >>/var/log/satchel.log
+fi
+`
 
 // envString renders env as Vast wants it: one string of Docker flags.
 func envString(env map[string]string) (string, error) {

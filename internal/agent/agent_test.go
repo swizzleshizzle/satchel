@@ -1209,3 +1209,22 @@ func TestCommandsDoNotSeeAgentSecrets(t *testing.T) {
 	assert.NotContains(t, string(out), "SATCHEL_SESSION")
 	assert.NotContains(t, string(out), "tskey-x")
 }
+
+// Copies of a session are told apart by the holder each was configured for, also
+// after a restart.
+func TestStatusNamesTheHolderAcrossARestart(t *testing.T) {
+	h := newHarness(t)
+	h.run()
+	c := h.client()
+	set := settings(t)
+	set.Holder = "vast:7"
+	configure(t, c, set)
+	st, err := c.Status(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "vast:7", st.Holder)
+
+	again := New(Options{Session: "demo", Hostname: "satchel-demo"})
+	again.statePath = h.s.statePath
+	require.NoError(t, again.loadSession())
+	assert.Equal(t, "vast:7", again.status().Holder)
+}

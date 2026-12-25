@@ -33,8 +33,8 @@ func newDestroyCmd() *cobra.Command {
 				if e.config.Vast.APIKey == "" {
 					return errors.New("there is no api_key under [vast] in the config")
 				}
-				return runDestroy(cmd.Context(), cmd.OutOrStdout(), e.config, move.Stored{Store: e.store, Domain: e.domain},
-					vast.New(e.config.Vast, nil), id)
+				return runDestroy(cmd.Context(), cmd.OutOrStdout(), e.config, config.Dir(),
+					move.Stored{Store: e.store, Domain: e.domain}, vast.New(e.config.Vast, nil), id)
 			}()
 			if err != nil {
 				return fmt.Errorf("destroy: %w", err)
@@ -68,8 +68,24 @@ func warnStrays(ctx context.Context, w io.Writer, stored move.Stored, provider m
 	move.WarnStrays(w, all, holders)
 }
 
-func runDestroy(ctx context.Context, out io.Writer, c config.Config, stored move.Stored, provider move.Provider,
-	id int64) error {
+// runDestroy takes the lock of the session that the machine was rented for, so
+// that the machine of a move still running is left alone: no lease names it yet.
+// dir is satchel's folder.
+func runDestroy(ctx context.Context, out io.Writer, c config.Config, dir string, stored move.Stored,
+	provider move.Provider, id int64) error {
+	all, err := provider.List(ctx)
+	if err != nil {
+		return fmt.Errorf("nothing was destroyed: %w", err)
+	}
+	for _, in := range all {
+		if name, ok := move.LabelSession(in.Label); ok && in.ID == id {
+			unlock, err := home{dir: dir}.lock(name)
+			if err != nil {
+				return fmt.Errorf("instance %d was rented for a move of %q, so it is left alone: %w", id, name, err)
+			}
+			defer unlock()
+		}
+	}
 	// A lease that cannot be read may be the one that holds this machine.
 	holders, err := held(ctx, stored)
 	if err != nil {

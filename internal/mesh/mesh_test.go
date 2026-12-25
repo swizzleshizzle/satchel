@@ -667,3 +667,13 @@ func TestRename(t *testing.T) {
 	assert.ErrorContains(t, n.Rename(t.Context(), "x"), "refused")
 	assert.Error(t, (&Node{}).Rename(t.Context(), "x"))
 }
+
+// A caller that keeps trying has to know which refusals are for good.
+func TestRefusalsThatAreForGood(t *testing.T) {
+	for code, forGood := range map[int]bool{400: true, 401: true, 403: true, 408: false, 429: false, 500: false, 503: false} {
+		api := testAPI(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) })
+		err := api.DeleteDeviceByHostname(t.Context(), "satchel-demo")
+		require.Error(t, err)
+		assert.Equal(t, forGood, errors.Is(err, ErrRefused), "%d", code)
+	}
+}

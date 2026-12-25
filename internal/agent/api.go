@@ -50,6 +50,9 @@ type Settings struct {
 	AllowedLogins []string
 	// NewSession is set for a session that has never been saved.
 	NewSession bool
+	// Holder says which copy the agent is, as the lease would name it: "local"
+	// or "vast:<id>". Status echoes it, as copies are otherwise alike.
+	Holder string
 	// ForwardPorts are the tailnet ports passed on to localhost. nil means the
 	// default ones, an empty list none.
 	ForwardPorts []int
@@ -72,6 +75,7 @@ type wireSettings struct {
 	AllowedLogins []string               `json:"allowedLogins"`
 	NewSession    bool                   `json:"newSession"`
 	ForwardPorts  []int                  `json:"forwardPorts"`
+	Holder        string                 `json:"holder,omitempty"`
 }
 
 func (s Settings) wire() wireSettings {
@@ -79,14 +83,14 @@ func (s Settings) wire() wireSettings {
 		Session:    s.Session,
 		Domain:     wireDomain{Enc: s.Domain.Enc[:], ID: s.Domain.IDKey[:]},
 		ChunkerPol: s.ChunkerPol, Replicas: s.Replicas, BaseImage: s.BaseImage,
-		AllowedLogins: s.AllowedLogins, NewSession: s.NewSession, ForwardPorts: s.ForwardPorts,
+		AllowedLogins: s.AllowedLogins, NewSession: s.NewSession, ForwardPorts: s.ForwardPorts, Holder: s.Holder,
 	}
 }
 
 func (w wireSettings) settings() (Settings, error) {
 	s := Settings{
 		Session: w.Session, ChunkerPol: w.ChunkerPol, Replicas: w.Replicas, BaseImage: w.BaseImage,
-		AllowedLogins: w.AllowedLogins, NewSession: w.NewSession, ForwardPorts: w.ForwardPorts,
+		AllowedLogins: w.AllowedLogins, NewSession: w.NewSession, ForwardPorts: w.ForwardPorts, Holder: w.Holder,
 	}
 	if len(w.Domain.Enc) != len(s.Domain.Enc) || len(w.Domain.ID) != len(s.Domain.IDKey) {
 		return Settings{}, errors.New("domain: each key must be 32 bytes")
@@ -133,6 +137,7 @@ type Status struct {
 	Stop         *Stopped   `json:"stop"` // how the last stop ended, once it has
 	Session      string     `json:"session"`
 	Hostname     string     `json:"hostname"`
+	Holder       string     `json:"holder,omitempty"` // of the Settings; "" if never told
 }
 
 // Stopped is the result of a stop.

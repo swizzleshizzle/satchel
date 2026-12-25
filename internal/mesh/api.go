@@ -33,6 +33,18 @@ const (
 	maxKeyLifetime = 30 * time.Minute
 )
 
+// ErrRefused is matched by errors that trying again will not mend.
+var ErrRefused = errors.New("tailscale refused")
+
+func definite(code int) bool {
+	return code >= 400 && code < 500 && code != http.StatusRequestTimeout && code != http.StatusTooManyRequests
+}
+
+// refusal is an error that matches ErrRefused without saying so again.
+type refusal struct{ error }
+
+func (refusal) Is(target error) bool { return target == ErrRefused }
+
 // API calls the part of the Tailscale API that satchel needs. Its errors never
 // hold a key, secret or token.
 type API struct {
@@ -83,7 +95,11 @@ func (s *tokenSource) Token() (*oauth2.Token, error) {
 		if msg == "" {
 			msg = refused.ErrorDescription
 		}
-		return nil, fmt.Errorf("oauth token: %s: %s", refused.Response.Status, redact(msg, s.secret))
+		err := fmt.Errorf("oauth token: %s: %s", refused.Response.Status, redact(msg, s.secret))
+		if definite(refused.Response.StatusCode) {
+			return nil, refusal{err}
+		}
+		return nil, err
 	}
 	if err != nil {
 		return nil, fmt.Errorf("oauth token: %w", err)
@@ -122,6 +138,8 @@ type statusError struct {
 	status  string
 	message string
 }
+
+func (e *statusError) Is(target error) bool { return target == ErrRefused && definite(e.code) }
 
 func (e *statusError) Error() string {
 	if e.message == "" {
@@ -240,7 +258,7 @@ func (a *API) DeleteDeviceByHostname(ctx context.Context, hostname string) error
 			continue
 		}
 		if !slices.Contains(d.Tags, tagSession) {
-			errs = append(errs, fmt.Errorf("device %q has hostname %q but not %s: left alone", d.Name, hostname, tagSession))
+			errs = append(errs, refusal{fmt.Errorf("device %q has hostname %q but not %s: left alone", d.Name, hostname, tagSession)})
 			continue
 		}
 		id := d.NodeID

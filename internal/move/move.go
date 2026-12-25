@@ -123,6 +123,8 @@ type Mover struct {
 	Image string
 	// Sleep waits between tries; nil means to really wait.
 	Sleep func(ctx context.Context, d time.Duration) error
+	// Now tells the time; nil means time.Now.
+	Now func() time.Time
 
 	mu     sync.Mutex // guards Log and hidden
 	hidden []string   // made during the move, and never to be shown
@@ -169,7 +171,7 @@ func (m *Mover) facts(ctx context.Context, a AgentAPI) (f compat.Facts, err erro
 // stopJob stops the job, and says whether it has to be resumed: after a stop
 // that failed in some other way than by the job not exiting, the job may well
 // have stopped, so what it did before decides.
-func (m *Mover) stopJob(ctx context.Context, a AgentAPI) (wasRunning bool, err error) {
+func (m *Mover) stopJob(ctx context.Context, name string, a AgentAPI) (wasRunning bool, err error) {
 	before, statusErr := a.Status(ctx)
 	m.say("Stopping the job; it has its stop timeout to save...")
 	wasRunning, err = a.StopJob(ctx)
@@ -177,56 +179,71 @@ func (m *Mover) stopJob(ctx context.Context, a AgentAPI) (wasRunning bool, err e
 	case err == nil:
 		return wasRunning, nil
 	case errors.Is(err, job.ErrStopTimeout):
-		return false, fmt.Errorf("the job was asked to stop but didn't exit in time; nothing was killed: %w", err)
+		return false, fmt.Errorf("the job was asked to stop but didn't exit in time; nothing was killed. It has had "+
+			"its SIGTERM and will probably still exit: once it has, start it again with `satchel run %s`: %w", name, err)
 	case statusErr != nil:
-		m.say("It is not known whether a job was running. If one was, start it again with `satchel run <name>`.")
+		m.say("It is not known whether a job was running. If one was, start it again with `satchel run %s`.", name)
 		return false, err
 	}
 	return before.Job.State == "running", err
 }
 
-// save has the agent take a snapshot.
-func (m *Mover) save(ctx context.Context, a AgentAPI) error {
+// save has the agent take a snapshot, and returns its ID.
+func (m *Mover) save(ctx context.Context, a AgentAPI) (string, error) {
 	m.say("Saving the session...")
 	if err := a.Snapshot(ctx); err != nil {
-		return err
+		return "", err
 	}
-	_, err := a.WaitState(ctx, "ready", snapshotWait)
+	st, err := a.WaitState(ctx, "ready", snapshotWait)
 	// After a failure too: a full replica is a likely cause.
 	m.Data.WarnStorage(ctx)
-	return err
+	return st.Snapshot, err
+}
+
+// sameSnapshot makes sure that the new copy is the one just saved.
+func sameSnapshot(saved, restored string) error {
+	if saved != restored {
+		return fmt.Errorf("the new copy holds snapshot %q, not %q, which was just saved", restored, saved)
+	}
+	return nil
 }
 
 // settings is what an agent is told, with the replicas it is to have.
-func (m *Mover) settings(name string, d crypt.Domain, image string, replicas []config.ReplicaConfig) agent.Settings {
+func (m *Mover) settings(name string, d crypt.Domain, image, holder string, replicas []config.ReplicaConfig) agent.Settings {
 	return agent.Settings{
 		Session: name, Domain: d, ChunkerPol: m.Cfg.ChunkerPol, Replicas: replicas,
-		BaseImage: image, AllowedLogins: m.Cfg.AllowedLogins, ForwardPorts: m.Cfg.ForwardPorts,
+		BaseImage: image, AllowedLogins: m.Cfg.AllowedLogins, ForwardPorts: m.Cfg.ForwardPorts, Holder: holder,
 	}
 }
 
-// setLease writes the new lease. A write that fails may have reached one
-// replica, so the old one is then written again.
+// setLease writes the new lease.
 func (m *Mover) setLease(ctx context.Context, name, from, to string) error {
-	err := m.Leases.Set(ctx, session.Lease{Session: name, Holder: to, Since: time.Now().UTC()}, from)
-	// A refusal wrote nothing, and writing now would take the session from
-	// whoever holds it.
-	if err == nil || errors.Is(err, session.ErrLeased) {
-		return err
+	return m.Leases.Set(ctx, session.Lease{Session: name, Holder: to, Since: time.Now().UTC()}, from)
+}
+
+// putBack writes the old lease again after a write of the new one failed, which
+// may have reached some replicas. It has succeeded only if a write has: what a
+// read says may change with the replica that answers.
+func (m *Mover) putBack(ctx context.Context, p *patience, name, from, to string) error {
+	return m.persist(ctx, p, "put the lease back", leaseRefused, func(ctx context.Context) error {
+		l, err := m.Leases.Get(ctx, name)
+		if err != nil {
+			return err
+		}
+		if l.Holder != from && l.Holder != to {
+			return fmt.Errorf("%w: held by %q", session.ErrLeased, l.Holder)
+		}
+		return m.setLease(ctx, name, l.Holder, from)
+	})
+}
+
+// reads is the lease as it can be read now, for an error.
+func (m *Mover) reads(ctx context.Context, name string) string {
+	l, err := m.Leases.Get(ctx, name)
+	if err != nil {
+		return "unreadable"
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupWait)
-	defer cancel()
-	l, again := m.Leases.Get(ctx, name)
-	if again == nil && l.Holder != from && l.Holder != to {
-		again = fmt.Errorf("%w: held by %q", session.ErrLeased, l.Holder)
-	}
-	if again == nil {
-		again = m.Leases.Set(ctx, session.Lease{Session: name, Holder: from, Since: time.Now().UTC()}, l.Holder)
-	}
-	if again != nil {
-		m.say("WARNING: could not make sure that the lease of %q still says %s: %v", name, from, again)
-	}
-	return err
+	return l.Holder
 }
 
 func (m *Mover) warnCPU(host compat.Facts) {

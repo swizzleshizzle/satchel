@@ -22,6 +22,7 @@ type sessionRecord struct {
 	// Hostname is the name a rename gave the node. The container keeps being
 	// started with its first one.
 	Hostname string `json:"hostname,omitempty"`
+	Holder   string `json:"holder,omitempty"`
 }
 
 var errRestoreNeeded = errors.New("the session has to be restored first")
@@ -55,7 +56,7 @@ func (s *Server) loadSession() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.snapshot, s.partial, s.own, s.renamed = rec.Snapshot, rec.Partial, rec.Own, rec.Hostname
+	s.snapshot, s.partial, s.own, s.renamed, s.holder = rec.Snapshot, rec.Partial, rec.Own, rec.Hostname, rec.Holder
 	if rec.Hostname != "" {
 		s.hostname = rec.Hostname
 	}
@@ -83,7 +84,7 @@ func (s *Server) writeRecord(change func(*sessionRecord)) error {
 	s.recordMu.Lock()
 	defer s.recordMu.Unlock()
 	s.mu.Lock()
-	rec := sessionRecord{Snapshot: s.snapshot, Partial: s.partial, Own: s.own, Hostname: s.renamed}
+	rec := sessionRecord{Snapshot: s.snapshot, Partial: s.partial, Own: s.own, Hostname: s.renamed, Holder: s.holder}
 	s.mu.Unlock()
 	change(&rec)
 	data, err := json.Marshal(rec)
@@ -98,8 +99,13 @@ func (s *Server) writeRecord(change func(*sessionRecord)) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.snapshot, s.partial, s.own, s.renamed = rec.Snapshot, rec.Partial, rec.Own, rec.Hostname
+	s.snapshot, s.partial, s.own, s.renamed, s.holder = rec.Snapshot, rec.Partial, rec.Own, rec.Hostname, rec.Holder
 	return nil
+}
+
+// recordHolder notes which copy of the session this is.
+func (s *Server) recordHolder(holder string) error {
+	return s.writeRecord(func(r *sessionRecord) { r.Holder = holder })
 }
 
 // mustRestore says why what is on disk may not be saved or run from, if it may

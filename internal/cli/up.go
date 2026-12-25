@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"satchel/internal/agent"
 	"satchel/internal/backend"
 	"satchel/internal/crypt"
+	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
 	"satchel/internal/snapshot"
@@ -27,7 +31,7 @@ func newUpCmd() *cobra.Command {
 		}),
 	}
 	cmd.Flags().BoolVar(&takeOver, "take-over", false,
-		"write a new lease for a session that has none; only if no other machine runs it")
+		"take a session that has no lease, or whose rented machine is gone; only if no other machine runs it")
 	cmd.Flags().StringVar(&image, "image", "",
 		"the image the session was made from, if it is not the configured base_image")
 	return cmd
@@ -50,6 +54,7 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 	}
 	defer unlock()
 	leased := true
+	lost := "" // the rented holder whose machine is gone
 	switch l, err := session.GetLease(ctx, h.store, d, name); {
 	case errors.Is(err, backend.ErrNotFound):
 		leased = false
@@ -60,18 +65,29 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 	case err != nil:
 		return err
 	case l.Holder != "local":
-		return fmt.Errorf("session %q is running on %s", name, l.Holder)
+		if !takeOver {
+			return fmt.Errorf("session %q is running on %s: `satchel move %s --to local` brings it back. If that "+
+				"machine is gone, `satchel up %s --take-over` starts the last snapshot here", name, l.Holder, name, name)
+		}
+		if err := h.checkGone(ctx, name, l.Holder); err != nil {
+			return err
+		}
+		lost = l.Holder
 	}
 	takeLease := func() error {
-		if leased {
+		if leased && lost == "" {
 			return nil
 		}
-		return session.SetLease(ctx, h.store, d, session.Lease{Session: name, Holder: "local"}, "")
+		return session.SetLease(ctx, h.store, d,
+			session.Lease{Session: name, Holder: "local", Since: time.Now().UTC()}, lost)
 	}
 
 	state, err := h.containers.State(ctx, containerName(name))
 	if err != nil {
 		return err
+	}
+	if lost != "" && state.Status != "" {
+		return h.takeBack(ctx, name, state, takeLease)
 	}
 	switch state.Status {
 	case "":
@@ -79,13 +95,14 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 	case "exited", "created":
 		return h.upStopped(ctx, name, d, state, takeLease)
 	case "running":
+		if h.wasUnnamed(ctx, name) {
+			return nil
+		}
 		return fmt.Errorf("session %q is already running here. If it never became ready, as after a start by hand or "+
 			"an `up` that was interrupted, stop it with `%s stop %s`, then run `satchel up %s` again",
 			name, h.docker(), containerName(name), name)
 	case "paused":
-		// A move pauses it while another copy starts, so resuming it is not
-		// advised.
-		return fmt.Errorf("the container %s is paused, which a move does while it runs, so it is left alone", containerName(name))
+		return h.upPaused(ctx, name, takeLease)
 	default:
 		return fmt.Errorf("the container %s is %s, so it is left alone", containerName(name), state.Status)
 	}
@@ -187,7 +204,10 @@ func (h home) upStopped(ctx context.Context, name string, d crypt.Domain, state 
 	if err := h.rekey(ctx, container); err != nil {
 		return err
 	}
-	a := agents(container)
+	a, err := h.started(ctx, agents, name)
+	if err != nil {
+		return err
+	}
 	if _, err := h.waitAgent(ctx, container, a, "idle", idleWait); err != nil {
 		return err
 	}
@@ -220,6 +240,155 @@ func (h home) upStopped(ctx context.Context, name string, d crypt.Domain, state 
 	}
 	fmt.Fprintf(h.out, "Started the stopped container again; nothing was restored.\nReady: ssh root@%s\n", container)
 	return nil
+}
+
+// started waits for the agent of a container that was just started, which may be
+// one that was never given its name.
+func (h home) started(ctx context.Context, agents func(hostname string) sessionAgent, name string) (sessionAgent, error) {
+	container := containerName(name)
+	either := &eitherName{h: h, agents: agents, name: name}
+	if _, err := h.waitAgent(ctx, container, either, "", idleWait); err != nil {
+		return nil, err
+	}
+	if either.hostname != container {
+		if err := h.adopt(ctx, agents, name, "local"); err != nil {
+			return nil, err
+		}
+	}
+	return agents(container), nil
+}
+
+// eitherName waits, as waitAgent does, for an answer under either name.
+type eitherName struct {
+	h        home
+	agents   func(hostname string) sessionAgent
+	name     string
+	hostname string // the one that answered
+}
+
+func (e *eitherName) WaitState(ctx context.Context, _ string, timeout time.Duration) (agent.Status, error) {
+	_, hostname, st, err := e.h.find(ctx, e.agents, e.name, "local", timeout)
+	e.hostname = hostname
+	return st, err
+}
+
+// wasUnnamed reports whether a running container's only fault was that a move
+// could not give it its name, and that has been made up for.
+func (h home) wasUnnamed(ctx context.Context, name string) bool {
+	agents, done, err := h.connect(ctx)
+	if err != nil {
+		return false
+	}
+	defer done()
+	_, hostname, st, err := h.find(ctx, agents, name, "local", h.answerFor)
+	if err != nil || hostname == containerName(name) || st.NeedsRestore {
+		return false
+	}
+	if err := h.adopt(ctx, agents, name, "local"); err != nil {
+		fmt.Fprintln(h.errOut, "WARNING:", err)
+		return false
+	}
+	fmt.Fprintf(h.out, "Ready: ssh root@%s\n", containerName(name))
+	return true
+}
+
+// upPaused sets going again what a move that was killed left paused. No move of
+// this machine's can be running: the lock is held.
+func (h home) upPaused(ctx context.Context, name string, takeLease func() error) error {
+	container := containerName(name)
+	agents, done, err := h.connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
+	if err := takeLease(); err != nil {
+		return err
+	}
+	if err := h.containers.Unpause(ctx, container); err != nil {
+		return err
+	}
+	fmt.Fprintln(h.out, "Unpaused the container, which a move that was cut off had left paused.")
+	_, hostname, _, err := h.find(ctx, agents, name, "local", h.answerFor)
+	if err != nil {
+		// The pause has cost it its place in the tailnet, and the old device
+		// would keep the name.
+		for _, gone := range []string{container, container + "-incoming"} {
+			if err := h.forget(ctx, gone); err != nil {
+				return err
+			}
+		}
+		if err := h.rekey(ctx, container); err != nil {
+			return err
+		}
+		_, hostname, _, err = h.find(ctx, agents, name, "local", 3*h.answerFor)
+		if err != nil {
+			return fmt.Errorf("the container is running again, but its agent does not answer: %w", err)
+		}
+	}
+	if hostname != container {
+		if err := h.adopt(ctx, agents, name, "local"); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(h.out, "Ready: ssh root@%s\nThe move stopped the job: `satchel run %s` starts it again. It may also "+
+		"have left a rented machine behind, which `satchel ls` shows.\n", container, name)
+	return nil
+}
+
+// checkGone lets a lease be taken from a rented machine only when Vast says that
+// there is nothing left of it to run the session.
+func (h home) checkGone(ctx context.Context, name, holder string) error {
+	refuse := fmt.Sprintf("session %q is running on %s, so it is not taken over", name, holder)
+	number, rented := strings.CutPrefix(holder, "vast:")
+	id, err := strconv.ParseInt(number, 10, 64)
+	if !rented || err != nil {
+		return fmt.Errorf("%s: the holder is no rented machine of Vast's", refuse)
+	}
+	if h.rentals == nil {
+		return fmt.Errorf("%s: there is no api_key under [vast] in the config, so it cannot be asked about", refuse)
+	}
+	switch in, err := h.rentals.Get(ctx, id); {
+	case errors.Is(err, vast.ErrNoInstance):
+		fmt.Fprintf(h.out, "Instance %d is gone. Work done on it since its last snapshot is lost.\n", id)
+	case err != nil:
+		return fmt.Errorf("%s: could not ask Vast about it: %w", refuse, err)
+	case in.Dead():
+		fmt.Fprintf(h.out, "Instance %d is %s. Work done on it since its last snapshot is lost; `satchel destroy %d` "+
+			"ends it once the session is here.\n", id, in.Status, id)
+	default:
+		return fmt.Errorf("%s: Vast says it is %s. `satchel move %s --to local` brings it back", refuse, in.Status, name)
+	}
+	return nil
+}
+
+// takeBack handles a container that is here although a rented machine, now gone,
+// held the lease. Only a running one that answers and is whole, as a move that
+// could not write the lease back leaves, is surely good to use.
+func (h home) takeBack(ctx context.Context, name string, state runtime.State, takeLease func() error) error {
+	container := containerName(name)
+	if state.Status == "running" {
+		agents, done, err := h.connect(ctx)
+		if err != nil {
+			return err
+		}
+		defer done()
+		_, hostname, st, err := h.find(ctx, agents, name, "local", h.answerFor)
+		if err == nil && !st.NeedsRestore {
+			if err := takeLease(); err != nil {
+				return err
+			}
+			if hostname != container {
+				if err := h.adopt(ctx, agents, name, "local"); err != nil {
+					return err
+				}
+			}
+			fmt.Fprintf(h.out, "The container here is the session again.\nReady: ssh root@%s\n", container)
+			return nil
+		}
+	}
+	return fmt.Errorf("there is a container %s here (%s), which may be older than the last snapshot of the rented "+
+		"machine, so it is not taken for the session: see what it holds, remove it with `%s rm -f %s`, then run "+
+		"`satchel up %s --take-over` again", container, state.Status, h.docker(), container, name)
 }
 
 // unfinishedRestore is a container that only a restore from the start can put

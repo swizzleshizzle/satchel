@@ -24,6 +24,7 @@ import (
 	"satchel/internal/job"
 	"satchel/internal/mesh"
 	"satchel/internal/move"
+	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/store"
 )
@@ -81,6 +82,8 @@ type home struct {
 	// forget removes the tailnet device of a node that is gone, which would
 	// otherwise keep the name.
 	forget func(ctx context.Context, hostname string) error
+	// rentals says what became of a rented machine; nil if none is set up.
+	rentals move.Provider
 
 	// retryEvery is how often a started container is tried again and looked at.
 	retryEvery  time.Duration
@@ -100,7 +103,12 @@ func loadHome(cmd *cobra.Command) (home, error) {
 		return home{}, fmt.Errorf("find the satchel binary: %w", err)
 	}
 	api := mesh.NewAPI(cmd.Context(), e.config.Tailscale)
+	var rentals move.Provider
+	if e.config.Vast.APIKey != "" {
+		rentals = vast.New(e.config.Vast, nil)
+	}
 	return home{
+		rentals:    rentals,
 		config:     e.config,
 		dir:        config.Dir(),
 		backends:   e.replicas,
@@ -216,6 +224,8 @@ func (h home) settings(name string, d crypt.Domain, image string, newSession boo
 		Session: name, Domain: d, ChunkerPol: h.config.ChunkerPol, Replicas: replicas,
 		BaseImage: image, AllowedLogins: h.config.AllowedLogins, NewSession: newSession,
 		ForwardPorts: h.config.ForwardPorts,
+		// The commands that make or start a container do so for this machine.
+		Holder: "local",
 	}
 }
 

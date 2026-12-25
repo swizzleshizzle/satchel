@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -18,359 +17,11 @@ import (
 	"satchel/internal/agent"
 	"satchel/internal/backend"
 	"satchel/internal/compat"
-	"satchel/internal/config"
-	"satchel/internal/crypt"
 	"satchel/internal/job"
 	"satchel/internal/provider/vast"
-	"satchel/internal/runtime"
 	"satchel/internal/session"
 	"satchel/internal/store"
 )
-
-const (
-	home     = "satchel-demo"
-	arriving = "satchel-demo-incoming"
-
-	mintedKey   = "tskey-auth-MINTED"
-	binLink     = "https://bucket.example.com/bin/satchel?X-Amz-Signature=SIGNED"
-	s3Secret    = "s3-SECRET"
-	secretBytes = "credential-BYTES"
-	image       = "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime"
-)
-
-// world is everything a move touches. What changes something is recorded, in
-// order, under the name of who did it.
-type world struct {
-	t   *testing.T
-	m   *Mover
-	log bytes.Buffer
-
-	mu     sync.Mutex
-	events []string
-	// on replaces what an event returns.
-	on map[string]func(ctx context.Context) error
-
-	holder     string
-	running    bool // whether the job runs
-	room       int64
-	offers     []vast.Offer
-	instances  []vast.Instance
-	status     string // of the rented instance
-	containers map[string]runtime.State
-	facts      map[string]compat.Facts
-	settings   map[string]agent.Settings
-	requests   []vast.CreateRequest
-	offerIDs   []int64
-	pushed     map[string][]agent.SecretFile
-	mute       bool // the agent here no longer answers
-}
-
-func newWorld(t *testing.T) *world {
-	t.Helper()
-	w := &world{
-		t: t, on: map[string]func(context.Context) error{}, holder: "local", running: true, room: 5e9,
-		offers:     []vast.Offer{offer(1, 890), offer(2, 890)},
-		containers: map[string]runtime.State{home: {Status: "running", Image: image}},
-		facts: map[string]compat.Facts{
-			home:     {TorchArchs: []string{"sm_61", "sm_86"}, ImageCUDA: 12.4, CPUFlags: []string{"avx"}},
-			arriving: {CPUFlags: []string{"avx"}},
-		},
-		settings: map[string]agent.Settings{}, pushed: map[string][]agent.SecretFile{},
-	}
-	c := config.Default()
-	c.Replicas = []config.ReplicaConfig{
-		{Name: "local", Kind: "local", Path: "/replica"},
-		{Name: "r2", Kind: "s3", Bucket: "b", AccessKey: "access-KEY", SecretKey: s3Secret},
-	}
-	w.m = &Mover{
-		Runtime: docker{w}, Provider: provider{w}, Mesh: tailnet{w}, Leases: leases{w}, Data: data{w}, Home: host{w},
-		Agents: func(hostname string) AgentAPI { return &peer{w: w, name: hostname} },
-		Cfg:    c,
-		BinURL: func(context.Context) (string, error) { return binLink, w.event(context.Background(), "binURL") },
-		HomeCPU: func() (compat.Facts, error) {
-			return compat.Facts{CPUFlags: []string{"avx"}}, nil
-		},
-		Log:        &w.log,
-		SecretsDir: t.TempDir(),
-		Sleep: func(ctx context.Context, _ time.Duration) error {
-			time.Sleep(50 * time.Microsecond)
-			return ctx.Err()
-		},
-	}
-	return w
-}
-
-func offer(id int64, computeCap int) vast.Offer {
-	return vast.Offer{ID: id, GPUName: "RTX 4090", NumGPUs: 1, DPH: float64(id) / 2, CUDAMax: 12.6,
-		ComputeCap: computeCap, DownPerGB: 0.01, UpPerGB: 0.02}
-}
-
-func (w *world) event(ctx context.Context, name string) error {
-	w.mu.Lock()
-	w.events = append(w.events, name)
-	hook := w.on[name]
-	w.mu.Unlock()
-	if hook != nil {
-		return hook(ctx)
-	}
-	return nil
-}
-
-func (w *world) fail(name string, err error) {
-	w.on[name] = func(context.Context) error { return err }
-}
-
-func (w *world) count(name string) (n int) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	for _, e := range w.events {
-		if e == name {
-			n++
-		}
-	}
-	return n
-}
-
-func (w *world) has(names ...string) {
-	w.t.Helper()
-	for _, name := range names {
-		assert.NotZero(w.t, w.count(name), "%s did not happen: %v", name, w.events)
-	}
-}
-
-func (w *world) hasNot(names ...string) {
-	w.t.Helper()
-	for _, name := range names {
-		assert.Zero(w.t, w.count(name), "%s happened: %v", name, w.events)
-	}
-}
-
-// inOrder checks that the events happened in this order, others between them or not.
-func (w *world) inOrder(names ...string) {
-	w.t.Helper()
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	rest := w.events
-	for _, name := range names {
-		i := slices.Index(rest, name)
-		require.GreaterOrEqual(w.t, i, 0, "%s is missing or out of order in %v", name, w.events)
-		rest = rest[i+1:]
-	}
-}
-
-// noSecrets checks what a failed or successful move shows and keeps.
-func (w *world) noSecrets(err error) {
-	w.t.Helper()
-	text := w.log.String()
-	if err != nil {
-		text += err.Error()
-	}
-	for _, secret := range []string{mintedKey, "SIGNED", s3Secret, "access-KEY", secretBytes} {
-		assert.NotContains(w.t, text, secret)
-	}
-}
-
-func (w *world) toVast() error {
-	err := w.m.ToVast(context.Background(), "demo", vast.Query{})
-	w.noSecrets(err)
-	return err
-}
-
-// rented makes the world one whose session is on instance 7.
-func (w *world) rented() *world {
-	w.holder = "vast:7"
-	w.containers = map[string]runtime.State{}
-	w.instances = []vast.Instance{{ID: 7, Label: "satchel-demo-0badcafe", DPH: 0.5}}
-	require.NoError(w.t, writeSecrets(w.m.secretsPath("demo"),
-		secretFiles{{Path: "/root/.claude/.credentials.json", Mode: 0o600, Data: []byte(secretBytes)}}))
-	return w
-}
-
-func (w *world) toLocal() error {
-	err := w.m.ToLocal(context.Background(), "demo")
-	w.noSecrets(err)
-	return err
-}
-
-type docker struct{ w *world }
-
-func (d docker) Run(ctx context.Context, s runtime.ContainerSpec) error {
-	return d.w.event(ctx, "run "+s.Name)
-}
-func (d docker) Start(ctx context.Context, name string) error {
-	return d.w.event(ctx, "start "+name)
-}
-func (d docker) State(_ context.Context, name string) (runtime.State, error) {
-	d.w.mu.Lock()
-	defer d.w.mu.Unlock()
-	return d.w.containers[name], nil
-}
-func (d docker) set(name, status string) {
-	d.w.mu.Lock()
-	defer d.w.mu.Unlock()
-	state := d.w.containers[name]
-	state.Status = status
-	d.w.containers[name] = state
-}
-func (d docker) Pause(ctx context.Context, name string) error {
-	err := d.w.event(ctx, "pause "+name)
-	if err == nil {
-		d.set(name, "paused")
-	}
-	return err
-}
-func (d docker) Unpause(ctx context.Context, name string) error {
-	d.set(name, "running")
-	return d.w.event(ctx, "unpause "+name)
-}
-func (d docker) Remove(ctx context.Context, name string) error {
-	return d.w.event(ctx, "remove "+name)
-}
-func (d docker) ReadFile(ctx context.Context, name, _ string) ([]byte, bool, error) {
-	return []byte(secretBytes), true, d.w.event(ctx, "readFile "+name)
-}
-func (d docker) Rekey(ctx context.Context, name, _ string) error {
-	return d.w.event(ctx, "rekey "+name)
-}
-func (d docker) Logs(context.Context, string) (string, error) { return "", nil }
-
-type provider struct{ w *world }
-
-func (p provider) Search(ctx context.Context, _ vast.Query) ([]vast.Offer, error) {
-	return slices.Clone(p.w.offers), p.w.event(ctx, "search")
-}
-func (p provider) Create(ctx context.Context, offerID int64, r vast.CreateRequest) (int64, error) {
-	p.w.requests, p.w.offerIDs = append(p.w.requests, r), append(p.w.offerIDs, offerID)
-	if err := p.w.event(ctx, fmt.Sprintf("create %d", offerID)); err != nil {
-		return 0, err
-	}
-	return 7, p.w.event(ctx, "create")
-}
-func (p provider) Get(context.Context, int64) (vast.Instance, error) {
-	return vast.Instance{ID: 7, Status: p.w.status}, nil
-}
-func (p provider) List(ctx context.Context) ([]vast.Instance, error) {
-	err := p.w.event(ctx, "list")
-	p.w.mu.Lock()
-	defer p.w.mu.Unlock()
-	return slices.Clone(p.w.instances), err
-}
-func (p provider) Destroy(ctx context.Context, id int64) error {
-	return p.w.event(ctx, fmt.Sprintf("destroy %d", id))
-}
-
-type tailnet struct{ w *world }
-
-func (n tailnet) MintKey(ctx context.Context, _ []string, _ time.Duration) (string, error) {
-	return mintedKey, n.w.event(ctx, "mint")
-}
-func (n tailnet) DeleteDeviceByHostname(ctx context.Context, hostname string) error {
-	return n.w.event(ctx, "delete "+hostname)
-}
-
-type leases struct{ w *world }
-
-func (l leases) Get(_ context.Context, name string) (session.Lease, error) {
-	l.w.mu.Lock()
-	defer l.w.mu.Unlock()
-	return session.Lease{Session: name, Holder: l.w.holder}, nil
-}
-func (l leases) Set(ctx context.Context, lease session.Lease, expect string) error {
-	if err := l.w.event(ctx, "lease "+lease.Holder); err != nil {
-		return err
-	}
-	l.w.mu.Lock()
-	defer l.w.mu.Unlock()
-	if expect != l.w.holder {
-		return session.ErrLeased
-	}
-	l.w.holder = lease.Holder
-	return nil
-}
-
-type data struct{ w *world }
-
-func (data) Keys(name string) (crypt.Domain, error) {
-	return crypt.SessionDomain(crypt.Key{1}, name), session.ValidName(name)
-}
-func (d data) Room(ctx context.Context) (int64, error) { return d.w.room, d.w.event(ctx, "room") }
-func (d data) Latest(context.Context, string) (Saved, error) {
-	d.w.mu.Lock()
-	defer d.w.mu.Unlock()
-	return Saved{Image: image, Size: 3e9}, nil
-}
-func (d data) WarnStorage(context.Context) {}
-
-// host does what the commands' helpers do, in the order they do it.
-type host struct{ w *world }
-
-func (h host) Replicas() ([]config.ReplicaConfig, []runtime.Mount, error) {
-	all := slices.Clone(h.w.m.Cfg.Replicas)
-	all[0].Path = "/opt/satchel/replica-0"
-	return all, []runtime.Mount{{Source: "/replica", Target: "/opt/satchel/replica-0"}}, nil
-}
-func (h host) CheckImage(ctx context.Context, _ string) error { return h.w.event(ctx, "checkImage") }
-func (h host) Create(ctx context.Context, name, hostname, _ string, _ []runtime.Mount, setUp func() error) error {
-	if err := h.w.event(ctx, "create container satchel-"+name+" as "+hostname); err != nil {
-		return err
-	}
-	err := setUp()
-	if err != nil {
-		// As the real one, which goes on after a Ctrl-C.
-		return errors.Join(err, h.w.event(context.WithoutCancel(ctx), "remove satchel-"+name))
-	}
-	return nil
-}
-func (h host) Wait(ctx context.Context, _ string, a AgentAPI, want string, timeout time.Duration) (agent.Status, error) {
-	return a.WaitState(ctx, want, timeout)
-}
-
-type peer struct {
-	w    *world
-	name string
-}
-
-func (p *peer) event(ctx context.Context, what string) error {
-	return p.w.event(ctx, p.name+" "+what)
-}
-func (p *peer) Status(context.Context) (agent.Status, error) {
-	p.w.mu.Lock()
-	defer p.w.mu.Unlock()
-	if p.w.mute {
-		return agent.Status{}, errors.New("no answer")
-	}
-	st := agent.Status{State: "ready"}
-	if p.w.running {
-		st.Job.State = "running"
-	}
-	return st, nil
-}
-func (p *peer) Facts(ctx context.Context) (compat.Facts, error) {
-	return p.w.facts[p.name], p.event(ctx, "facts")
-}
-func (p *peer) Configure(ctx context.Context, s agent.Settings) error {
-	p.w.settings[p.name] = s
-	return p.event(ctx, "configure")
-}
-func (p *peer) Restore(ctx context.Context) error  { return p.event(ctx, "restore") }
-func (p *peer) Snapshot(ctx context.Context) error { return p.event(ctx, "snapshot") }
-func (p *peer) WaitState(ctx context.Context, want string, _ time.Duration) (agent.Status, error) {
-	return agent.Status{State: want}, p.event(ctx, "wait "+want)
-}
-func (p *peer) StopJob(ctx context.Context) (bool, error) {
-	if err := p.event(ctx, "stop"); err != nil {
-		return false, err
-	}
-	return p.w.running, nil
-}
-func (p *peer) ResumeJob(ctx context.Context) error { return p.event(ctx, "resume") }
-func (p *peer) PushSecrets(ctx context.Context, f []agent.SecretFile) error {
-	p.w.pushed[p.name] = f
-	return p.event(ctx, "secrets")
-}
-func (p *peer) Promote(ctx context.Context, hostname string) error {
-	return p.event(ctx, "promote "+hostname)
-}
 
 func TestToVastHappyPathOrder(t *testing.T) {
 	w := newWorld(t)
@@ -382,9 +33,9 @@ func TestToVastHappyPathOrder(t *testing.T) {
 		"delete " + arriving, "mint", "binURL", "create 1", "create",
 		arriving + " wait idle", arriving + " configure", arriving + " restore", arriving + " wait ready", arriving + " secrets",
 		"lease vast:7",
-		arriving + " facts", "delete " + home, "remove " + home, arriving + " promote " + home, arriving + " resume",
+		arriving + " facts", arriving + " resume", "delete " + home, "remove " + home, arriving + " promote " + home,
 	}, w.events)
-	assert.Equal(t, "vast:7", w.holder)
+	assert.Equal(t, "vast:7", w.holder())
 
 	r := w.requests[0]
 	assert.Equal(t, image, r.Image)
@@ -413,14 +64,16 @@ func TestToVastJobWontStop(t *testing.T) {
 	require.ErrorIs(t, err, job.ErrStopTimeout)
 	assert.ErrorContains(t, err, "asked to stop but didn't exit in time")
 	w.hasNot(home+" snapshot", "pause "+home, "create", "mint", home+" resume")
-	assert.Equal(t, "local", w.holder)
+	assert.Equal(t, "local", w.holder())
 }
 
 // A stop that fails otherwise may have stopped the job all the same.
 func TestAStopThatFailsOtherwiseResumesTheJob(t *testing.T) {
 	for _, running := range []bool{true, false} {
 		w := newWorld(t)
-		w.running = running
+		if !running {
+			w.idle()
+		}
 		w.fail(home+" stop", context.Canceled)
 		require.Error(t, w.toVast())
 		assert.Equal(t, running, w.count(home+" resume") == 1)
@@ -434,7 +87,7 @@ func (w *world) rolledBack() {
 	w.has("destroy 7", "delete "+arriving, "unpause "+home)
 	w.inOrder("unpause "+home, home+" resume")
 	w.hasNot("remove "+home, "lease vast:7")
-	assert.Equal(w.t, "local", w.holder)
+	assert.Equal(w.t, "local", w.holder())
 }
 
 func TestToVastRestoreFailsRollsBack(t *testing.T) {
@@ -512,8 +165,8 @@ func TestToVastNeedsRoomForReturn(t *testing.T) {
 
 func TestToVastRefusals(t *testing.T) {
 	for name, spoil := range map[string]func(w *world){
-		"not leased here": func(w *world) { w.holder = "vast:9" },
-		"not running":     func(w *world) { w.containers[home] = runtime.State{Status: "exited", Image: image} },
+		"not leased here": func(w *world) { w.setHolder("vast:9") },
+		"not running":     func(w *world) { w.images = map[string]string{home: "exited"} },
 		"no s3 replica":   func(w *world) { w.m.Cfg.Replicas = w.m.Cfg.Replicas[:1] },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -555,8 +208,7 @@ func TestToVastGivesUpAfterFiveGoneOffers(t *testing.T) {
 func TestJobResumedOnlyIfItWasRunning(t *testing.T) {
 	for name, broken := range map[string]error{"success": nil, "rollback": errors.New("no")} {
 		t.Run(name, func(t *testing.T) {
-			w := newWorld(t)
-			w.running = false
+			w := newWorld(t).idle()
 			if broken != nil {
 				w.fail(arriving+" restore", broken)
 			}
@@ -659,11 +311,11 @@ func TestToVastUnclearCreate(t *testing.T) {
 	lists := 0
 	w.on["list"] = func(context.Context) error {
 		if lists++; lists == 2 {
+			w.boot(w.requests[0])
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			w.instances = []vast.Instance{
-				{ID: 3, Label: "satchel-demo-00000000"}, {ID: 7, Label: w.requests[0].Label}, {ID: 4, Label: "mine"},
-			}
+			w.instances[3], w.labels[3] = &machine{id: "other"}, "satchel-demo-00000000"
+			w.instances[4], w.labels[4] = &machine{id: "mine"}, "mine"
 		}
 		return nil
 	}
@@ -676,9 +328,10 @@ func TestToVastUnclearCreate(t *testing.T) {
 func TestAnUnclearCreateThatNeverShowsIsSaid(t *testing.T) {
 	w := newWorld(t)
 	w.fail("create 1", vast.ErrCreateUnclear)
-	require.Error(t, w.toVast())
+	err := w.toVast()
+	require.Error(t, err)
 	assert.Equal(t, 13, w.count("list")) // every 10 s for 2 minutes
-	assert.Contains(t, w.log.String(), "No machine labelled "+w.requests[0].Label)
+	assert.Contains(t, w.log.String()+fmt.Sprint(err), "no machine labelled "+w.requests[0].Label)
 }
 
 func TestRollbackRekeysExpiredNode(t *testing.T) {
@@ -687,7 +340,7 @@ func TestRollbackRekeysExpiredNode(t *testing.T) {
 	w.on["unpause "+home] = func(context.Context) error {
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		w.mute = true
+		delete(w.devices, home)
 		return nil
 	}
 	require.Error(t, w.toVast())
@@ -700,7 +353,7 @@ func TestAContainerThatStaysPausedIsNotReconnected(t *testing.T) {
 	w.on["unpause "+home] = func(context.Context) error {
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		w.mute = true
+		delete(w.devices, home)
 		return errors.New("daemon gone")
 	}
 	err := w.toVast()
@@ -732,7 +385,7 @@ func TestToVastPromoteFails(t *testing.T) {
 	assert.ErrorContains(t, err, "instance 7")
 	w.hasNot("destroy 7", "unpause "+home, home+" resume")
 	w.has(arriving + " resume")
-	assert.Equal(t, "vast:7", w.holder)
+	assert.Equal(t, "vast:7", w.holder())
 }
 
 func TestAFailedLeaseWriteIsUndone(t *testing.T) {
@@ -741,13 +394,14 @@ func TestAFailedLeaseWriteIsUndone(t *testing.T) {
 		// One replica has it, another could not be written.
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		w.holder = "vast:7"
+		w.replicas[1] = "vast:7"
+		w.replicas[0] = "vast:7"
 		return errors.New("replica unreachable")
 	}
 	require.Error(t, w.toVast())
 	w.inOrder("lease vast:7", "lease local")
 	w.has("destroy 7", "unpause "+home)
-	assert.Equal(t, "local", w.holder)
+	assert.Equal(t, "local", w.holder())
 }
 
 func TestALeaseTakenByAnotherIsLeftAlone(t *testing.T) {
@@ -823,14 +477,14 @@ func TestToLocalHappyPath(t *testing.T) {
 	w := newWorld(t).rented()
 	require.NoError(t, w.toLocal())
 	assert.Equal(t, []string{
-		"checkImage", home + " facts",
+		"checkImage", home + " facts", home + " configure",
 		home + " stop", home + " snapshot", home + " wait ready",
 		"create container " + home + " as " + arriving,
 		arriving + " wait idle", arriving + " configure", arriving + " restore", arriving + " wait ready", arriving + " secrets",
 		"lease local",
-		"delete " + home, "destroy 7", arriving + " promote " + home, arriving + " resume",
+		arriving + " resume", "delete " + home, "destroy 7", arriving + " promote " + home,
 	}, w.events)
-	assert.Equal(t, "local", w.holder)
+	assert.Equal(t, "local", w.holder())
 	assert.Equal(t, secretBytes, string(w.pushed[arriving][0].Data))
 	assert.Contains(t, w.log.String(), "Changes made on the rented host after this point will not move.")
 	assert.Contains(t, w.log.String(), "ssh root@"+home)
@@ -855,15 +509,15 @@ func TestToLocalFailureKeepsRemote(t *testing.T) {
 		require.Error(t, w.toLocal())
 		w.has("remove "+home, "delete "+arriving, home+" resume")
 		w.hasNot("destroy 7", "delete "+home)
-		assert.Equal(t, "vast:7", w.holder)
+		assert.Equal(t, "vast:7", w.holder())
 	}
 }
 
 // What would make the move fail here is found before the remote job is stopped.
 func TestToLocalRefuses(t *testing.T) {
 	for name, spoil := range map[string]func(w *world){
-		"leased here":        func(w *world) { w.holder = "local" },
-		"a container exists": func(w *world) { w.containers[home] = runtime.State{Status: "exited"} },
+		"leased here":        func(w *world) { w.setHolder("local") },
+		"a container exists": func(w *world) { w.containers[home] = &machine{id: "old"} },
 		"an unknown image":   func(w *world) { w.m.Cfg.BaseImage = "other:1" },
 		"the image fails":    func(w *world) { w.fail("checkImage", errors.New("no such image")) },
 	} {
@@ -881,15 +535,18 @@ func TestToLocalRefuses(t *testing.T) {
 
 func TestStrayRentals(t *testing.T) {
 	w := newWorld(t)
-	w.holder = "vast:1"
-	w.instances = []vast.Instance{
+	w.setHolder("vast:1")
+	all := []vast.Instance{
 		{ID: 1, Label: "satchel-demo-11111111", DPH: 1}, {ID: 2, Label: "satchel-demo-22222222", DPH: 0.25},
 		{ID: 3, Label: "somebody-elses", DPH: 1},
+	}
+	for _, in := range all {
+		w.instances[in.ID], w.labels[in.ID] = &machine{}, in.Label
 	}
 	held, err := Held(context.Background(), []string{"demo"}, w.m.Leases)
 	require.NoError(t, err)
 	var warned bytes.Buffer
-	WarnStrays(&warned, w.instances, held)
+	WarnStrays(&warned, all, held)
 	assert.Equal(t, "WARNING: rented machine 2 (satchel-demo-22222222, $0.250/hr) belongs to no session and is still billing\n",
 		warned.String())
 
@@ -974,5 +631,5 @@ func TestToLocalPromoteFails(t *testing.T) {
 	assert.ErrorContains(t, err, "answers as "+arriving)
 	w.has("destroy 7", arriving+" resume")
 	w.hasNot("remove "+home, home+" resume")
-	assert.Equal(t, "local", w.holder)
+	assert.Equal(t, "local", w.holder())
 }

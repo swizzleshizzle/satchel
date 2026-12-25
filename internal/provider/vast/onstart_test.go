@@ -1,0 +1,98 @@
+//go:build unix
+
+package vast
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const onstartURL = "https://bin.invalid/satchel?X-Amz-Signature=cafe"
+
+// machine is a rented one that has only the given download tools, each a script.
+// It runs the onstart script and returns what ends up in the log.
+func machine(t *testing.T, shell string, tools map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	require.NoError(t, os.Mkdir(bin, 0o755))
+	for _, name := range []string{"mkdir", "mv", "chmod", "nohup", "cat"} {
+		path, err := exec.LookPath(name)
+		require.NoError(t, err)
+		require.NoError(t, os.Symlink(path, filepath.Join(bin, name)))
+	}
+	tools["sleep"] = "exit 0"
+	for name, script := range tools {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755))
+	}
+	log := filepath.Join(root, "satchel.log")
+	script := strings.NewReplacer("/opt/satchel", filepath.Join(root, "opt"), "/var/log/satchel.log", log).Replace(Onstart())
+
+	sh, err := exec.LookPath(shell)
+	require.NoError(t, err)
+	cmd := exec.Command(sh, "-c", script)
+	cmd.Env = []string{"PATH=" + bin, "SATCHEL_BIN_URL=" + onstartURL}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	assert.NotContains(t, string(out), "Signature")
+
+	// The agent is left running in the background.
+	var got []byte
+	require.Eventually(t, func() bool {
+		got, err = os.ReadFile(log)
+		return err == nil && len(got) > 0
+	}, 5*time.Second, 10*time.Millisecond)
+	return string(got)
+}
+
+// download writes a stand-in for the satchel binary to the file in $out.
+const download = `printf '#!/bin/sh\necho "started: $*"\n' > "$out"`
+
+// The base image may have no curl.
+func TestOnstartDownloadsWithWhatIsThere(t *testing.T) {
+	for _, shell := range []string{"sh", "bash"} {
+		for name, tools := range map[string]map[string]string{
+			"curl":    {"curl": `out=$4; ` + download},
+			"wget":    {"wget": `out=$3; ` + download},
+			"python3": {"python3": `out=$3; ` + download},
+			"python":  {"python": `out=$3; ` + download},
+		} {
+			t.Run(shell+" "+name, func(t *testing.T) {
+				assert.Equal(t, "started: agent serve\n", machine(t, shell, tools))
+			})
+		}
+	}
+}
+
+func TestOnstartTriesAgainAndSaysThatItFailed(t *testing.T) {
+	// Each tool says the URL, as they do when they fail.
+	const fail = `echo "cannot get $SATCHEL_BIN_URL" >&2; echo "$SATCHEL_BIN_URL"; exit 1`
+	t.Run("twice", func(t *testing.T) {
+		tried := filepath.Join(t.TempDir(), "tried")
+		curl := `echo x >> ` + tried + `; [ "$(cat ` + tried + `)" = "x
+x
+x" ] || { ` + fail + `; }; out=$4; ` + download
+		assert.Equal(t, "started: agent serve\n", machine(t, "sh", map[string]string{"curl": curl}))
+	})
+	t.Run("for good", func(t *testing.T) {
+		log := machine(t, "sh", map[string]string{"curl": fail})
+		assert.Contains(t, log, "could not download")
+		assert.NotContains(t, log, "Signature")
+		assert.NotContains(t, log, "started: ")
+	})
+}
+
+func TestOnstartFitsAndParses(t *testing.T) {
+	assert.LessOrEqual(t, len(Onstart()), 4048)
+	for _, shell := range []string{"sh", "bash"} {
+		out, err := exec.Command(shell, "-n", "-c", Onstart()).CombinedOutput()
+		assert.NoError(t, err, "%s: %s", shell, out)
+	}
+}

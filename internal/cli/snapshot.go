@@ -24,11 +24,16 @@ func newSnapshotCmd() *cobra.Command {
 }
 
 func runSnapshot(ctx context.Context, h home, name string) error {
-	a, before, done, err := h.reach(ctx, name)
+	a, before, holder, done, err := h.reach(ctx, name)
 	if err != nil {
 		return err
 	}
 	defer done()
+	if holder != "" {
+		if err := h.refresh(ctx, a, name, holder); err != nil {
+			fmt.Fprintln(h.errOut, "WARNING: the agent keeps the settings it had:", err)
+		}
+	}
 	if err := a.Snapshot(ctx); err != nil {
 		return err
 	}

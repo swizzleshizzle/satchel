@@ -71,12 +71,14 @@ func newStopCmd() *cobra.Command {
 
 // reach connects to the agent of a session, wherever it runs, and hears from it
 // before anything is asked of it: on a session that is gone, the commands
-// themselves would wait for minutes.
-func (h home) reach(ctx context.Context, name string) (sessionAgent, agent.Status, func(), error) {
+// themselves would wait for minutes. holder is who the lease names, or "" if it
+// could not be read.
+func (h home) reach(ctx context.Context, name string) (a sessionAgent, st agent.Status, holder string,
+	done func(), err error) {
 	var none agent.Status
 	d, err := h.domain(name) // checks the name
 	if err != nil {
-		return nil, none, nil, err
+		return nil, none, "", nil, err
 	}
 	// Only a lease that is surely missing ends it here: the agent may well be
 	// reachable while the storage is not.
@@ -84,19 +86,24 @@ func (h home) reach(ctx context.Context, name string) (sessionAgent, agent.Statu
 	if errors.Is(leaseErr, backend.ErrNotFound) {
 		// A failed look leaves the plain answer.
 		if state, err := h.containers.State(ctx, containerName(name)); err == nil && state != (runtime.State{}) {
-			return nil, none, nil, fmt.Errorf("session %q has a container here but no lease: stop it with `%s stop %s`, "+
+			return nil, none, "", nil, fmt.Errorf("session %q has a container here but no lease: stop it with `%s stop %s`, "+
 				"then, if no other machine runs it, `satchel up %s --take-over`", name, h.docker(), containerName(name), name)
 		}
-		return nil, none, nil, fmt.Errorf("there is no session %q: it has no lease. `satchel ls` lists the sessions", name)
+		return nil, none, "", nil, fmt.Errorf("there is no session %q: it has no lease. `satchel ls` lists the sessions", name)
+	}
+	if leaseErr == nil {
+		holder = lease.Holder
 	}
 	agents, done, err := h.connect(ctx)
 	if err != nil {
-		return nil, none, nil, err
+		return nil, none, "", nil, err
 	}
-	a := agents(containerName(name))
-	st, err := h.hear(ctx, a)
+	a, hostname, st, err := h.find(ctx, agents, name, holder, h.answerFor)
 	if err == nil {
-		return a, st, done, nil
+		if hostname != containerName(name) {
+			a = h.named(ctx, agents, name, holder, a)
+		}
+		return a, st, holder, done, nil
 	}
 	done()
 	var where string
@@ -106,34 +113,41 @@ func (h home) reach(ctx context.Context, name string) (sessionAgent, agent.Statu
 	case lease.Holder == "local":
 		where = fmt.Sprintf("its lease is local, so it should run here: `satchel up %s` starts it", name)
 	default:
-		where = fmt.Sprintf("its lease is held by %s, a rented machine: see in Vast whether that still runs", lease.Holder)
+		where = fmt.Sprintf("its lease is held by %s, a rented machine: see in Vast whether that still runs, and "+
+			"if it is gone, `satchel up %s --take-over` starts the last snapshot here", lease.Holder, name)
 	}
-	return nil, none, nil, fmt.Errorf("session %q doesn't answer; %s: %w", name, where, err)
+	return nil, none, "", nil, fmt.Errorf("session %q doesn't answer; %s: %w", name, where, err)
 }
 
-// hear asks for the agent's status until it gets one, for a short while.
-func (h home) hear(ctx context.Context, a sessionAgent) (agent.Status, error) {
-	ctx, cancel := context.WithTimeout(ctx, h.answerFor)
-	defer cancel()
-	for {
-		st, err := a.Status(ctx)
-		if err == nil {
-			return st, nil
-		}
-		select {
-		case <-ctx.Done():
-			return agent.Status{}, err
-		case <-time.After(h.retryEvery):
-		}
+// named returns a client for a session found under the other name, after giving
+// it its own if nothing else is busy with the session. The command works without.
+func (h home) named(ctx context.Context, agents func(hostname string) sessionAgent, name, holder string,
+	found sessionAgent) sessionAgent {
+	unlock, err := h.lock(name)
+	if err != nil {
+		return found
 	}
+	defer unlock()
+	if err := h.adopt(ctx, agents, name, holder); err != nil {
+		fmt.Fprintln(h.errOut, "WARNING:", err)
+		// Made anew: a client that was told the new name would ask whoever has it.
+		return agents(containerName(name) + "-incoming")
+	}
+	return agents(containerName(name))
 }
 
 func runJob(ctx context.Context, h home, name string, spec job.Spec) error {
-	a, _, done, err := h.reach(ctx, name)
+	a, _, holder, done, err := h.reach(ctx, name)
 	if err != nil {
 		return err
 	}
 	defer done()
+	// What the job saves at its end is held to today's limits.
+	if holder != "" {
+		if err := h.refresh(ctx, a, name, holder); err != nil {
+			fmt.Fprintln(h.errOut, "WARNING: the agent keeps the settings it had:", err)
+		}
+	}
 	if len(spec.Command) == 0 {
 		err = a.ResumeJob(ctx)
 	} else {
@@ -147,7 +161,7 @@ func runJob(ctx context.Context, h home, name string, spec job.Spec) error {
 }
 
 func runStop(ctx context.Context, h home, name string) error {
-	a, _, done, err := h.reach(ctx, name)
+	a, _, _, done, err := h.reach(ctx, name)
 	if err != nil {
 		return err
 	}

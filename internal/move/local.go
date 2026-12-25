@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
+	"satchel/internal/agent"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
 	"satchel/internal/runtime"
+	"satchel/internal/session"
 	"satchel/internal/store"
 )
 
@@ -25,6 +28,11 @@ type toLocal struct {
 	secrets          secretFiles
 	wasRunning       bool
 	remote, arriving AgentAPI
+	saved            string // the snapshot to restore here
+	// stuck is why the lease could not be put back though it reads local, so
+	// that the move was finished instead; stranded that it reads otherwise.
+	stuck    error
+	stranded bool
 }
 
 // ToLocal moves the session from its rented machine to this one. Until the lease
@@ -66,6 +74,11 @@ func (l *toLocal) prepare(ctx context.Context) error {
 	case err != nil:
 		return err
 	case state != (runtime.State{}):
+		if state.Status == "paused" {
+			return fmt.Errorf("the container %s is paused: it is what was left of the session here when it moved to %s, "+
+				"by a move that was cut off before removing it. The session lives on the rented machine, whose copy is "+
+				"the newer one: remove this one with `%s rm -f %s`, then move again", container, l.holder, m.docker(), container)
+		}
 		return fmt.Errorf("the container %s already exists here (%s), and a move never removes one it did not make: "+
 			"see what it holds, then remove it with `%s rm -f %s`", container, state.Status, m.docker(), container)
 	}
@@ -81,13 +94,26 @@ func (l *toLocal) prepare(ctx context.Context) error {
 	if l.secrets, err = m.cachedSecrets(l.name); err != nil {
 		return err
 	}
-	l.remote = m.Agents(container)
+	for _, path := range m.Cfg.SecretFiles {
+		if !slices.ContainsFunc(l.secrets, func(f agent.SecretFile) bool { return f.Path == path }) {
+			m.say("No copy of %s is kept here, so it does not come home: log in again in the session if it needs it.", path)
+		}
+	}
 	m.say("Asking the rented machine about itself...")
+	if l.remote, err = m.locate(ctx, l.name, l.holder); err != nil {
+		return err
+	}
 	host, err := m.facts(ctx, l.remote)
 	if err != nil {
 		return err
 	}
 	m.warnCPU(host)
+	// The host keeps the storage limits it was last given, and a full replica is
+	// what would keep the work from coming home.
+	settings := m.settings(l.name, l.keys, l.image, l.holder, HostReplicas(l.replicas))
+	if err := m.retry(ctx, func() error { return l.remote.Configure(ctx, settings) }); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -108,11 +134,11 @@ func (l *toLocal) upToLease(ctx context.Context) error {
 	m, container := l.m, containerName(l.name)
 	var err error
 	l.step = "stop the job"
-	if l.wasRunning, err = m.stopJob(ctx, l.remote); err != nil {
+	if l.wasRunning, err = m.stopJob(ctx, l.name, l.remote); err != nil {
 		return err
 	}
 	l.step = "save the session"
-	if err := m.save(ctx, l.remote); err != nil {
+	if l.saved, err = m.save(ctx, l.remote); err != nil {
 		return err
 	}
 	switch image, err := l.trustedImage(ctx); {
@@ -137,7 +163,7 @@ func (l *toLocal) setUp(ctx context.Context) error {
 		return err
 	}
 	l.step = "configure the session here"
-	settings := m.settings(l.name, l.keys, l.image, l.replicas)
+	settings := m.settings(l.name, l.keys, l.image, "local", l.replicas)
 	if err := m.retry(ctx, func() error { return a.Configure(ctx, settings) }); err != nil {
 		return err
 	}
@@ -146,7 +172,11 @@ func (l *toLocal) setUp(ctx context.Context) error {
 	if err := a.Restore(ctx); err != nil {
 		return err
 	}
-	if _, err := m.Home.Wait(ctx, container, a, "ready", restoreWait); err != nil {
+	st, err := m.Home.Wait(ctx, container, a, "ready", restoreWait)
+	if err != nil {
+		return err
+	}
+	if err := sameSnapshot(l.saved, st.Snapshot); err != nil {
 		return err
 	}
 	l.step = "hand over the secret files"
@@ -157,7 +187,36 @@ func (l *toLocal) setUp(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return m.setLease(ctx, l.name, l.holder, "local")
+	return l.moveLease(ctx)
+}
+
+// moveLease writes that the session is here. A write that fails and cannot be
+// taken back must not leave a lease that says local beside a session that lives
+// on the host: `up` would start a second copy and `destroy` end the only good
+// one. So if it reads local the move is finished, and if not the job is left
+// stopped, with both copies alike.
+func (l *toLocal) moveLease(ctx context.Context) error {
+	m := l.m
+	err := m.setLease(ctx, l.name, l.holder, "local")
+	if err == nil || errors.Is(err, session.ErrLeased) {
+		return err
+	}
+	ctx = context.WithoutCancel(ctx)
+	back := m.putBack(ctx, &patience{}, l.name, l.holder, "local")
+	if back == nil {
+		return err
+	}
+	reads := m.reads(ctx, l.name)
+	if reads == "local" {
+		l.stuck = fmt.Errorf("the lease could not be put back to %s and reads local, so the move was completed instead: %w",
+			l.holder, errors.Join(err, back))
+		return nil
+	}
+	l.stranded = true
+	return errors.Join(err, fmt.Errorf("the lease could not be written back and reads %s; replicas may disagree. "+
+		"The session stays on %s with its job stopped, so that neither copy runs ahead of the other. Once the storage "+
+		"works, run `satchel move %s --to local` again, or `satchel run %s` to go on there: %w",
+		reads, l.holder, l.name, l.name, back))
 }
 
 // rollBack leaves the session on the rented machine. The container made here
@@ -165,16 +224,17 @@ func (l *toLocal) setUp(ctx context.Context) error {
 func (l *toLocal) rollBack(ctx context.Context, cause error) error {
 	m := l.m
 	ctx = context.WithoutCancel(ctx)
+	p := &patience{}
 	m.say("The move failed (%s): %v\nRolling back...", l.step, cause)
 	var failed []error
-	if l.arriving != nil {
-		if err := m.Mesh.DeleteDeviceByHostname(ctx, containerName(l.name)+incoming); err != nil {
-			failed = append(failed, fmt.Errorf("delete the new tailnet device: %w", err))
+	if l.wasRunning && !l.stranded {
+		if err := m.resume(ctx, p, l.remote); err != nil {
+			failed = append(failed, fmt.Errorf("start the job again (`satchel run %s` does it): %w", l.name, err))
 		}
 	}
-	if l.wasRunning {
-		if err := m.resume(ctx, l.remote); err != nil {
-			failed = append(failed, fmt.Errorf("start the job again (`satchel run %s` does it): %w", l.name, err))
+	if l.arriving != nil {
+		if err := m.forget(ctx, p, containerName(l.name)+incoming); err != nil {
+			failed = append(failed, fmt.Errorf("delete the new tailnet device: %w", err))
 		}
 	}
 	err := fmt.Errorf("move %q to this machine: %s: %w", l.name, l.step, cause)
@@ -194,11 +254,19 @@ func (l *toLocal) rollBack(ctx context.Context, cause error) error {
 // Every step is tried: the lease has moved.
 func (l *toLocal) handOver(ctx context.Context) error {
 	m, name := l.m, containerName(l.name)
-	var failed []error
-	deleted := m.Mesh.DeleteDeviceByHostname(ctx, name)
+	p := &patience{}
+	failed := []error{l.stuck}
+	// Through the name that only the container here has: the host may still have
+	// the session's own.
+	if l.wasRunning {
+		if err := m.resume(ctx, p, l.arriving); err != nil {
+			failed = append(failed, fmt.Errorf("start the job again (`satchel run %s` does it): %w", l.name, err))
+		}
+	}
+	deleted := m.forget(ctx, p, name)
 
-	// One try now. More of them go on beside the rest, which the job should not
-	// wait for.
+	// One try now. More of them go on beside the rest, which should not wait for
+	// them.
 	destroyed := make(chan error, 1)
 	first, cancel := context.WithTimeout(ctx, cleanupWait)
 	err := m.Provider.Destroy(first, l.instance)
@@ -212,25 +280,14 @@ func (l *toLocal) handOver(ctx context.Context) error {
 	}
 
 	if deleted != nil {
-		if err := m.Mesh.DeleteDeviceByHostname(ctx, name); err != nil {
-			failed = append(failed, fmt.Errorf("delete the rented machine's tailnet device: %w", err))
-		}
+		failed = append(failed, fmt.Errorf("delete the rented machine's tailnet device: %w", deleted))
 	}
-	m.say("Giving the session its name on the tailnet...")
-	hostname := name
-	if err := l.arriving.Promote(ctx, name); err != nil {
-		hostname = name + incoming
-		failed = append(failed, fmt.Errorf("give the session its name: %w", err))
-	}
-	if l.wasRunning {
-		if err := m.resume(ctx, l.arriving); err != nil {
-			failed = append(failed, fmt.Errorf("start the job again (`satchel run %s` does it): %w", l.name, err))
-		}
+	if err := m.promote(ctx, p, l.name, "local"); err != nil {
+		failed = append(failed, fmt.Errorf("give the session its name; it %s: %w", m.whereIs(ctx, l.name, "local"), err))
 	}
 	failed = append(failed, <-destroyed)
 	if err := errors.Join(failed...); err != nil {
-		return fmt.Errorf("the session has moved to this machine and answers as %s, but not everything was done: %w",
-			hostname, err)
+		return fmt.Errorf("the session has moved to this machine, but not everything was done: %w", err)
 	}
 	m.say("Session %q now runs on this machine.\nReach it with: ssh root@%s", l.name, name)
 	return nil

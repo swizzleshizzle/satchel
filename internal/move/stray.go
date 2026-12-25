@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"satchel/internal/backend"
 	"satchel/internal/provider/vast"
+	"satchel/internal/session"
 )
 
 // A machine that lost power during a move can leave a rented one behind. It is
@@ -19,6 +21,18 @@ import (
 
 // labelPrefix starts the label of every machine satchel rents.
 const labelPrefix = "satchel-"
+
+var rentedLabel = regexp.MustCompile(`^` + labelPrefix + `(.+)-[0-9a-f]{8}$`)
+
+// LabelSession returns the session that a machine with this label was rented
+// for. The label is from Vast, and the name becomes a file's.
+func LabelSession(label string) (name string, ok bool) {
+	m := rentedLabel.FindStringSubmatch(label)
+	if m == nil || session.ValidName(m[1]) != nil {
+		return "", false
+	}
+	return m[1], true
+}
 
 // Held returns the instance each rented session is on, by instance. It fails if
 // any lease cannot be read: the machine it names must not look left over.

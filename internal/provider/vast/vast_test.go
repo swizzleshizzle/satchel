@@ -516,10 +516,6 @@ func TestEnvString(t *testing.T) {
 	}
 }
 
-func TestOnstart(t *testing.T) {
-	assert.Equal(t, `mkdir -p /opt/satchel && curl -fsSL "$SATCHEL_BIN_URL" -o /opt/satchel/satchel && chmod +x /opt/satchel/satchel && nohup /opt/satchel/satchel agent serve >/var/log/satchel.log 2>&1 &`, Onstart())
-}
-
 func TestDead(t *testing.T) {
 	for _, s := range []string{"exited", "unknown", "offline"} {
 		assert.True(t, Instance{Status: s}.Dead(), s)

@@ -240,6 +240,16 @@ func forbidden(err error) bool {
 	return errors.As(err, &refused) && refused.code == http.StatusForbidden
 }
 
+// Answer returns the HTTP status with which an agent turned a request down, or 0
+// if err is not an agent's answer.
+func Answer(err error) int {
+	var refused *statusError
+	if errors.As(err, &refused) {
+		return refused.code
+	}
+	return 0
+}
+
 // pause waits until the next poll is due.
 func (c *Client) pause(ctx context.Context) error {
 	select {
@@ -270,6 +280,7 @@ func (c *Client) status(ctx context.Context) (Status, error) {
 		return Status{}, errors.New("status: not a snapshot ID")
 	}
 	st.Session, st.Hostname, st.Job.State = clean(st.Session), clean(st.Hostname), clean(st.Job.State)
+	st.Holder = clean(st.Holder)
 	if st.Error != nil {
 		st.Error.Message = clean(st.Error.Message)
 	}

@@ -6,9 +6,6 @@ import (
 	"fmt"
 	"sync"
 	"time"
-
-	"satchel/internal/agent"
-	"satchel/internal/job"
 )
 
 // Undoing a move that failed.
@@ -37,20 +34,34 @@ func (v *toVast) rollBack(ctx context.Context, cause error) error {
 	ctx = context.WithoutCancel(ctx)
 	m.say("The move failed (%s): %v\nRolling back; this can take a while.", v.step, cause)
 
-	var destroyed, home error
-	var both sync.WaitGroup
-	// Neither waits for the other: the machine costs money, and the session has
-	// work to do.
-	both.Go(func() { destroyed = v.destroyRented(ctx) })
-	both.Go(func() { home = v.restoreHome(ctx) })
-	both.Wait()
+	var destroyed, home, lease error
+	var all sync.WaitGroup
+	// None waits for another: the machine costs money, the session has work to
+	// do, and the lease has to say where it is.
+	all.Go(func() { destroyed = v.destroyRented(ctx) })
+	all.Go(func() { home = v.restoreHome(ctx) })
+	all.Go(func() { lease = v.restoreLease(ctx) })
+	all.Wait()
 
 	err := fmt.Errorf("move %q to vast: %s: %w", v.name, v.step, cause)
-	if undone := errors.Join(destroyed, home); undone != nil {
+	if undone := errors.Join(lease, destroyed, home); undone != nil {
 		return fmt.Errorf("%w\nThe rollback is not complete: %w", err, undone)
 	}
 	m.say("Rolled back: the session is on this machine as before, and no rented machine is left.")
 	return err
+}
+
+func (v *toVast) restoreLease(ctx context.Context) error {
+	if !v.leaseTried {
+		return nil
+	}
+	m := v.m
+	if err := m.putBack(ctx, &patience{}, v.name, "local", v.holder()); err != nil {
+		return fmt.Errorf("the session is on this machine, but its lease could not be written back and reads %s, "+
+			"where the rented machine would be %s: once the storage works again, run `satchel up %s --take-over`: %w",
+			m.reads(ctx, v.name), v.holder(), v.name, err)
+	}
+	return nil
 }
 
 func (v *toVast) destroyRented(ctx context.Context) error {
@@ -66,70 +77,62 @@ func (v *toVast) destroyRented(ctx context.Context) error {
 // destroy ends a rented machine, trying again for a long while.
 func (m *Mover) destroy(ctx context.Context, id int64) error {
 	m.say("Destroying instance %d...", id)
-	wait, spent := destroyWait, time.Duration(0)
-	for {
-		started := time.Now()
-		call, cancel := context.WithTimeout(ctx, cleanupWait)
-		err := m.Provider.Destroy(call, id)
-		cancel()
-		if err == nil {
-			m.say("Instance %d is destroyed.", id)
-			return nil
-		}
-		spent += time.Since(started)
-		if spent >= destroyFor || ctx.Err() != nil {
-			return fmt.Errorf("instance %d could not be destroyed and may still be billing: end it in Vast, "+
-				"or with `satchel destroy %d`: %w", id, id, err)
-		}
-		m.say("Could not destroy instance %d, trying again in %s: %v", id, wait, err)
-		if m.sleep(ctx, wait) != nil {
-			continue // the next round says that it was given up
-		}
-		spent += wait
-		wait = min(2*wait, time.Minute)
+	err := m.persist(ctx, &patience{}, fmt.Sprintf("destroy instance %d", id), vastRefused,
+		func(ctx context.Context) error {
+			ctx, cancel := context.WithTimeout(ctx, cleanupWait)
+			defer cancel()
+			return m.Provider.Destroy(ctx, id)
+		})
+	if err != nil {
+		return fmt.Errorf("instance %d could not be destroyed and may still be billing: end it in Vast, "+
+			"or with `satchel destroy %d`: %w", id, id, err)
 	}
+	m.say("Instance %d is destroyed.", id)
+	return nil
 }
 
 // destroyLabelled looks for the machine that a create with an unknown outcome
-// may have rented.
+// may have rented. The time it may take to show counts from the first answer of
+// Vast: an outage says nothing about it.
 func (m *Mover) destroyLabelled(ctx context.Context, label string) error {
 	m.say("A machine may have been rented; looking for %s for %.0f minutes...", label, unclearFor.Minutes())
-	var listErr error
-	for spent := time.Duration(0); spent <= unclearFor; spent += unclearEvery {
+	var looked, unanswered time.Duration
+	for looked <= unclearFor {
+		started := m.now()
 		call, cancel := context.WithTimeout(ctx, cleanupWait)
 		all, err := m.Provider.List(call)
 		cancel()
-		listErr = err
-		found := false
 		var failed []error
+		found := false
 		for _, in := range all {
 			if in.Label == label {
 				found = true
 				failed = append(failed, m.destroy(ctx, in.ID))
 			}
 		}
-		if found {
+		switch {
+		case found:
 			return errors.Join(failed...)
+		case err == nil:
+			looked += unclearEvery
+		default:
+			unanswered += m.now().Sub(started) + unclearEvery
+			if vastRefused(err) || unanswered >= persistFor {
+				return fmt.Errorf("could not look for a machine labelled %s, which may be billing: see in Vast: %w", label, err)
+			}
 		}
 		if err := m.sleep(ctx, unclearEvery); err != nil {
-			return fmt.Errorf("look for %s: %w", label, err)
+			return fmt.Errorf("look for %s, which may be billing: %w", label, err)
 		}
 	}
-	if listErr != nil {
-		return fmt.Errorf("could not look for a machine labelled %s, which may be billing: see in Vast: %w", label, listErr)
-	}
-	m.say("No machine labelled %s appeared. Have a look in Vast to be sure.", label)
-	return nil
+	return fmt.Errorf("no machine labelled %s has shown up, but one may still, and would bill: "+
+		"see in Vast or with `satchel ls`", label)
 }
 
 func (v *toVast) restoreHome(ctx context.Context) error {
 	m, name := v.m, containerName(v.name)
+	p := &patience{}
 	var failed []error
-	if v.minted {
-		if err := m.Mesh.DeleteDeviceByHostname(ctx, name+incoming); err != nil {
-			failed = append(failed, fmt.Errorf("delete the rented machine's tailnet device: %w", err))
-		}
-	}
 	a := m.Agents(name)
 	paused := false // and could not be undone
 	if v.pauseTried {
@@ -142,70 +145,55 @@ func (v *toVast) restoreHome(ctx context.Context) error {
 		}
 		// A container that is still paused cannot answer, nor take a key.
 		if !paused {
-			if err := m.reconnect(ctx, name, a); err != nil {
+			if err := m.reconnect(ctx, p, name, a); err != nil {
 				failed = append(failed, err)
 			}
 		}
 	}
 	if v.wasRunning {
-		if err := m.resume(ctx, a); err != nil {
+		if err := m.resume(ctx, p, a); err != nil {
 			failed = append(failed, fmt.Errorf("start the job again (`satchel run %s` does it): %w", v.name, err))
+		}
+	}
+	// Last: nothing waits for it.
+	if v.minted {
+		if err := m.forget(ctx, p, name+incoming); err != nil {
+			failed = append(failed, fmt.Errorf("delete the rented machine's tailnet device: %w", err))
 		}
 	}
 	return errors.Join(failed...)
 }
 
 // reconnect gives the agent here a new key if the pause has cost it its place in
-// the tailnet.
-func (m *Mover) reconnect(ctx context.Context, name string, a AgentAPI) error {
-	var err error
-	for spent := time.Duration(0); spent < answerFor; spent += answerEvery {
-		started := time.Now()
-		if _, err = a.Status(ctx); err == nil {
-			return nil
+// the tailnet. It is given a while to answer before each try, so that a network
+// that has just come back does not cost it its device.
+func (m *Mover) reconnect(ctx context.Context, p *patience, name string, a AgentAPI) error {
+	err := m.persist(ctx, p, "reconnect the agent here", meshRefused, func(ctx context.Context) error {
+		var err error
+		for spent := time.Duration(0); spent < answerFor; spent += answerEvery {
+			started := m.now()
+			if _, err = a.Status(ctx); err == nil {
+				return nil
+			}
+			spent += m.now().Sub(started)
+			if m.sleep(ctx, answerEvery) != nil {
+				break
+			}
 		}
-		spent += time.Since(started)
-		if m.sleep(ctx, answerEvery) != nil {
-			break
+		m.say("The agent here does not answer (%v); giving it a new key...", err)
+		// The old device would keep the name.
+		if err := m.Mesh.DeleteDeviceByHostname(ctx, name); err != nil {
+			return err
 		}
-	}
-	m.say("The agent here does not answer (%v); giving it a new key...", err)
-	// The old device would keep the name.
-	if err := m.Mesh.DeleteDeviceByHostname(ctx, name); err != nil {
-		return fmt.Errorf("reconnect the agent: %w", err)
-	}
-	key, err := m.Mesh.MintKey(ctx, []string{"tag:satchel"}, agentKeyLifetime)
+		key, err := m.Mesh.MintKey(ctx, []string{"tag:satchel"}, agentKeyLifetime)
+		if err != nil {
+			return err
+		}
+		m.hide(key)
+		return m.Runtime.Rekey(ctx, name, key)
+	})
 	if err != nil {
 		return fmt.Errorf("reconnect the agent: %w", err)
 	}
-	m.hide(key)
-	if err := m.Runtime.Rekey(ctx, name, key); err != nil {
-		return fmt.Errorf("reconnect the agent: %w", err)
-	}
 	return nil
-}
-
-// resume starts the saved job again. An agent that is still saving or stopping,
-// as after a Ctrl-C, is waited for.
-func (m *Mover) resume(ctx context.Context, a AgentAPI) error {
-	m.say("Starting the job again...")
-	tries, busy := 0, time.Duration(0)
-	for {
-		err := a.ResumeJob(ctx)
-		// Running means that an earlier try got through.
-		if err == nil || errors.Is(err, job.ErrRunning) {
-			return nil
-		}
-		if errors.Is(err, agent.ErrBusy) && busy < busyFor {
-			if busy == 0 {
-				m.say("The agent is still busy; the job starts once it is done...")
-			}
-			busy += callPause
-		} else if tries++; tries == callTries {
-			return err
-		}
-		if waitErr := m.sleep(ctx, callPause); waitErr != nil {
-			return errors.Join(err, waitErr)
-		}
-	}
 }
