@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"satchel/internal/crypt"
+	"satchel/internal/session"
 	"satchel/internal/snapshot"
 	"satchel/internal/store"
 )
@@ -44,6 +45,9 @@ func newDebugCmd() *cobra.Command {
 }
 
 func runDebugIndex(ctx context.Context, out io.Writer, st *store.Store, d crypt.Domain, name string) error {
+	if err := session.ValidName(name); err != nil {
+		return err
+	}
 	_, idx, err := snapshot.Latest(ctx, st, d, name)
 	if err != nil {
 		return err

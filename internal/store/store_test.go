@@ -538,7 +538,7 @@ func TestCheckDetailNamesTheWeakestAndTheLost(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, Health{Replicas: 3, Chunks: 2, Missing: 4, Corrupt: 1, MinCopies: 0, Lost: 1}, health)
 	// A lost chunk is not something one replica lacks and another could give.
-	assert.Equal(t, Findings{Lost: []crypt.ID{lost}, Short: map[string]int{"cloud": 1, "third": 1}, Full: []string{"cloud", "third"}}, found)
+	assert.Equal(t, Findings{Lost: []crypt.ID{lost}, Full: map[string]int{"cloud": 1, "third": 1}}, found)
 
 	health, _, err = s.CheckDetail(ctx, domain, []crypt.ID{weak})
 	require.NoError(t, err)

@@ -656,9 +656,11 @@ type Health struct {
 // Findings says which chunks and replicas are behind the counts of a Health. It
 // is apart from it because a Health is kept as a record, and these are not.
 type Findings struct {
-	Lost  []crypt.ID     // the chunks with no valid copy
-	Short map[string]int // by replica: the chunks it still lacks that another holds
-	Full  []string       // the replicas that refused a repair for lack of room
+	Lost []crypt.ID // the chunks with no valid copy
+	// Full has, for each replica that refused a repair for lack of room, the
+	// chunks it still lacks that another holds. No other repair can fail and
+	// leave a result.
+	Full map[string]int
 }
 
 // Check is CheckDetail without the findings.
@@ -713,7 +715,7 @@ func (s *Store) CheckDetail(ctx context.Context, d crypt.Domain, ids []crypt.ID)
 				}
 				if full[r.Name()] {
 					left++
-					found.short(r.Name())
+					found.full(r.Name())
 					continue
 				}
 				switch err := s.write(ctx, name, good, r); {
@@ -721,8 +723,7 @@ func (s *Store) CheckDetail(ctx context.Context, d crypt.Domain, ids []crypt.ID)
 					health.Repaired++
 				case errors.Is(err, ErrStorageLimit):
 					full[r.Name()] = true
-					found.Full = append(found.Full, r.Name())
-					found.short(r.Name())
+					found.full(r.Name())
 					left++
 				default:
 					return 0, fmt.Errorf("repair chunk %s: %w", id, err)
@@ -753,9 +754,9 @@ func (s *Store) CheckDetail(ctx context.Context, d crypt.Domain, ids []crypt.ID)
 	return health, found, nil
 }
 
-func (f *Findings) short(replica string) {
-	if f.Short == nil {
-		f.Short = map[string]int{}
+func (f *Findings) full(replica string) {
+	if f.Full == nil {
+		f.Full = map[string]int{}
 	}
-	f.Short[replica]++
+	f.Full[replica]++
 }

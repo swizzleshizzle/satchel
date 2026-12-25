@@ -45,6 +45,9 @@ func newCheckCmd() *cobra.Command {
 // runCheck verifies the latest snapshot of a session, saves what it found and
 // prints it. It fails if data is lost or the result could not be saved.
 func runCheck(ctx context.Context, out, errOut io.Writer, st *store.Store, d crypt.Domain, name, configPath string) error {
+	if err := session.ValidName(name); err != nil {
+		return err
+	}
 	m, idx, err := snapshot.Latest(ctx, st, d, name)
 	indexErr := err
 	if errors.Is(err, store.ErrCorrupt) {
@@ -76,14 +79,10 @@ func runCheck(ctx context.Context, out, errOut io.Writer, st *store.Store, d cry
 	}
 	fmt.Fprintf(out, "%s: %s\n", name, record)
 
-	for _, replica := range slices.Sorted(maps.Keys(found.Short)) {
-		if slices.Contains(found.Full, replica) {
-			fmt.Fprintf(errOut, "WARNING: replica %q is full, so %d chunk(s) could not be copied back to it. "+
-				"To make room, raise limit_gb for %q in %s (storage beyond your provider's free allowance may cost money), "+
-				"then run `satchel check %s` again.\n", replica, found.Short[replica], replica, configPath, name)
-		} else {
-			fmt.Fprintf(errOut, "WARNING: replica %q still lacks %d chunk(s).\n", replica, found.Short[replica])
-		}
+	for _, replica := range slices.Sorted(maps.Keys(found.Full)) {
+		fmt.Fprintf(errOut, "WARNING: replica %q is full, so %d chunk(s) could not be copied back to it. "+
+			"To make room, raise limit_gb for %q in %s (storage beyond your provider's free allowance may cost money), "+
+			"then run `satchel check %s` again.\n", replica, found.Full[replica], replica, configPath, name)
 	}
 	if health.Lost == 0 {
 		return saveErr
