@@ -1,0 +1,600 @@
+package backend
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/johannesboyne/gofakes3"
+	"github.com/johannesboyne/gofakes3/backend/s3mem"
+	"github.com/minio/minio-go/v7"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"satchel/internal/config"
+)
+
+const (
+	testBucket = "satchel-test"
+	testAccess = "test-access-key-value"
+	testSecret = "test-secret-key-value"
+)
+
+func s3Config(endpoint string) config.ReplicaConfig {
+	return config.ReplicaConfig{
+		Name: "cloud", Kind: "s3", Endpoint: endpoint, Bucket: testBucket,
+		AccessKey: testAccess, SecretKey: testSecret,
+	}
+}
+
+// newFake serves an empty in-memory bucket. wrap, if not nil, can watch or
+// change requests before the fake sees them.
+func newFake(t *testing.T, wrap func(http.Handler) http.Handler) string {
+	t.Helper()
+	mem := s3mem.New()
+	require.NoError(t, mem.CreateBucket(testBucket))
+	h := gofakes3.New(mem, gofakes3.WithLogger(gofakes3.DiscardLog())).Server()
+	if wrap != nil {
+		h = wrap(h)
+	}
+	srv := httptest.NewUnstartedServer(h)
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func newTestS3(t *testing.T, endpoint string) *S3 {
+	t.Helper()
+	b, err := NewS3(s3Config(endpoint))
+	require.NoError(t, err)
+	return b
+}
+
+func TestLocalSuite(t *testing.T) {
+	runSuite(t, func(t *testing.T) Backend { return NewLocal("home", t.TempDir()) }, "home")
+}
+
+func TestS3Suite(t *testing.T) {
+	runSuite(t, func(t *testing.T) Backend { return newTestS3(t, newFake(t, nil)) }, "cloud")
+}
+
+// runSuite holds the behaviour both implementations must share. Every subtest
+// gets an empty backend from open.
+func runSuite(t *testing.T, open func(*testing.T) Backend, name string) {
+	ctx := context.Background()
+	put := func(t *testing.T, b Backend, objects map[string]string) {
+		t.Helper()
+		for n, data := range objects {
+			require.NoError(t, b.Put(ctx, n, []byte(data)), n)
+		}
+	}
+
+	t.Run("name", func(t *testing.T) {
+		assert.Equal(t, name, open(t).Name())
+	})
+
+	t.Run("round trip", func(t *testing.T) {
+		b := open(t)
+		for n, size := range map[string]int{"chunks/ab/abcd": 4 << 20, "bin/satchel.sha256": 64, "sessions/demo/lease": 0} {
+			data := bytes.Repeat([]byte{0, 1, 0xff, '\n'}, size/4)
+			require.NoError(t, b.Put(ctx, n, data))
+			got, err := b.Get(ctx, n)
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(data, got), "%s: got %d bytes, want %d", n, len(got), len(data))
+		}
+	})
+
+	t.Run("missing", func(t *testing.T) {
+		b := open(t)
+		put(t, b, map[string]string{"chunks/ab/abcd": "x"})
+		// A folder or a shared prefix is not an object, and neither is
+		// anything "inside" one.
+		for _, n := range []string{"chunks/ab/none", "nothing", "chunks", "chunks/ab", "chunks/ab/abc", "chunks/ab/abcd/e"} {
+			_, err := b.Get(ctx, n)
+			assert.ErrorIs(t, err, ErrNotFound, n)
+			ok, err := b.Exists(ctx, n)
+			assert.NoError(t, err, n)
+			assert.False(t, ok, n)
+		}
+		ok, err := b.Exists(ctx, "chunks/ab/abcd")
+		require.NoError(t, err)
+		assert.True(t, ok)
+	})
+
+	t.Run("overwrite", func(t *testing.T) {
+		b := open(t)
+		put(t, b, map[string]string{"sessions/demo/health": "a longer first value"})
+		put(t, b, map[string]string{"sessions/demo/health": "short"})
+		got, err := b.Get(ctx, "sessions/demo/health")
+		require.NoError(t, err)
+		assert.Equal(t, "short", string(got))
+		used, err := b.Usage(ctx)
+		require.NoError(t, err)
+		assert.EqualValues(t, len("short"), used)
+	})
+
+	t.Run("list", func(t *testing.T) {
+		b := open(t)
+		got, err := b.List(ctx, "")
+		require.NoError(t, err)
+		assert.Empty(t, got)
+
+		put(t, b, map[string]string{
+			"snapshots/demo2/b": "1", "snapshots/demo/b": "1", "snapshots/demo/a": "1",
+			"chunks/cd/cdef": "1", "chunks/ab/abcd": "1", "someone-elses.txt": "1",
+		})
+		for prefix, want := range map[string][]string{
+			"chunks/":         {"chunks/ab/abcd", "chunks/cd/cdef"},
+			"snapshots/demo":  {"snapshots/demo/a", "snapshots/demo/b", "snapshots/demo2/b"},
+			"snapshots/demo/": {"snapshots/demo/a", "snapshots/demo/b"},
+			"chunks/ab/abcd":  {"chunks/ab/abcd"},
+			"some":            {"someone-elses.txt"},
+			"none/":           nil,
+			"": {
+				"chunks/ab/abcd", "chunks/cd/cdef", "snapshots/demo/a", "snapshots/demo/b",
+				"snapshots/demo2/b", "someone-elses.txt",
+			},
+		} {
+			got, err := b.List(ctx, prefix)
+			require.NoError(t, err, prefix)
+			if want == nil {
+				assert.Empty(t, got, prefix)
+				continue
+			}
+			assert.Equal(t, want, got, "prefix %q", prefix)
+		}
+	})
+
+	t.Run("usage counts everything", func(t *testing.T) {
+		b := open(t)
+		used, err := b.Usage(ctx)
+		require.NoError(t, err)
+		assert.Zero(t, used)
+		put(t, b, map[string]string{
+			"chunks/ab/abcd": "12345", "bin/satchel": "123",
+			"not-satchels/deeply/nested/file": "1234567", "loose": "1",
+		})
+		used, err = b.Usage(ctx)
+		require.NoError(t, err)
+		assert.EqualValues(t, 16, used)
+	})
+
+	// The replicated store calls these from several goroutines at once.
+	t.Run("concurrent", func(t *testing.T) {
+		b := open(t)
+		data := bytes.Repeat([]byte{7}, 1<<16)
+		put(t, b, map[string]string{"sessions/demo/lease": string(data)})
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 10 {
+					assert.NoError(t, b.Put(ctx, "sessions/demo/lease", data))
+					got, err := b.Get(ctx, "sessions/demo/lease")
+					assert.NoError(t, err)
+					assert.True(t, bytes.Equal(data, got), "torn read of %d bytes", len(got))
+					names, err := b.List(ctx, "")
+					assert.NoError(t, err)
+					assert.Equal(t, []string{"sessions/demo/lease"}, names)
+					used, err := b.Usage(ctx)
+					assert.NoError(t, err)
+					assert.EqualValues(t, len(data), used)
+				}
+			}()
+		}
+		wg.Wait()
+	})
+
+	t.Run("cancelled context", func(t *testing.T) {
+		b := open(t)
+		put(t, b, map[string]string{"loose": "1"})
+		done, cancel := context.WithCancel(ctx)
+		cancel()
+		assert.ErrorIs(t, b.Put(done, "other", nil), context.Canceled)
+		_, err := b.Get(done, "loose")
+		assert.ErrorIs(t, err, context.Canceled)
+		_, err = b.Exists(done, "loose")
+		assert.ErrorIs(t, err, context.Canceled)
+		_, err = b.List(done, "")
+		assert.ErrorIs(t, err, context.Canceled)
+		_, err = b.Usage(done)
+		assert.ErrorIs(t, err, context.Canceled)
+		if p, ok := b.(Presigner); ok {
+			_, err = p.PresignGet(done, "loose", time.Minute)
+			assert.ErrorIs(t, err, context.Canceled)
+		}
+		ok, err := b.Exists(ctx, "other")
+		require.NoError(t, err)
+		assert.False(t, ok, "a cancelled Put stored the object")
+	})
+}
+
+func TestLocalPutAtomic(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	b := NewLocal("home", root)
+	require.NoError(t, b.Put(ctx, "chunks/ab/abcd", []byte("12345")))
+	// What a put interrupted before its rename leaves behind.
+	require.NoError(t, os.WriteFile(filepath.Join(root, "chunks", "ab", "123.tmp"), []byte("partial"), 0o600))
+
+	names, err := b.List(ctx, "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"chunks/ab/abcd"}, names)
+	used, err := b.Usage(ctx)
+	require.NoError(t, err)
+	assert.EqualValues(t, 5, used)
+
+	// A temp file must never pass for an object.
+	assert.Error(t, b.Put(ctx, "chunks/ab/x.tmp", []byte("x")))
+	_, err = b.Get(ctx, "chunks/ab/123.tmp")
+	assert.Error(t, err)
+	assert.NotErrorIs(t, err, ErrNotFound)
+	ok, err := b.Exists(ctx, "chunks/ab/123.tmp")
+	assert.Error(t, err)
+	assert.False(t, ok)
+}
+
+func TestLocalPutFailureLeavesNoTemp(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "taken", "sub"), 0o700))
+	// The rename onto a folder fails after the temp file is written.
+	require.Error(t, NewLocal("home", root).Put(context.Background(), "taken", []byte("x")))
+	entries, err := os.ReadDir(root)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "taken", entries[0].Name())
+}
+
+func TestLocalPermissions(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "store")
+	require.NoError(t, NewLocal("home", root).Put(context.Background(), "chunks/ab/abcd", []byte("x")))
+	require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		require.NoError(t, err)
+		info, err := d.Info()
+		require.NoError(t, err)
+		want := fs.FileMode(0o600)
+		if d.IsDir() {
+			want = 0o700
+		}
+		assert.Equal(t, want, info.Mode().Perm(), path)
+		return nil
+	}))
+}
+
+func TestLocalRejectsBadNames(t *testing.T) {
+	ctx := context.Background()
+	parent := t.TempDir()
+	root := filepath.Join(parent, "store")
+	require.NoError(t, os.Mkdir(root, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(parent, "x"), []byte("outside"), 0o600))
+	b := NewLocal("home", root)
+
+	for _, n := range []string{"../x", "/x", "a/../../x", "", ".", "a//b", "a/", "a/./b"} {
+		assert.Error(t, b.Put(ctx, n, []byte("overwritten")), "Put %q", n)
+		_, err := b.Get(ctx, n)
+		assert.Error(t, err, "Get %q", n)
+		assert.NotErrorIs(t, err, ErrNotFound, "Get %q", n)
+		ok, err := b.Exists(ctx, n)
+		assert.Error(t, err, "Exists %q", n)
+		assert.False(t, ok, "Exists %q", n)
+	}
+	for _, prefix := range []string{"../x", "../", "..", "/", "/x", "a/../../x", "a//", "a//b"} {
+		got, err := b.List(ctx, prefix)
+		assert.Error(t, err, "List %q", prefix)
+		assert.Empty(t, got, "List %q", prefix)
+	}
+
+	entries, err := os.ReadDir(parent)
+	require.NoError(t, err)
+	assert.Len(t, entries, 2)
+	data, err := os.ReadFile(filepath.Join(parent, "x"))
+	require.NoError(t, err)
+	assert.Equal(t, "outside", string(data))
+}
+
+func TestLocalRoot(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("not created yet", func(t *testing.T) {
+		b := NewLocal("home", filepath.Join(t.TempDir(), "later"))
+		names, err := b.List(ctx, "")
+		require.NoError(t, err)
+		assert.Empty(t, names)
+		used, err := b.Usage(ctx)
+		require.NoError(t, err)
+		assert.Zero(t, used)
+	})
+
+	t.Run("symlink is followed", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "real"), 0o700))
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink(filepath.Join(dir, "real"), link); err != nil {
+			t.Skipf("no symlinks here: %v", err)
+		}
+		b := NewLocal("home", link)
+		require.NoError(t, b.Put(ctx, "chunks/ab/abcd", []byte("12345")))
+		used, err := b.Usage(ctx)
+		require.NoError(t, err)
+		assert.EqualValues(t, 5, used)
+	})
+
+	t.Run("a file is not a folder", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "file")
+		require.NoError(t, os.WriteFile(file, []byte("x"), 0o600))
+		b := NewLocal("home", file)
+		_, err := b.List(ctx, "")
+		assert.Error(t, err)
+		_, err = b.Usage(ctx)
+		assert.Error(t, err)
+	})
+
+	t.Run("empty never means the current folder", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		b := NewLocal("home", "")
+		assert.Error(t, b.Put(ctx, "a", nil))
+		_, err := b.Usage(ctx)
+		assert.Error(t, err)
+		entries, err := os.ReadDir(".")
+		require.NoError(t, err)
+		assert.Empty(t, entries)
+	})
+}
+
+func TestS3PresignGet(t *testing.T) {
+	ctx := context.Background()
+	b := newTestS3(t, newFake(t, nil))
+	require.NoError(t, b.Put(ctx, "bin/satchel", []byte("the binary")))
+
+	link, err := b.PresignGet(ctx, "bin/satchel", time.Minute)
+	require.NoError(t, err)
+	assert.Contains(t, link, "X-Amz-Signature=")
+	assert.Contains(t, link, "X-Amz-Expires=60")
+	assert.NotContains(t, link, testSecret)
+
+	res, err := http.Get(link)
+	require.NoError(t, err)
+	defer res.Body.Close()
+	require.Equal(t, http.StatusOK, res.StatusCode)
+	body, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "the binary", string(body))
+}
+
+// A multipart upload that is interrupted leaves parts that are billed but not
+// listed, so even a large object must go up in one request.
+func TestS3PutIsSinglePart(t *testing.T) {
+	var puts, multipart atomic.Int32
+	url := newFake(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			if q.Has("uploads") || q.Has("uploadId") {
+				multipart.Add(1)
+			}
+			if r.Method == http.MethodPut {
+				puts.Add(1)
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	b := newTestS3(t, url)
+	data := bytes.Repeat([]byte{3}, 40<<20) // well over the library's part size
+	require.NoError(t, b.Put(context.Background(), "bin/satchel", data))
+	assert.EqualValues(t, 1, puts.Load())
+	assert.Zero(t, multipart.Load())
+	used, err := b.Usage(context.Background())
+	require.NoError(t, err)
+	assert.EqualValues(t, len(data), used)
+}
+
+// A listing comes in pages of 1000; a missed page would under-count.
+func TestS3ListsEveryPage(t *testing.T) {
+	ctx := context.Background()
+	b := newTestS3(t, newFake(t, nil))
+	const count = 2100
+	for i := range count {
+		require.NoError(t, b.Put(ctx, fmt.Sprintf("chunks/00/%05d", i), []byte("ab")))
+	}
+	names, err := b.List(ctx, "chunks/")
+	require.NoError(t, err)
+	assert.Len(t, names, count)
+	used, err := b.Usage(ctx)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2*count, used)
+}
+
+// A total built from part of a listing is worse than no total.
+func TestS3PartialListingIsAnError(t *testing.T) {
+	ctx := context.Background()
+	var fail atomic.Bool
+	url := newFake(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if fail.Load() && r.URL.Query().Has("continuation-token") {
+				deny(w, r)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	b := newTestS3(t, url)
+	const count = 1100 // two pages
+	for i := range count {
+		require.NoError(t, b.Put(ctx, fmt.Sprintf("chunks/00/%05d", i), []byte("ab")))
+	}
+
+	fail.Store(true)
+	_, err := b.Usage(ctx)
+	assert.Error(t, err)
+	_, err = b.List(ctx, "")
+	assert.Error(t, err)
+	fail.Store(false)
+
+	// The library may end a cancelled listing without reporting it, so the
+	// cancellation must be noticed however far the listing had got.
+	for _, at := range []int{1, 1000, count} {
+		during, cancel := context.WithCancel(ctx)
+		seen := 0
+		err := b.each(during, "", func(minio.ObjectInfo) {
+			if seen++; seen == at {
+				cancel()
+			}
+		})
+		assert.ErrorIs(t, err, context.Canceled, "cancelled at object %d", at)
+		cancel()
+	}
+}
+
+func deny(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusForbidden)
+	if r.Method != http.MethodHead {
+		io.WriteString(w, `<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`)
+	}
+}
+
+// assertFails checks that every method fails, and that none of the failures
+// reads as "no such object".
+func assertFails(t *testing.T, ctx context.Context, b *S3) {
+	t.Helper()
+	check := func(method string, err error) {
+		t.Helper()
+		if assert.Error(t, err, method) {
+			assert.NotErrorIs(t, err, ErrNotFound, method)
+			assert.NotContains(t, err.Error(), testAccess, method)
+			assert.NotContains(t, err.Error(), testSecret, method)
+		}
+	}
+	check("Put", b.Put(ctx, "chunks/ab/abcd", []byte("x")))
+	_, err := b.Get(ctx, "chunks/ab/abcd")
+	check("Get", err)
+	ok, err := b.Exists(ctx, "chunks/ab/abcd")
+	assert.False(t, ok)
+	check("Exists", err)
+	_, err = b.List(ctx, "")
+	check("List", err)
+	_, err = b.Usage(ctx)
+	check("Usage", err)
+}
+
+func TestS3RefusedIsNotMissing(t *testing.T) {
+	url := newFake(t, func(http.Handler) http.Handler { return http.HandlerFunc(deny) })
+	assertFails(t, context.Background(), newTestS3(t, url))
+}
+
+// A mistyped bucket or endpoint must not look like an empty, working replica.
+func TestS3WrongPlaceIsNotMissing(t *testing.T) {
+	t.Run("no such bucket", func(t *testing.T) {
+		rc := s3Config(newFake(t, nil))
+		rc.Bucket = "mistyped-bucket"
+		b, err := NewS3(rc)
+		require.NoError(t, err)
+		assertFails(t, context.Background(), b)
+	})
+	t.Run("not a storage server", func(t *testing.T) {
+		srv := httptest.NewServer(http.NotFoundHandler())
+		t.Cleanup(srv.Close)
+		assertFails(t, context.Background(), newTestS3(t, srv.URL))
+	})
+}
+
+func TestS3Unreachable(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	assertFails(t, ctx, newTestS3(t, srv.URL))
+}
+
+func TestS3TruncatedDownloadIsAnError(t *testing.T) {
+	url := newFake(t, func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "1000")
+			w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+			io.WriteString(w, strings.Repeat("a", 10))
+		})
+	})
+	got, err := newTestS3(t, url).Get(context.Background(), "chunks/ab/abcd")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrNotFound)
+	assert.Nil(t, got)
+}
+
+func TestNewS3(t *testing.T) {
+	for field, clear := range map[string]func(*config.ReplicaConfig){
+		"endpoint":   func(rc *config.ReplicaConfig) { rc.Endpoint = "" },
+		"bucket":     func(rc *config.ReplicaConfig) { rc.Bucket = "" },
+		"access_key": func(rc *config.ReplicaConfig) { rc.AccessKey = "" },
+		"secret_key": func(rc *config.ReplicaConfig) { rc.SecretKey = "" },
+	} {
+		rc := s3Config("account.example.com")
+		clear(&rc)
+		_, err := NewS3(rc)
+		require.Error(t, err, field)
+		assert.Contains(t, err.Error(), `"cloud"`)
+		assert.Contains(t, err.Error(), field)
+		assert.NotContains(t, err.Error(), testAccess)
+		assert.NotContains(t, err.Error(), testSecret)
+	}
+
+	// A key pasted into the wrong field must not be echoed.
+	_, err := NewS3(s3Config("https://" + testAccess + ":" + testSecret + "@account.example.com/path"))
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), testAccess)
+	assert.NotContains(t, err.Error(), testSecret)
+
+	// Presigning makes no request, so it shows how the endpoint was read.
+	for endpoint, want := range map[string]string{
+		"account.example.com":          "https://account.example.com/satchel-test/a?",
+		"https://account.example.com/": "https://account.example.com/satchel-test/a?",
+		"http://account.example.com":   "http://account.example.com/satchel-test/a?",
+	} {
+		b, err := NewS3(s3Config(endpoint))
+		require.NoError(t, err, endpoint)
+		link, err := b.PresignGet(context.Background(), "a", time.Minute)
+		require.NoError(t, err, endpoint)
+		assert.True(t, strings.HasPrefix(link, want), "%s: %s", endpoint, link)
+		assert.Contains(t, link, "%2Fauto%2Fs3%2F", "empty region means auto")
+	}
+}
+
+func TestOpen(t *testing.T) {
+	cloud := s3Config("account.example.com")
+	home := config.ReplicaConfig{Name: "home", Kind: "local", Path: t.TempDir()}
+	got, err := Open([]config.ReplicaConfig{cloud, home})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.Equal(t, "cloud", got[0].Name())
+	assert.IsType(t, &S3{}, got[0])
+	assert.Equal(t, "home", got[1].Name())
+	assert.IsType(t, &Local{}, got[1])
+}
+
+func TestOpenRejectsBadConfig(t *testing.T) {
+	home := config.ReplicaConfig{Name: "home", Kind: "local", Path: t.TempDir()}
+	for why, rcs := range map[string][]config.ReplicaConfig{
+		"unknown kind":  {{Name: "x", Kind: "ftp"}},
+		"empty kind":    {{Name: "x"}},
+		"empty name":    {{Kind: "local", Path: "p"}},
+		"repeated name": {home, home},
+		"local no path": {{Name: "x", Kind: "local"}},
+		"incomplete s3": {home, {Name: "cloud", Kind: "s3"}},
+	} {
+		got, err := Open(rcs)
+		assert.Error(t, err, why)
+		assert.Nil(t, got, why)
+	}
+}
