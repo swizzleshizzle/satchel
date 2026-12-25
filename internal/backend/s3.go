@@ -126,6 +126,30 @@ func (s *S3) Get(ctx context.Context, name string) (data []byte, err error) {
 	return data, nil
 }
 
+// GetSized is Get for an object that is to be size bytes long, which whoever
+// wrote it may not have kept to. It returns ErrOtherSize for one that is not,
+// having read no more than that.
+func (s *S3) GetSized(ctx context.Context, name string, size int64) ([]byte, error) {
+	body, declared, err := s.open(ctx, name)
+	if err != nil {
+		return nil, s.fail("get", name, err)
+	}
+	// All that is wanted of it has been read by then.
+	defer func() { _ = body.Close() }()
+	// A size of -1 means the server did not give one.
+	if declared >= 0 && declared != size {
+		return nil, s.fail("get", name, ErrOtherSize)
+	}
+	data, err := io.ReadAll(io.LimitReader(body, size+1))
+	if err == nil && int64(len(data)) != size {
+		err = ErrOtherSize
+	}
+	if err != nil {
+		return nil, s.fail("get", name, err)
+	}
+	return data, nil
+}
+
 // Exists reports whether there is an object with this name.
 func (s *S3) Exists(ctx context.Context, name string) (bool, error) {
 	_, err := s.client.StatObject(ctx, s.bucket, name, minio.StatObjectOptions{})

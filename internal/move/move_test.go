@@ -688,6 +688,14 @@ func (linked) PresignGet(_ context.Context, name string, ttl time.Duration) (str
 	return fmt.Sprintf("link to %s for %s", name, ttl), nil
 }
 
+func (l linked) GetSized(ctx context.Context, name string, size int64) ([]byte, error) {
+	data, err := l.Get(ctx, name)
+	if err == nil && int64(len(data)) != size {
+		return nil, backend.ErrOtherSize
+	}
+	return data, err
+}
+
 // What other parts put into their errors is not passed on.
 func TestKeysAndLinksAreScrubbedFromErrors(t *testing.T) {
 	w := newWorld(t)

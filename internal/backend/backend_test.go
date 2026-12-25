@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -671,6 +672,58 @@ func TestS3ShortDownloadIsAnError(t *testing.T) {
 	got, err := b.Get(context.Background(), "chunks/ab/abcd")
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Nil(t, got)
+}
+
+// Whoever wrote the object may have made it as large as they like.
+func TestS3GetSizedReadsNoMoreThanItHasTo(t *testing.T) {
+	ctx := context.Background()
+	b := newTestS3(t, newFake(t, nil))
+	require.NoError(t, b.Put(ctx, "bin/satchel", []byte("four")))
+	got, err := b.GetSized(ctx, "bin/satchel", 4)
+	require.NoError(t, err)
+	assert.Equal(t, "four", string(got))
+	for _, size := range []int64{0, 3, 5} {
+		got, err = b.GetSized(ctx, "bin/satchel", size)
+		assert.ErrorIs(t, err, ErrOtherSize, size)
+		assert.Nil(t, got)
+	}
+	_, err = b.GetSized(ctx, "bin/other", 4)
+	assert.ErrorIs(t, err, ErrNotFound)
+
+	const huge = 64 << 20
+	for name, declared := range map[string]bool{"declared": true, "not declared": false} {
+		var sent atomic.Int64
+		url := newFake(t, func(http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if declared {
+					w.Header().Set("Content-Length", strconv.Itoa(huge))
+				}
+				w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+				for range huge >> 20 {
+					n, err := w.Write(make([]byte, 1<<20))
+					sent.Add(int64(n))
+					if err != nil {
+						return
+					}
+				}
+			})
+		})
+		got, err := newTestS3(t, url).GetSized(ctx, "bin/satchel", 4)
+		assert.ErrorIs(t, err, ErrOtherSize, name)
+		assert.Nil(t, got, name)
+		// What the network's buffers take is sent all the same.
+		assert.Less(t, sent.Load(), int64(huge/2), name)
+	}
+
+	short := newFake(t, func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "1000")
+			w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+			io.WriteString(w, "short")
+		})
+	})
+	_, err = newTestS3(t, short).GetSized(ctx, "bin/satchel", 1000)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
 
 func TestS3PresignGet(t *testing.T) {

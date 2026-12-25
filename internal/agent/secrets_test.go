@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -278,4 +279,18 @@ func TestFetchedSecretsAreChecked(t *testing.T) {
 		_, err := c.FetchSecrets(t.Context())
 		assert.ErrorContains(t, err, "secret file", name)
 	}
+}
+
+// Millions of empty files fit into a reply of the size allowed.
+func TestFetchingSecretsStopsAtTheMostThereCanBe(t *testing.T) {
+	const n = 1 << 20
+	c := answers(t, 0, reply(`{"files":[`+strings.Repeat(`{},`, n)+`{}]}`))
+	_, _ = c.FetchSecrets(t.Context()) // the first dial fails
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := c.FetchSecrets(t.Context())
+	runtime.ReadMemStats(&after)
+	require.ErrorContains(t, err, "more than 16 secret files")
+	// The reply itself is 3 MB, and is read into a buffer that grows.
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(32<<20))
 }

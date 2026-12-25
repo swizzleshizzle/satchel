@@ -77,13 +77,10 @@ func (c *Client) PushSecrets(ctx context.Context, files []SecretFile) error {
 // in the session. It fails if one of them cannot be handed over, and names it.
 // Which paths are answered with is for the caller to check.
 func (c *Client) FetchSecrets(ctx context.Context) ([]SecretFile, error) {
-	var reply secretsRequest
+	var reply secretsReply
 	err := c.callFor(ctx, "fetch secret files", http.MethodGet, "/v1/secrets", nil, &reply, maxSecretsBody)
 	if err != nil {
 		return nil, err
-	}
-	if len(reply.Files) > maxSecretFiles {
-		return nil, fmt.Errorf("fetch secret files: the agent sent %d secret files", len(reply.Files))
 	}
 	for _, f := range reply.Files {
 		if len(f.Data) > maxSecretSize || !validOwner(f) && (f.UID != NoOwner || f.GID != NoOwner) {

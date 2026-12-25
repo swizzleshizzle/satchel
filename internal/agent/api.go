@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -125,9 +127,41 @@ type SecretFile struct {
 // NoOwner is the UID and GID of a file whose owner the agent does not know.
 const NoOwner = -1
 
-// secretsRequest is also the reply to who asks for them.
+// secretsRequest is also the reply to who asks for them, who reads it as a
+// secretsReply.
 type secretsRequest struct {
 	Files []SecretFile `json:"files"`
+}
+
+type secretsReply struct {
+	Files secretList `json:"files"`
+}
+
+// secretList stops decoding at the most files there can be. A reply of the size
+// allowed can list millions of empty ones, which take far more memory.
+type secretList []SecretFile
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (l *secretList) UnmarshalJSON(data []byte) error {
+	*l = nil
+	if string(data) == "null" {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if start, err := dec.Token(); err != nil || start != json.Delim('[') {
+		return errors.Join(errors.New("the secret files are not a list"), err)
+	}
+	for dec.More() {
+		if len(*l) == maxSecretFiles {
+			return fmt.Errorf("the agent sent more than %d secret files", maxSecretFiles)
+		}
+		var f SecretFile
+		if err := dec.Decode(&f); err != nil {
+			return err
+		}
+		*l = append(*l, f)
+	}
+	return nil
 }
 
 type stopRequest struct {

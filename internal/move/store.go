@@ -76,7 +76,9 @@ func (s Stored) Latest(ctx context.Context, name string) (Saved, error) {
 // Replica is one that can hand out links.
 type Replica interface {
 	Name() string
-	Get(ctx context.Context, name string) ([]byte, error)
+	// GetSized returns backend.ErrOtherSize for an object that is not of this
+	// size, without reading all of it.
+	GetSized(ctx context.Context, name string, size int64) ([]byte, error)
 	backend.Presigner
 }
 
@@ -95,9 +97,10 @@ func BinLink(st *store.Store, r Replica, path string) func(ctx context.Context) 
 			return Program{}, fmt.Errorf("read the satchel binary: %w", err)
 		}
 		// The program itself is looked at: a note beside it would prove nothing,
-		// as every machine rented so far could write both.
-		there, err := r.Get(ctx, binName)
-		if err != nil && !errors.Is(err, backend.ErrNotFound) {
+		// as every machine rented so far could write both. It could also have made
+		// it too large to be read here.
+		there, err := r.GetSized(ctx, binName, int64(len(data)))
+		if err != nil && !errors.Is(err, backend.ErrNotFound) && !errors.Is(err, backend.ErrOtherSize) {
 			return Program{}, err
 		}
 		if err != nil || !bytes.Equal(there, data) {

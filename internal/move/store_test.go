@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -23,7 +24,7 @@ func TestBinLinkUploadsOnlyAChangedProgram(t *testing.T) {
 	st := store.New([]backend.Backend{r}, nil, 0x3DA3358B4DC173)
 	path := t.TempDir() + "/satchel"
 	require.NoError(t, os.WriteFile(path, []byte("one"), 0o700))
-	link := BinLink(st, r, path)
+	link := BinLink(st, neverWhole{r}, path)
 	stored := func() string {
 		data, err := r.Get(ctx, "bin/satchel")
 		require.NoError(t, err)
@@ -46,13 +47,23 @@ func TestBinLinkUploadsOnlyAChangedProgram(t *testing.T) {
 	assert.Equal(t, time.Unix(1, 0), info.ModTime())
 
 	// A rented machine could write it, and any note on it.
-	require.NoError(t, r.Put(ctx, "bin/satchel", []byte("bad")))
-	_, err = link(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, "one", stored())
+	for _, bad := range []string{"bad", "of another size"} {
+		require.NoError(t, r.Put(ctx, "bin/satchel", []byte(bad)))
+		_, err = link(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "one", stored())
+	}
 
 	require.NoError(t, os.WriteFile(path, []byte("two"), 0o700))
 	_, err = link(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, "two", stored())
+}
+
+// neverWhole fails a read that does not say how much it will take: a rented
+// machine could have put something there that fills the memory.
+type neverWhole struct{ linked }
+
+func (neverWhole) Get(context.Context, string) ([]byte, error) {
+	return nil, errors.New("read whatever its size")
 }

@@ -12,6 +12,9 @@ import (
 // such as a refused request, is a different error.
 var ErrNotFound = errors.New("object not found")
 
+// ErrOtherSize reports an object that is not of the size it was to have.
+var ErrOtherSize = errors.New("object has another size")
+
 // Backend stores named objects. Names are slash-separated and relative to the
 // backend's root. There is deliberately no Delete: nothing stored is removed.
 // Implementations are safe for concurrent use.
