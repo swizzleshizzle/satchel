@@ -106,15 +106,21 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 		if leased && lost == "" {
 			expect = "local"
 		}
-		if lost != "" {
-			// The machine is given up here. A host can keep its device alive elsewhere.
-			if err := h.starts.Unplug(ctx, name, h.tailnet.DeleteDevice,
-				func(st starts.Start) bool { return st.Holder == lost }); err != nil {
-				return err
-			}
+		if err := session.SetLease(ctx, h.store, d,
+			session.Lease{Session: name, Holder: "local", Since: time.Now().UTC()}, expect); err != nil {
+			return err
 		}
-		return session.SetLease(ctx, h.store, d,
-			session.Lease{Session: name, Holder: "local", Since: time.Now().UTC()}, expect)
+		if lost == "" {
+			return nil
+		}
+		// Only now is the machine given up: a rented agent that has lost its device
+		// can never be reached again. A host can keep the device alive elsewhere.
+		if err := h.starts.Unplug(ctx, name, h.tailnet.DeleteDevice,
+			func(st starts.Start) bool { return st.Holder == lost }); err != nil {
+			fmt.Fprintf(h.errOut, "WARNING: could not delete the tailnet device of %s, which the next move or "+
+				"`satchel up` tries again: %v\n", lost, err)
+		}
+		return nil
 	}
 
 	state, err := h.containers.State(ctx, containerName(name))

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -148,3 +149,47 @@ func (noRentals) Get(context.Context, int64) (vast.Instance, error) {
 	return vast.Instance{}, vast.ErrNoInstance
 }
 func (noRentals) List(context.Context) ([]vast.Instance, error) { return nil, nil }
+
+// watchedTailnet calls before ahead of each delete by ID.
+type watchedTailnet struct {
+	rigTailnet
+	before func(id string)
+}
+
+// rentedAway is a session on a rented machine that is dead, or only looks so.
+func rentedAway(t *testing.T) *rig {
+	r := newRig(t)
+	r.lease("vast:7")
+	r.save(r.h.config.BaseImage)
+	r.h.rentals = deadRental{}
+	r.started("satchel-demo-0badcafe", "vast:7", "n7")
+	return r
+}
+
+// A rented agent cannot be given a new key, so while the lease names its machine
+// it must keep its device: an offline host can come back.
+func TestTakeOverUnplugsOnlyOnceTheLeaseIsHere(t *testing.T) {
+	r := rentedAway(t)
+	r.h.tailnet = watchedTailnet{rigTailnet{r}, func(string) { assert.Equal(t, "local", r.holder()) }}
+	require.NoError(t, r.up(true))
+	assert.Contains(t, r.unplugged, "n7")
+}
+
+func TestTakeOverGoesOnIfTheDeviceCannotBeDeleted(t *testing.T) {
+	r := rentedAway(t)
+	r.fail["unplug"] = errors.New("tailscale is down")
+	require.NoError(t, r.up(true))
+	assert.Equal(t, "local", r.holder())
+	assert.Contains(t, r.errOut.String(), "WARNING")
+	assert.Contains(t, r.errOut.String(), "tailscale is down")
+
+	// The next command that clears up tries again, as the machine is still dead.
+	r.fail["unplug"], r.unplugged = nil, nil
+	r.h.sweep(context.Background(), "demo")
+	assert.Equal(t, []string{"n7"}, r.unplugged)
+}
+
+func (w watchedTailnet) DeleteDevice(ctx context.Context, id string) error {
+	w.before(id)
+	return w.rigTailnet.DeleteDevice(ctx, id)
+}

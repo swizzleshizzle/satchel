@@ -177,3 +177,26 @@ func TestSweepClearsUpAfterMachinesThatAreGone(t *testing.T) {
 	w.m.Sweep(context.Background(), "demo")
 	assert.ElementsMatch(t, []string{"vast:7", "vast:5"}, w.holders())
 }
+
+// A machine that cannot run the session loses its device even if it still bills,
+// unless the lease names it. One that runs may be one that the user looks at.
+func TestSweepUnplugsMachinesThatAreDead(t *testing.T) {
+	for status, unplugged := range map[string]bool{"offline": true, "exited": true, "running": false, "loading": false} {
+		w := newWorld(t).rented()
+		w.started(starts.Start{ID: "satchel-demo-01dc0ffe", Holder: "vast:5", Secret: proof.New(), Devices: []string{"n-old"}})
+		w.m.Provider = listed{w.m.Provider, []vast.Instance{
+			{ID: 5, Label: "satchel-demo-01dc0ffe", Status: status}, {ID: 7, Label: "satchel-demo-0badcafe", Status: "offline"}}}
+		w.m.Sweep(context.Background(), "demo")
+		assert.Equal(t, unplugged, w.count("delete ID n-old") == 1, status)
+		w.hasNot("delete ID n-rental")
+		assert.ElementsMatch(t, []string{"vast:7", "vast:5"}, w.holders(), "%s: it is still there", status)
+	}
+}
+
+// listed is Vast with these machines.
+type listed struct {
+	Provider
+	all []vast.Instance
+}
+
+func (l listed) List(context.Context) ([]vast.Instance, error) { return l.all, nil }
