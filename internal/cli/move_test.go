@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"satchel/internal/job"
 	"satchel/internal/move"
 	"satchel/internal/provider/vast"
 )
@@ -23,12 +24,16 @@ func TestOneCommandPerSessionAtATime(t *testing.T) {
 	for name, run := range map[string]func() error{
 		"new": r.newSession,
 		"up":  func() error { return r.up(false) },
+		// A job or a snapshot that a move does not know of would be lost to it.
+		"run":      func() error { return runJob(context.Background(), r.h, "demo", job.Spec{}) },
+		"stop":     func() error { return runStop(context.Background(), r.h, "demo") },
+		"snapshot": func() error { return runSnapshot(context.Background(), r.h, "demo") },
 		"move": func() error {
 			r.h.config.Vast.APIKey = "vast-KEY"
 			return runMove(context.Background(), r.h, "demo", moveOptions{to: "vast"})
 		},
 	} {
-		assert.ErrorContains(t, run(), "another move, `new` or `up` of it is running", name)
+		assert.ErrorContains(t, run(), "a move is running", name)
 	}
 	assert.Empty(t, r.events)
 	other, err := r.h.lock("other")
@@ -112,8 +117,8 @@ func TestStraysAreWarnedOfAndDestroyedOnRequest(t *testing.T) {
 	assert.NotContains(t, warned.String(), "rented machine 1 ")
 
 	var out bytes.Buffer
-	require.Error(t, runDestroy(context.Background(), &out, r.h.config, r.h.dir, stored, p, r, 1))
-	require.NoError(t, runDestroy(context.Background(), &out, r.h.config, r.h.dir, stored, p, r, 2))
+	require.Error(t, runDestroy(context.Background(), &out, r.h.config, r.h.dir, stored, p, r, 1, false))
+	require.NoError(t, runDestroy(context.Background(), &out, r.h.config, r.h.dir, stored, p, r, 2, false))
 	assert.Equal(t, []int64{2}, p.destroyed)
 
 	p.err = errors.New("vast is down")

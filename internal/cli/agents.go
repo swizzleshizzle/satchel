@@ -113,13 +113,17 @@ func (h home) asMade(ctx context.Context, name string) ([]config.ReplicaConfig, 
 func (h home) undoneDir() string { return filepath.Join(h.dir, "undone") }
 
 // unfinished reports a rollback that is still to be finished, with the container
-// here as the session.
+// here as the session. A note without a container is dropped: later it could end
+// a machine that the user went on working on. The session's lock must be held.
 func (h home) unfinished(ctx context.Context, name string) (bool, error) {
 	_, noted, err := move.ReadUndone(h.undoneDir(), name)
 	if err != nil || !noted {
 		return false, err
 	}
 	state, err := h.containers.State(ctx, containerName(name))
+	if err == nil && state.Status == "" {
+		h.finish(ctx, name)
+	}
 	return err == nil && state.Status != "", err
 }
 

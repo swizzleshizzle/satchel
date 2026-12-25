@@ -1,0 +1,223 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"satchel/internal/agent"
+	"satchel/internal/job"
+	"satchel/internal/move"
+	"satchel/internal/provider/vast"
+	"satchel/internal/runtime"
+)
+
+// commands are those that ask something of a session's agent.
+func commands(ctx context.Context) map[string]func(*rig) error {
+	return map[string]func(*rig) error{
+		"run":      func(r *rig) error { return runJob(ctx, r.h, "demo", job.Spec{}) },
+		"stop":     func(r *rig) error { return runStop(ctx, r.h, "demo") },
+		"snapshot": func(r *rig) error { return runSnapshot(ctx, r.h, "demo") },
+	}
+}
+
+// A reboot in the middle of a move leaves a machine that no lease names.
+func TestEveryCommandWarnsOfAStray(t *testing.T) {
+	stray := []vast.Instance{{ID: 9, Label: "satchel-demo-0011aabb"}}
+	all := commands(context.Background())
+	all["up, stopped"] = func(r *rig) error { r.state.Status = "exited"; return r.up(false) }
+	all["up, paused"] = func(r *rig) error { r.state.Status = "paused"; return r.up(false) }
+	all["up, fresh"] = func(r *rig) error {
+		r.state = runtime.State{}
+		r.save(r.h.config.BaseImage)
+		return r.up(false)
+	}
+	for name, run := range all {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.lease("local")
+			r.state = runtime.State{Status: "running", Image: "img:1"}
+			p := &rentals{all: stray}
+			r.h.rentals = p
+			require.NoError(t, run(r))
+			assert.Contains(t, r.errOut.String(), "rented machine 9 ")
+			assert.Contains(t, r.errOut.String(), "`satchel destroy 9`")
+			assert.Empty(t, p.destroyed)
+		})
+	}
+	t.Run("up, running", func(t *testing.T) {
+		r := newRig(t)
+		r.lease("local")
+		r.state = runtime.State{Status: "running", Image: "img:1"}
+		r.h.rentals = &rentals{all: stray}
+		require.Error(t, r.up(false))
+		assert.Contains(t, r.errOut.String(), "rented machine 9 ")
+	})
+	t.Run("vast is down", func(t *testing.T) {
+		r := newRig(t)
+		r.lease("local")
+		r.h.rentals = &rentals{err: errors.New("vast is down")}
+		require.NoError(t, runStop(context.Background(), r.h, "demo"))
+		assert.Contains(t, r.errOut.String(), "could not look")
+	})
+}
+
+// slowRentals does not answer before it has to.
+type slowRentals struct {
+	move.Provider
+	t *testing.T
+}
+
+func (s slowRentals) List(ctx context.Context) ([]vast.Instance, error) {
+	_, bounded := ctx.Deadline()
+	assert.True(s.t, bounded, "a look for strays must not hold a command up")
+	return nil, context.DeadlineExceeded
+}
+
+func TestLookingForStraysIsBounded(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	r.h.rentals = slowRentals{t: t}
+	require.NoError(t, runStop(context.Background(), r.h, "demo"))
+}
+
+// Without a container here the rented copy is the session, and the note could
+// later end it.
+func TestANoteWithoutAContainerIsDropped(t *testing.T) {
+	all := commands(context.Background())
+	all["up"] = func(r *rig) error { _ = r.up(false); return nil } // refuses: it runs elsewhere
+	for name, run := range all {
+		t.Run(name, func(t *testing.T) {
+			r, destroyed := leftover(t)
+			r.state = runtime.State{}
+			r.save("img:1")
+			delete(r.answers, "satchel-demo")
+			require.NoError(t, run(r))
+			assert.NoFileExists(t, noted(r))
+			assert.Empty(t, *destroyed)
+			assert.Equal(t, "vast:7", r.holder())
+		})
+	}
+	t.Run("destroy", func(t *testing.T) {
+		r, destroyed := leftover(t)
+		r.state = runtime.State{}
+		require.ErrorContains(t, r.destroy(7, false), "satchel move demo --to local")
+		assert.NoFileExists(t, noted(r))
+		assert.Empty(t, *destroyed)
+	})
+}
+
+func (r *rig) destroy(id int64, force bool) error {
+	return runDestroy(context.Background(), &r.out, r.h.config, r.h.dir,
+		move.Stored{Store: r.h.store, Domain: r.h.domain}, r.h.rentals, r, id, force)
+}
+
+// A machine that bills can always be ended.
+func TestDestroyForceEndsAMachineThatHoldsTheSession(t *testing.T) {
+	for name, label := range map[string]string{"its label": "satchel-demo-0011aabb", "another label": "satchel-x"} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.lease("vast:7")
+			p := &rentals{all: []vast.Instance{{ID: 7, Label: label}}}
+			r.h.rentals = p
+
+			err := r.destroy(7, false)
+			require.ErrorContains(t, err, "satchel destroy 7 --force")
+			require.ErrorContains(t, err, "satchel up demo --take-over")
+			unlock, err := r.h.lock("demo")
+			require.NoError(t, err)
+			require.ErrorContains(t, r.destroy(7, true), "left alone", "a move is running")
+			unlock()
+			require.Empty(t, p.destroyed)
+
+			require.NoError(t, r.destroy(7, true))
+			assert.Equal(t, []int64{7}, p.destroyed)
+			assert.Contains(t, r.out.String(), "since its last snapshot is lost")
+			assert.Contains(t, r.out.String(), "satchel up demo --take-over")
+		})
+	}
+}
+
+func TestTheWayOutIsNamed(t *testing.T) {
+	const way = "satchel destroy 7 --force"
+	for name, run := range commands(context.Background()) {
+		r := newRig(t)
+		r.lease("vast:7")
+		r.fail["status"] = errors.New("no answer")
+		assert.ErrorContains(t, run(r), way, name)
+	}
+	r := newRig(t)
+	r.lease("vast:7")
+	r.h.rentals = rented{in: vast.Instance{ID: 7, Status: "running"}}
+	assert.ErrorContains(t, r.up(false), way)
+	assert.ErrorContains(t, r.up(true), way)
+}
+
+// Which settings an agent is to have depends on the lease.
+func TestSnapshotNeedsTheLease(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	r.state = runtime.State{Status: "running", Image: "img:1"}
+	lease := filepath.Join(r.h.config.Replicas[0].Path, "sessions/demo/lease")
+	require.NoError(t, os.WriteFile(lease, []byte("damaged"), 0o600))
+	require.ErrorContains(t, runSnapshot(context.Background(), r.h, "demo"), "nothing was saved")
+	assert.NotContains(t, r.events, "snapshot")
+	// Only what it saves depends on it.
+	require.NoError(t, runStop(context.Background(), r.h, "demo"))
+}
+
+// restartedByHand is a container after a bare `docker restart`: its agent has no
+// place in the tailnet until it gets a key.
+type restartedByHand struct{ *rig }
+
+func (c restartedByHand) Rekey(ctx context.Context, name, key string) error {
+	err := c.rig.Rekey(ctx, name, key)
+	if err == nil {
+		c.answers["satchel-demo"] = agent.Status{State: "idle", Hostname: "satchel-demo", Holder: "local"}
+	}
+	return err
+}
+
+func byHand(t *testing.T) *rig {
+	r := newRig(t)
+	r.lease("local")
+	r.save("img:1")
+	r.state = runtime.State{Status: "running", Image: "img:1"}
+	r.answers = map[string]agent.Status{}
+	r.h.containers = restartedByHand{r}
+	return r
+}
+
+func TestUpReconnectsAContainerRestartedByHand(t *testing.T) {
+	for _, takeOver := range []bool{false, true} {
+		r := byHand(t)
+		require.NoError(t, r.up(takeOver))
+		assert.Contains(t, r.events, "rekey")
+		assert.Less(t, indexOf(r.events, "rekey"), indexOf(r.events, "configure"), "it keeps no settings")
+		assert.NotContains(t, r.events, "restore")
+		require.Len(t, r.settings, 1)
+		assert.False(t, r.settings[0].NewSession)
+		assert.Equal(t, "img:1", r.settings[0].BaseImage)
+		assert.Contains(t, r.out.String(), "Ready: ssh root@satchel-demo")
+		assert.Contains(t, r.out.String(), "satchel run demo")
+
+		r = byHand(t)
+		r.fail["rekey"] = errors.New("refused")
+		r.h.retryFor = 0
+		err := r.up(takeOver)
+		require.ErrorContains(t, err, r.h.docker()+" stop satchel-demo")
+		assert.NotContains(t, err.Error(), "last snapshot", "the container holds newer work")
+		assert.NotContains(t, err.Error(), "rm -f")
+	}
+}
+
+func TestUpAfterAKilledRollbackSaysThatTheJobIsStopped(t *testing.T) {
+	r, _ := leftover(t)
+	require.NoError(t, r.up(true))
+	assert.Contains(t, r.out.String(), "satchel run demo")
+}

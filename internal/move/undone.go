@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"satchel/internal/session"
 )
 
 // A rollback to this machine may not get the lease written back or the rented
@@ -26,7 +28,8 @@ func ReadUndone(dir, name string) (u Undone, there bool, err error) {
 	if dir == "" {
 		return u, false, nil
 	}
-	data, err := os.ReadFile(filepath.Join(dir, name))
+	path := filepath.Join(dir, name)
+	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return u, false, nil
 	}
@@ -34,7 +37,9 @@ func ReadUndone(dir, name string) (u Undone, there bool, err error) {
 		err = json.Unmarshal(data, &u)
 	}
 	if err != nil {
-		return u, false, fmt.Errorf("read the note on the rolled back move of %q: %w", name, err)
+		return u, false, fmt.Errorf("the note %s on a rolled back move of %q cannot be read. It names a rented machine "+
+			"that may still be billing: end it in the Vast console if it is there, delete the note, then run "+
+			"`satchel up %s --take-over`, which writes the lease back: %w", path, name, name, err)
 	}
 	return u, true, nil
 }
@@ -46,6 +51,10 @@ func NotedFor(dir string, id int64, label string) (name string, ok bool) {
 		return "", false
 	}
 	for _, e := range entries {
+		// A note that was being written when satchel was killed has another name.
+		if session.ValidName(e.Name()) != nil {
+			continue
+		}
 		u, there, err := ReadUndone(dir, e.Name())
 		if err == nil && there && (u.Instance == id || label != "" && u.Label == label) {
 			return e.Name(), true
@@ -115,8 +124,22 @@ func (m *Mover) Finish(ctx context.Context, name string) error {
 		m.unnote(name)
 		return nil
 	}
+	if lease == nil {
+		destroyed = m.clearByHand(name, destroyed)
+	}
 	// The machine last, so that what may be billing ends the message.
 	return errors.Join(lease, destroyed)
+}
+
+// clearByHand adds to err, about a machine that only the Vast console can end,
+// how to clear the note on it: without a key nothing here can tell that it has
+// been ended.
+func (m *Mover) clearByHand(name string, err error) error {
+	if m.UndoneDir == "" || err == nil || m.Provider != nil && !vastRefused(err) {
+		return err
+	}
+	return fmt.Errorf("%w. Once it is ended there, delete %s, or satchel will go on saying this", err,
+		filepath.Join(m.UndoneDir, name))
 }
 
 func (m *Mover) destroyNoted(ctx context.Context, u Undone) error {

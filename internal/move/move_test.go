@@ -579,14 +579,14 @@ func TestStrayRentals(t *testing.T) {
 	require.NoError(t, err)
 	var warned bytes.Buffer
 	WarnStrays(&warned, all, held)
-	assert.Equal(t, "WARNING: rented machine 2 (satchel-demo-22222222, $0.250/hr) belongs to no session and is still billing\n",
+	assert.Equal(t, "WARNING: rented machine 2 (satchel-demo-22222222, $0.250/hr) belongs to no session and is still billing: `satchel destroy 2` ends it\n",
 		warned.String())
 
-	assert.ErrorContains(t, w.m.DestroyStray(context.Background(), 1, held), `session "demo" runs on instance 1`)
-	assert.ErrorContains(t, w.m.DestroyStray(context.Background(), 3, held), "not rented by satchel")
-	assert.ErrorContains(t, w.m.DestroyStray(context.Background(), 9, held), "no instance 9")
+	assert.ErrorContains(t, w.m.DestroyStray(context.Background(), 1, held, false), `session "demo" runs on instance 1`)
+	assert.ErrorContains(t, w.m.DestroyStray(context.Background(), 3, held, false), "not rented by satchel")
+	assert.ErrorContains(t, w.m.DestroyStray(context.Background(), 9, held, false), "no instance 9")
 	w.hasNot("destroy 1", "destroy 3", "destroy 9")
-	require.NoError(t, w.m.DestroyStray(context.Background(), 2, held))
+	require.NoError(t, w.m.DestroyStray(context.Background(), 2, held, false))
 	w.has("destroy 2")
 }
 

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -24,17 +25,25 @@ func newSnapshotCmd() *cobra.Command {
 }
 
 func runSnapshot(ctx context.Context, h home, name string) error {
+	release, err := h.claim(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer release()
 	a, before, holder, done, err := h.reach(ctx, name)
 	if err != nil {
 		return err
 	}
 	defer done()
-	if holder != "" {
-		if err := h.refresh(ctx, a, name, holder); err != nil {
-			// It could save a file that has been made a secret since.
-			return fmt.Errorf("nothing was saved, as the agent did not take today's settings, "+
-				"which say what must stay out of a snapshot: %w", err)
-		}
+	// Without them it could save a file that has been made a secret since, and
+	// which settings an agent is to have depends on which copy it is.
+	if holder == "" {
+		return errors.New("nothing was saved: the session's lease could not be read, so the agent cannot be told " +
+			"today's settings, which say what must stay out of a snapshot. Try again once the storage works")
+	}
+	if err := h.refresh(ctx, a, name, holder); err != nil {
+		return fmt.Errorf("nothing was saved, as the agent did not take today's settings, "+
+			"which say what must stay out of a snapshot: %w", err)
 	}
 	if err := a.Snapshot(ctx); err != nil {
 		return err

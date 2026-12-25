@@ -105,7 +105,7 @@ func (l *toLocal) prepare(ctx context.Context) error {
 	}
 	m.say("Asking the rented machine about itself...")
 	if l.remote, err = m.locate(ctx, l.name, l.holder); err != nil {
-		return err
+		return fmt.Errorf("%w. %s", err, WayOut(number, l.name))
 	}
 	host, err := m.facts(ctx, l.remote)
 	if err != nil {
@@ -221,7 +221,7 @@ func (l *toLocal) moveLease(ctx context.Context) error {
 	return errors.Join(err, fmt.Errorf("the lease could not be written back and reads %s; replicas may disagree. "+
 		"The session stays on %s with its job stopped, so that neither copy runs ahead of the other. Once the storage "+
 		"works, run `satchel move %s --to local` again, which writes the lease to every replica. If that says the "+
-		"lease is local already, `satchel up %s` starts the session here from the snapshot just saved, and `satchel "+
+		"lease is local already, `satchel up %s --take-over` starts the session here from the snapshot just saved, and `satchel "+
 		"destroy %d` ends the rented machine: %w",
 		reads, l.holder, l.name, l.name, l.instance, back))
 }

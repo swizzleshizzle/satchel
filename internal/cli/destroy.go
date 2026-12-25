@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -17,9 +18,10 @@ import (
 )
 
 func newDestroyCmd() *cobra.Command {
-	return &cobra.Command{
+	var force bool
+	cmd := &cobra.Command{
 		Use:   "destroy <instance-id>",
-		Short: "End a rented machine that no session holds",
+		Short: "End a rented machine that no session holds, or with --force one that does",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			err := func() error {
@@ -36,7 +38,7 @@ func newDestroyCmd() *cobra.Command {
 				}
 				return runDestroy(cmd.Context(), cmd.OutOrStdout(), e.config, config.Dir(),
 					move.Stored{Store: e.store, Domain: e.domain}, vast.New(e.config.Vast, nil),
-					runtime.NewDocker(runtime.Exec(e.config.DockerBin, e.config.DockerHost)), id)
+					runtime.NewDocker(runtime.Exec(e.config.DockerBin, e.config.DockerHost)), id, force)
 			}()
 			if err != nil {
 				return fmt.Errorf("destroy: %w", err)
@@ -44,6 +46,9 @@ func newDestroyCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&force, "force", false,
+		"end it even if a session is on it, which loses the work since that session's last snapshot")
+	return cmd
 }
 
 // held is which instance each rented session is on.
@@ -70,11 +75,25 @@ func warnStrays(ctx context.Context, w io.Writer, stored move.Stored, provider m
 	move.WarnStrays(w, all, holders)
 }
 
+// straysWait bounds the look for strays beside another command.
+const straysWait = 5 * time.Second
+
+// strays is warnStrays for a command that has other things to do: it takes a few
+// seconds at most.
+func (h home) strays(ctx context.Context) {
+	if h.rentals == nil || ctx.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, straysWait)
+	defer cancel()
+	warnStrays(ctx, h.errOut, move.Stored{Store: h.store, Domain: h.domain}, h.rentals)
+}
+
 // runDestroy takes the lock of the session that the machine was rented for, so
 // that the machine of a move still running is left alone: no lease names it yet.
 // dir is satchel's folder.
 func runDestroy(ctx context.Context, out io.Writer, c config.Config, dir string, stored move.Stored,
-	provider move.Provider, here runtime.Runtime, id int64) error {
+	provider move.Provider, here runtime.Runtime, id int64, force bool) error {
 	all, err := provider.List(ctx)
 	if err != nil {
 		return fmt.Errorf("nothing was destroyed: %w", err)
@@ -108,14 +127,27 @@ func runDestroy(ctx context.Context, out io.Writer, c config.Config, dir string,
 		if err != nil {
 			return err
 		}
-		if state.Status != "" {
-			return m.Finish(ctx, noted)
+		// Without a container this only drops the note.
+		if err := m.Finish(ctx, noted); err != nil || state.Status != "" {
+			return err
 		}
 	}
 	// A lease that cannot be read may be the one that holds this machine.
 	holders, err := held(ctx, stored)
-	if err != nil {
-		return fmt.Errorf("nothing was destroyed, as it is not known which machines sessions hold: %w", err)
+	if err != nil && !force {
+		return fmt.Errorf("nothing was destroyed, as it is not known which machines sessions hold "+
+			"(`satchel destroy %d --force` ends it all the same): %w", id, err)
 	}
-	return m.DestroyStray(ctx, id, holders)
+	if err != nil {
+		fmt.Fprintf(out, "The leases could not be read (%v): if a session is on instance %d, its work since its last "+
+			"snapshot is lost.\n", err, id)
+	}
+	if holder, ok := holders[id]; ok && holder != name {
+		unlock, err := h.lock(holder)
+		if err != nil {
+			return fmt.Errorf("session %q is on instance %d, so it is left alone: %w", holder, id, err)
+		}
+		defer unlock()
+	}
+	return m.DestroyStray(ctx, id, holders, force)
 }

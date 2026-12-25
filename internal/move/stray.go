@@ -73,15 +73,25 @@ func WarnStrays(w io.Writer, all []vast.Instance, held map[int64]string) {
 			return ' '
 		}, in.Label)
 		// A terminal that is gone must not stop the command.
-		_, _ = fmt.Fprintf(w, "WARNING: rented machine %d (%s, $%.3f/hr) belongs to no session and is still billing\n",
-			in.ID, label, in.DPH)
+		_, _ = fmt.Fprintf(w, "WARNING: rented machine %d (%s, $%.3f/hr) belongs to no session and is still billing: "+
+			"`satchel destroy %d` ends it\n", in.ID, label, in.DPH, in.ID)
 	}
 }
 
-// DestroyStray ends a rented machine of satchel's that no session holds.
-func (m *Mover) DestroyStray(ctx context.Context, id int64, held map[int64]string) error {
-	if name, ok := held[id]; ok {
-		return fmt.Errorf("session %q runs on instance %d: `satchel move %s --to local` brings it back", name, id, name)
+// WayOut says how to end a rented machine that a session is on when nothing else
+// works any more.
+func WayOut(id, name string) string {
+	return fmt.Sprintf("If its agent cannot be reached for good, `satchel destroy %s --force` ends the machine and "+
+		"loses the work since the last snapshot; `satchel up %s --take-over` then starts that snapshot here", id, name)
+}
+
+// DestroyStray ends a rented machine of satchel's that no session holds, or with
+// force also one that does.
+func (m *Mover) DestroyStray(ctx context.Context, id int64, held map[int64]string, force bool) error {
+	name, isHeld := held[id]
+	if isHeld && !force {
+		return fmt.Errorf("session %q runs on instance %d: `satchel move %s --to local` brings it back. %s",
+			name, id, name, WayOut(strconv.FormatInt(id, 10), name))
 	}
 	all, err := m.Provider.List(ctx)
 	if err != nil {
@@ -94,5 +104,14 @@ func (m *Mover) DestroyStray(ctx context.Context, id int64, held map[int64]strin
 	case !strings.HasPrefix(all[i].Label, labelPrefix):
 		return fmt.Errorf("instance %d was not rented by satchel: its label is %q", id, all[i].Label)
 	}
-	return m.clean(m.destroy(ctx, id))
+	if isHeld {
+		m.say("Session %q is on instance %d: its work since its last snapshot is lost.", name, id)
+	}
+	if err := m.destroy(ctx, id); err != nil {
+		return m.clean(err)
+	}
+	if isHeld {
+		m.say("`satchel up %s --take-over` starts the last snapshot here.", name)
+	}
+	return nil
 }

@@ -56,8 +56,11 @@ func (v *toVast) rollBack(ctx context.Context, cause error) error {
 	if stopped {
 		err = fmt.Errorf("interrupted: move %q to vast was stopped while it tried to %s: %w", v.name, v.step, cause)
 	}
-	if lease == nil && destroyed == nil {
-		m.unnote(v.name)
+	if lease == nil {
+		if destroyed == nil {
+			m.unnote(v.name)
+		}
+		destroyed = m.clearByHand(v.name, destroyed)
 	}
 	// The machine last, so that what may be billing ends the message.
 	if undone := errors.Join(lease, home, destroyed); undone != nil {

@@ -170,7 +170,7 @@ func TestDestroyLeavesTheMachineOfARunningMove(t *testing.T) {
 	defer unlock()
 	p := rented{list: []vast.Instance{{ID: 7, Label: "satchel-demo-0011aabb"}}}
 	err = runDestroy(context.Background(), &r.out, r.h.config, r.h.dir,
-		move.Stored{Store: r.h.store, Domain: r.h.domain}, p, r, 7)
+		move.Stored{Store: r.h.store, Domain: r.h.domain}, p, r, 7, false)
 	require.ErrorContains(t, err, "left alone")
 }
 
@@ -183,13 +183,12 @@ func TestUpStartsAStoppedContainerThatWasNeverNamed(t *testing.T) {
 	assert.Contains(t, r.out.String(), "Ready: ssh root@satchel-demo\n")
 }
 
-// Under the other name there may be a running move's new agent, so it is renamed
-// only with the lock.
+// Under the other name there may be a running move's new agent.
 func TestACommandBesideARunningMoveRenamesNothing(t *testing.T) {
 	r := unpromoted(t, "local")
 	unlock, err := r.h.lock("demo")
 	require.NoError(t, err)
 	defer unlock()
-	require.NoError(t, runStop(context.Background(), r.h, "demo"))
+	require.ErrorContains(t, runStop(context.Background(), r.h, "demo"), "a move is running")
 	assert.Empty(t, r.promoted)
 }

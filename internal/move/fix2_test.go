@@ -59,7 +59,7 @@ func TestAStrandedMoveHomeOffersNoRunOnTheHost(t *testing.T) {
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "satchel run")
 	assert.ErrorContains(t, err, "satchel move demo --to local")
-	assert.ErrorContains(t, err, "satchel up demo")
+	assert.ErrorContains(t, err, "satchel up demo --take-over")
 }
 
 // NB2: what a rollback could not do is noted, and done by the next command.
@@ -224,4 +224,49 @@ func TestANoteWithoutAContainerIsDropped(t *testing.T) {
 	require.NoError(t, os.WriteFile(note(w), []byte(`{"instance":7,"label":"satchel-demo-0badcafe"}`), 0o600))
 	require.NoError(t, w.toLocal())
 	assert.NoFileExists(t, note(w))
+}
+
+// A leftover of a write that was cut off is no session's.
+func TestNotesAreFoundByTheirNames(t *testing.T) {
+	dir := t.TempDir()
+	text := []byte(`{"instance":7,"label":"satchel-demo-0badcafe"}`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".tmp-123"), text, 0o600))
+	_, ok := NotedFor(dir, 7, "")
+	assert.False(t, ok)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "demo"), text, 0o600))
+	name, ok := NotedFor(dir, 7, "")
+	assert.True(t, ok)
+	assert.Equal(t, "demo", name)
+}
+
+func TestADamagedNoteSaysWhatToDo(t *testing.T) {
+	w := newWorld(t)
+	require.NoError(t, os.WriteFile(note(w), []byte(`{"inst`), 0o600))
+	err := w.toVast()
+	require.ErrorContains(t, err, note(w))
+	assert.ErrorContains(t, err, "delete the note")
+	assert.ErrorContains(t, err, "Vast console")
+}
+
+// Without a key nothing here can tell that the machine has been ended.
+func TestANoteThatOnlyTheUserCanClearSaysHow(t *testing.T) {
+	w := newWorld(t)
+	w.fail("destroy 7", vast.ErrAuth)
+	w.fail(arriving+" restore", broken)
+	assert.Contains(t, lastLine(w.toVast()), "delete "+note(w), "in the rollback")
+	assert.ErrorContains(t, w.m.Finish(context.Background(), "demo"), "delete "+note(w), "the key is refused")
+	w.m.Provider = nil
+	assert.ErrorContains(t, w.m.Finish(context.Background(), "demo"), "delete "+note(w), "there is no key")
+	require.NoError(t, os.Remove(note(w)))
+	assert.NoError(t, w.m.Finish(context.Background(), "demo"))
+
+	// One that satchel can end is not to be forgotten by hand.
+	w, _ = stuckRollback(t)
+	assert.NotContains(t, w.m.Finish(context.Background(), "demo").Error(), "delete "+note(w))
+}
+
+func TestAnUnreachableHostHasAWayOut(t *testing.T) {
+	w := newWorld(t).rented()
+	delete(w.devices, home)
+	assert.ErrorContains(t, w.toLocal(), "satchel destroy 7 --force")
 }

@@ -8,9 +8,10 @@ import (
 	"syscall"
 )
 
-// lock keeps a second move, `new` or `up` of a session away until unlock is
-// called: each of them would undo what the other has half done. The name must
-// have been checked, as it becomes a file's. The kernel drops the lock if the
+// lock keeps every other command that changes a session away until unlock is
+// called: each would undo what the other has half done, and a move would lose a
+// job that was started, or a snapshot taken, beside it. The name must have been
+// checked, as it becomes a file's. The kernel drops the lock if the
 // process dies.
 func (h home) lock(name string) (unlock func(), err error) {
 	dir := filepath.Join(h.dir, "locks")
@@ -24,7 +25,8 @@ func (h home) lock(name string) (unlock func(), err error) {
 	// Never removed: a lock on a removed file would keep nobody out.
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			err = errors.New("another move, `new` or `up` of it is running on this machine")
+			err = errors.New("a move is running on this machine, or another command for this session (`new`, `up`, `run`, `stop`, " +
+				"`snapshot` or `destroy`): try again once it is done")
 		}
 		return nil, fmt.Errorf("lock session %q: %w", name, errors.Join(err, f.Close()))
 	}

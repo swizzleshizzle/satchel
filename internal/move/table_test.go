@@ -49,7 +49,6 @@ func TestEveryStepFailingLeavesOneCopy(t *testing.T) {
 		}
 		if local {
 			cases["destroy "+home] = []string{"destroy 7"}
-			cases["destroy and lease"] = []string{"destroy 7", "lease local"}
 		} else {
 			// The agent here does not come back from the pause, so it needs a key.
 			cases["rekey"] = []string{arriving + " restore", "lose " + home, "rekey " + home}

@@ -13,7 +13,9 @@ import (
 
 	"satchel/internal/agent"
 	"satchel/internal/backend"
+	"satchel/internal/config"
 	"satchel/internal/crypt"
+	"satchel/internal/move"
 	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
@@ -54,6 +56,8 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 		return err
 	}
 	defer unlock()
+	// A move that a reboot cut off may have left one, whatever becomes of this.
+	defer h.strays(ctx)
 	// What a rolled back move still owes is done first.
 	noted, err := h.unfinished(ctx, name)
 	if err != nil {
@@ -82,7 +86,8 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 	case l.Holder != "local":
 		if !takeOver {
 			return fmt.Errorf("session %q is running on %s: `satchel move %s --to local` brings it back. If that "+
-				"machine is gone, `satchel up %s --take-over` starts the last snapshot here", name, l.Holder, name, name)
+				"machine is gone, `satchel up %s --take-over` starts the last snapshot here. %s", name, l.Holder, name,
+				name, move.WayOut(strings.TrimPrefix(l.Holder, "vast:"), name))
 		}
 		if err := h.checkGone(ctx, name, l.Holder); err != nil {
 			return err
@@ -108,7 +113,7 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 		return err
 	}
 	if state.Status == "running" && (takeOver || noted) || lost != "" && state.Status != "" && !noted {
-		return h.takeBack(ctx, name, state, noted, takeLease)
+		return h.takeBack(ctx, name, d, state, noted, leased && lost == "", takeLease)
 	}
 	switch state.Status {
 	case "":
@@ -116,12 +121,7 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 	case "exited", "created":
 		return h.upStopped(ctx, name, d, state, takeLease)
 	case "running":
-		if h.wasUnnamed(ctx, name) {
-			return nil
-		}
-		return fmt.Errorf("session %q is already running here. If it never became ready, as after a start by hand or "+
-			"an `up` that was interrupted, stop it with `%s stop %s`, then run `satchel up %s` again",
-			name, h.docker(), containerName(name), name)
+		return h.upRunning(ctx, name, d, state.Image)
 	case "paused":
 		return h.upPaused(ctx, name, takeLease)
 	default:
@@ -235,6 +235,23 @@ func (h home) upStopped(ctx context.Context, name string, d crypt.Domain, state 
 		return err
 	}
 
+	err = h.setUp(ctx, a, name, d, state.Image, replicas, func() (agent.Status, error) {
+		return h.waitAgent(ctx, container, a, "idle", checkWait)
+	})
+	if errors.As(err, new(unfinishedRestore)) {
+		fmt.Fprintf(h.out, "Started the stopped container %s again; nothing was restored.\n", container)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(h.out, "Started the stopped container again; nothing was restored.\nReady: ssh root@%s\n", container)
+	return nil
+}
+
+// setUp gives an agent that was started again its settings, which it keeps in
+// memory only, and makes sure that what it holds may be used.
+func (h home) setUp(ctx context.Context, a sessionAgent, name string, d crypt.Domain, image string,
+	replicas []config.ReplicaConfig, status func() (agent.Status, error)) error {
 	// The agent remembers for good that a session is new, so only a listing that
 	// worked and found nothing may say so.
 	_, _, listErr := snapshot.LatestTime(ctx, h.store, name)
@@ -244,11 +261,11 @@ func (h home) upStopped(ctx context.Context, name string, d crypt.Domain, state 
 	} else {
 		fmt.Fprintf(h.errOut, "WARNING: could not list the snapshots: %v\n", listErr)
 	}
-	if err := a.Configure(ctx, h.settings(name, d, state.Image, newSession, replicas)); err != nil {
+	if err := a.Configure(ctx, h.settings(name, d, image, newSession, replicas)); err != nil {
 		return err
 	}
 	// Only a configured agent knows whether what it holds may be used.
-	st, err := h.waitAgent(ctx, container, a, "idle", checkWait)
+	st, err := status()
 	if err != nil {
 		return err
 	}
@@ -258,10 +275,8 @@ func (h home) upStopped(ctx context.Context, name string, d crypt.Domain, state 
 			return fmt.Errorf("the agent wants a restore, but the snapshots could not be listed, so this may be "+
 				"a session that was never saved: do not remove the container before trying again: %w", listErr)
 		}
-		fmt.Fprintf(h.out, "Started the stopped container %s again; nothing was restored.\n", container)
 		return unfinishedRestore{h, name}
 	}
-	fmt.Fprintf(h.out, "Started the stopped container again; nothing was restored.\nReady: ssh root@%s\n", container)
 	return nil
 }
 
@@ -295,24 +310,69 @@ func (e *eitherName) WaitState(ctx context.Context, _ string, timeout time.Durat
 	return st, err
 }
 
-// wasUnnamed reports whether a running container's only fault was that a move
-// could not give it its name, and that has been made up for.
-func (h home) wasUnnamed(ctx context.Context, name string) bool {
+// upRunning is `up` for a container that runs. There is something to do only if
+// its agent was never given its name by a move, or has lost its place in the
+// tailnet, as a bare `docker restart` makes it.
+func (h home) upRunning(ctx context.Context, name string, d crypt.Domain, image string) error {
+	container := containerName(name)
 	agents, done, err := h.connect(ctx)
 	if err != nil {
-		return false
+		return err
 	}
 	defer done()
 	_, hostname, st, err := h.find(ctx, agents, name, "local", h.answerFor)
-	if err != nil || hostname == containerName(name) || st.NeedsRestore {
-		return false
+	switch {
+	case err != nil:
+		if err := h.reconnect(ctx, agents, name, d, image); err != nil {
+			return h.notReconnected(name, err)
+		}
+		fmt.Fprintf(h.out, "Reconnected the running container; nothing was restored.\nReady: ssh root@%s\n"+
+			"If a job was running before, `satchel run %s` starts it again.\n", container, name)
+		return nil
+	case hostname != container && !st.NeedsRestore:
+		if err := h.adopt(ctx, agents, name, "local"); err != nil {
+			return err
+		}
+		fmt.Fprintf(h.out, "Ready: ssh root@%s\n", container)
+		return nil
 	}
-	if err := h.adopt(ctx, agents, name, "local"); err != nil {
-		fmt.Fprintln(h.errOut, "WARNING:", err)
-		return false
+	return fmt.Errorf("session %q is already running here. If it never became ready, as after a start by hand or "+
+		"an `up` that was interrupted, stop it with `%s stop %s`, then run `satchel up %s` again",
+		name, h.docker(), container, name)
+}
+
+// reconnect gives a new key, and today's settings, to the agent of a running
+// container that does not answer and that is known to be the session.
+func (h home) reconnect(ctx context.Context, agents func(hostname string) sessionAgent, name string, d crypt.Domain,
+	image string) error {
+	container := containerName(name)
+	replicas, err := h.asMade(ctx, name)
+	if err != nil {
+		return err
 	}
-	fmt.Fprintf(h.out, "Ready: ssh root@%s\n", containerName(name))
-	return true
+	fmt.Fprintln(h.out, "The container runs, but its agent does not answer; giving it a new key...")
+	hostname, _, err := h.rejoin(ctx, agents, name)
+	if err != nil {
+		return err
+	}
+	if hostname != container {
+		if err := h.adopt(ctx, agents, name, "local"); err != nil {
+			return err
+		}
+	}
+	a := agents(container)
+	return h.setUp(ctx, a, name, d, image, replicas, func() (agent.Status, error) { return h.hear(ctx, a) })
+}
+
+// notReconnected says what is left to do after reconnect failed.
+func (h home) notReconnected(name string, err error) error {
+	var unfinished unfinishedRestore
+	if errors.As(err, &unfinished) {
+		return err
+	}
+	container := containerName(name)
+	return fmt.Errorf("the container %s runs, but its agent could not be reconnected: %w\nIt holds your work, so do not "+
+		"remove it: run `%s stop %s`, then `satchel up %s`", container, err, h.docker(), container, name)
 }
 
 // upPaused sets going again what a move that was killed left paused. No move of
@@ -386,7 +446,8 @@ func (h home) checkGone(ctx context.Context, name, holder string) error {
 		fmt.Fprintf(h.out, "Instance %d is %s. Work done on it since its last snapshot is lost; `satchel destroy %d` "+
 			"ends it once the session is here.\n", id, in.Status, id)
 	default:
-		return fmt.Errorf("%s: Vast says it is %s. `satchel move %s --to local` brings it back", refuse, in.Status, name)
+		return fmt.Errorf("%s: Vast says it is %s. `satchel move %s --to local` brings it back. %s", refuse, in.Status,
+			name, move.WayOut(number, name))
 	}
 	return nil
 }
@@ -394,7 +455,8 @@ func (h home) checkGone(ctx context.Context, name, holder string) error {
 // takeBack makes sure of the lease for a container that is here, as after a move
 // that could not write it back. Only a running one that answers and is whole is
 // surely the session.
-func (h home) takeBack(ctx context.Context, name string, state runtime.State, noted bool,
+// here is that the lease names this machine already.
+func (h home) takeBack(ctx context.Context, name string, d crypt.Domain, state runtime.State, noted, here bool,
 	takeLease func() error) error {
 	container := containerName(name)
 	if state.Status == "running" {
@@ -405,8 +467,14 @@ func (h home) takeBack(ctx context.Context, name string, state runtime.State, no
 		defer done()
 		_, hostname, st, err := h.find(ctx, agents, name, "local", h.answerFor)
 		// A rollback that was killed may not have got as far as reconnecting it.
-		if err != nil && noted {
-			hostname, st, err = h.rejoin(ctx, agents, name)
+		if err != nil && (noted || here) {
+			if err = h.reconnect(ctx, agents, name, d, state.Image); err == nil {
+				hostname = container
+				st, err = h.hear(ctx, agents(container))
+			}
+			if err != nil && !noted {
+				return h.notReconnected(name, err)
+			}
 		}
 		if noted && (err != nil || st.NeedsRestore) {
 			return fmt.Errorf("the container %s is the session, left by a move that was rolled back, but it does not "+
@@ -423,6 +491,9 @@ func (h home) takeBack(ctx context.Context, name string, state runtime.State, no
 				}
 			}
 			fmt.Fprintf(h.out, "The container here is the session.\nReady: ssh root@%s\n", container)
+			if st.Job.State != "running" {
+				fmt.Fprintf(h.out, "No job is running: if a move stopped it, `satchel run %s` starts it again.\n", name)
+			}
 			return nil
 		}
 	}

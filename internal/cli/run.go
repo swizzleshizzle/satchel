@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -11,6 +12,7 @@ import (
 	"satchel/internal/agent"
 	"satchel/internal/backend"
 	"satchel/internal/job"
+	"satchel/internal/move"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
 )
@@ -71,7 +73,7 @@ func newStopCmd() *cobra.Command {
 
 // reach connects to the agent of a session, wherever it runs, and hears from it
 // before anything is asked of it: on a session that is gone, the commands
-// themselves would wait for minutes. holder is who the lease names, or "" if it
+// themselves would wait for minutes. The session's lock must be held. holder is who the lease names, or "" if it
 // could not be read.
 func (h home) reach(ctx context.Context, name string) (a sessionAgent, st agent.Status, holder string,
 	done func(), err error) {
@@ -101,11 +103,7 @@ func (h home) reach(ctx context.Context, name string) (a sessionAgent, st agent.
 		return nil, none, "", nil, err
 	}
 	if noted {
-		// A move that still runs holds the lock, and finishes this itself.
-		if unlock, lockErr := h.lock(name); lockErr == nil {
-			h.finish(ctx, name)
-			unlock()
-		}
+		h.finish(ctx, name)
 		holder = "local"
 		lease.Holder, leaseErr = holder, nil
 	}
@@ -123,7 +121,7 @@ func (h home) reach(ctx context.Context, name string) (a sessionAgent, st agent.
 	}
 	if err == nil {
 		if hostname != containerName(name) {
-			a = h.named(ctx, agents, name, holder, a)
+			a = h.named(ctx, agents, name, holder)
 		}
 		return a, st, holder, done, nil
 	}
@@ -136,7 +134,8 @@ func (h home) reach(ctx context.Context, name string) (a sessionAgent, st agent.
 		where = fmt.Sprintf("its lease is local, so it should run here: `satchel up %s` starts it", name)
 	default:
 		where = fmt.Sprintf("its lease is held by %s, a rented machine: see in Vast whether that still runs, and "+
-			"if it is gone, `satchel up %s --take-over` starts the last snapshot here", lease.Holder, name)
+			"if it is gone, `satchel up %s --take-over` starts the last snapshot here. %s", lease.Holder, name,
+			move.WayOut(strings.TrimPrefix(lease.Holder, "vast:"), name))
 	}
 	return nil, none, "", nil, fmt.Errorf("session %q doesn't answer; %s: %w", name, where, err)
 }
@@ -159,14 +158,8 @@ func (h home) hear(ctx context.Context, a sessionAgent) (agent.Status, error) {
 }
 
 // named returns a client for a session found under the other name, after giving
-// it its own if nothing else is busy with the session. The command works without.
-func (h home) named(ctx context.Context, agents func(hostname string) sessionAgent, name, holder string,
-	found sessionAgent) sessionAgent {
-	unlock, err := h.lock(name)
-	if err != nil {
-		return found
-	}
-	defer unlock()
+// it its own. The command works without.
+func (h home) named(ctx context.Context, agents func(hostname string) sessionAgent, name, holder string) sessionAgent {
 	if err := h.adopt(ctx, agents, name, holder); err != nil {
 		fmt.Fprintln(h.errOut, "WARNING:", err)
 		// Made anew: a client that was told the new name would ask whoever has it.
@@ -175,7 +168,29 @@ func (h home) named(ctx context.Context, agents func(hostname string) sessionAge
 	return agents(containerName(name))
 }
 
+// claim takes the lock of a session whose agent is about to be asked for
+// something, and has release give it back. That also warns of machines that a
+// move which was cut off left behind.
+func (h home) claim(ctx context.Context, name string) (release func(), err error) {
+	if _, err := h.domain(name); err != nil { // checks the name
+		return nil, err
+	}
+	unlock, err := h.lock(name)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		unlock()
+		h.strays(ctx)
+	}, nil
+}
+
 func runJob(ctx context.Context, h home, name string, spec job.Spec) error {
+	release, err := h.claim(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer release()
 	a, _, holder, done, err := h.reach(ctx, name)
 	if err != nil {
 		return err
@@ -200,6 +215,11 @@ func runJob(ctx context.Context, h home, name string, spec job.Spec) error {
 }
 
 func runStop(ctx context.Context, h home, name string) error {
+	release, err := h.claim(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer release()
 	a, _, _, done, err := h.reach(ctx, name)
 	if err != nil {
 		return err
