@@ -24,7 +24,8 @@ type Backend interface {
 	// plain string, not a folder; an empty one lists everything.
 	List(ctx context.Context, prefix string) ([]string, error)
 	// Usage is the total size in bytes of every object in the bucket or folder,
-	// whoever wrote it.
+	// whoever wrote it, plus the parts of unfinished multipart uploads, which
+	// are billed but not listed.
 	Usage(ctx context.Context) (int64, error)
 }
 
