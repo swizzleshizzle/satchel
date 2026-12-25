@@ -1,0 +1,5 @@
+# torch is deliberately not listed: it comes with the image, built for its CUDA.
+transformers==4.51.3
+peft==0.15.2
+accelerate==1.6.0
+huggingface_hub==0.30.2
