@@ -222,6 +222,17 @@ A move to Vast needs a running session, an `s3` replica with at least 1 GB free 
 | `--disk` | `--to vast` | disk to rent in GB |
 | `--image` | `--to local` | the image the session was made from, if it is not `base_image`; a [fixed one](#a-fixed-image) |
 
+### After a rental
+
+The owner of a rented machine could have copied your R2 key. Replace it once the session is home:
+
+1. In Cloudflare, make a new token as in [getting-access.md](getting-access.md#2-cloudflare-r2), step 5.
+2. Put its two values into `access_key` and `secret_key` in `~/.satchel/config.toml`.
+3. Run `satchel snapshot demo` for each session that is running here. It hands the new key to the session and uses it.
+4. Delete the old token in Cloudflare. If another session is still on a rented machine, wait until it is home: it saves with the old key.
+
+If you don't trust the host, also sign out of the logins the session had, such as Claude Code's. [SECURITY.md](../SECURITY.md) says what else a past host could do.
+
 ## When a move goes wrong
 
 **A move goes on without its terminal.** If you close the window or lose the connection, it continues. It writes a log on the home machine, in `~/.satchel/logs/move-<name>-<time>.log`.

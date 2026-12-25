@@ -1,0 +1,42 @@
+# Security
+
+## Report a problem
+
+Please don't open a public issue for a security problem. On this repository's **Security** tab, choose **Report a vulnerability**. Only the maintainers can see the report.
+
+Say what an attacker could do, how to reproduce it, and which commit you used. Leave out real keys and private data. This is a small project without a fixed response time, and only the newest version is fixed.
+
+## What satchel protects
+
+- **Stored data** is encrypted on your machine or in the session before it is uploaded. Without the keys, the storage provider can't read your files, change them unnoticed, or pass one object off as another.
+- **Your root key** never leaves the home machine. A rented machine gets the keys of its own session only.
+
+## What it doesn't protect
+
+**A rented machine**
+
+- Its owner can read everything in the session while it runs there, including Claude Code's login and your other secret files. "In memory only" keeps those off its disk, not away from its owner. Sign out of those logins, or replace them, after you rent from someone you don't trust.
+- It gets your storage key, and can copy it. With it, a past host can read, overwrite and delete everything in the bucket until you replace the key. What it can decrypt is its own session only.
+- It gets the session's keys, which never change. A past host that also still has a working storage key can read later snapshots of that session and add forged ones. Starting such a snapshot with `satchel up` runs its files and its job on your home machine, in the session's container.
+- It can imitate that session's SSH host key, which comes from the same keys.
+- **After every rental, [replace the storage key](docs/setup.md#after-a-rental).** Use a bucket that holds nothing but satchel's data.
+
+**After a move home**
+
+- Files and the job from the rented machine run in a container on your home machine, as root in that container. It is not a sandbox for hostile code: it can reach your home network, and read and change `~/.satchel/replica`, which holds the first copy of every session. [Back that folder up](docs/setup.md#back-up-the-first-copy) where containers can't reach it.
+
+**Storage**
+
+- The provider can see session names, when snapshots were made, how many pieces there are and how big, and when a session changes machines.
+- Whoever has the storage key can delete the newest snapshot. A move notices that. `satchel up` on a machine without a copy of its own would start the snapshot before it without a warning.
+- A process in a session's container could swap files in `~/.satchel/replica` for links while satchel reads there.
+
+**Money**
+
+- satchel sets no limit on how long a rental lasts or what it costs in total, and doesn't ask before renting. If the home machine goes offline, the rental goes on. `satchel ls` shows it and `satchel destroy` ends it. Keep only a small prepaid balance at Vast.
+
+**Images**
+
+- The default base image is named by a tag, which its publisher can change.
+
+[Limited storage keys and signed snapshots](docs/design/limited-keys.md) is a proposal for closing most of the points about past hosts. It isn't built.

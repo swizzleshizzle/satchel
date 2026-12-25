@@ -59,7 +59,7 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 **What moves and what doesn't**
 
 - Hard links become separate files, sparse files come back at full size, and extended attributes are lost.
-- Files that hold another tool's credentials never travel: `/root/.ssh`, `.netrc`, `.git-credentials`, the Hugging Face token and SSH host keys. Log in again after a move. Claude Code's login is the exception, with any file you add to `secret_files`: these never enter a snapshot. A move sends them separately. satchel writes them on a rented machine in memory only, and on your home machine on disk. See [secret files](docs/setup.md#secret-files).
+- Files that hold another tool's credentials never travel: `/root/.ssh`, `.netrc`, `.git-credentials`, the Hugging Face token and SSH host keys. Log in again after a move. Claude Code's login is the exception, with any file you add to `secret_files`: these never enter a snapshot. A move sends them separately. satchel writes them on a rented machine in memory only, where its owner can still read them, and on your home machine on disk. See [secret files](docs/setup.md#secret-files).
 - `/tmp`, `/var/tmp`, `/mnt`, `/media`, the apt package cache and the Hugging Face download cache (`/root/.cache/huggingface/hub`) are not saved. Models and dataset files in it are downloaded again on the new machine.
 
 **Jobs**
@@ -78,8 +78,11 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 
 **Security**
 
-- Rented hosts hold the R2 key and the session's keys while they run. The R2 key can read, write and delete anything in that bucket. Only datacenter hosts are rented.
+- A rented machine gets your R2 key and the session's keys, and **can keep copies after the rental**. The R2 key can read, write and delete anything in that bucket. With both, a past host can read later snapshots of that session and forge new ones. Replace the R2 key [after every rental](docs/setup.md#after-a-rental), and use a bucket that holds nothing but satchel's data. Only datacenter hosts are rented.
+- The owner of a rented machine can read everything in the session there, including Claude Code's login.
 - Every session's container can reach the whole first copy of your data, `~/.satchel/replica`. A hostile rented host could therefore delete both copies after a move home, because its files and its job then run there. The protection is [a backup of that folder](docs/setup.md#back-up-the-first-copy) where containers can't reach it.
+- That container can also reach your home network. It is not a sandbox for hostile code.
+- See [SECURITY.md](SECURITY.md) for the full list, and for how to report a problem.
 - Tailnets that require network flow or audit logging refuse satchel's nodes, because satchel turns Tailscale's log upload off.
 
 ## License
