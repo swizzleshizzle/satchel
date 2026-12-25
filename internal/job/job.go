@@ -158,6 +158,7 @@ type orphan struct {
 	proc
 	since    time.Time
 	fromMain bool // left behind by the main process itself
+	spared   bool // reads a pipe that the group still writes to
 }
 
 // attempt is one round of asking a job to stop.
@@ -407,6 +408,14 @@ func (m *Manager) track(r *run, found []proc, fromMain bool) {
 	if fromMain {
 		since = r.endedAt
 	}
+	// Like the scan itself, looking through file descriptors is kept outside
+	// the lock.
+	spared := make(map[int]bool)
+	for _, p := range found {
+		if !live[p.ppid] {
+			spared[p.pid] = fedByGroup(p, found)
+		}
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -417,9 +426,15 @@ func (m *Manager) track(r *run, found []proc, fromMain bool) {
 		}
 		id := procID{p.pid, p.start}
 		o, known := r.orphans[id]
-		if !known {
+		switch {
+		case !known:
 			o = orphan{proc: p, since: since, fromMain: fromMain}
+		case o.spared && !spared[p.pid]:
+			// Its writer has gone, so it is probably about to finish: it gets
+			// the grace period from now.
+			o.since, o.fromMain = since, false
 		}
+		o.spared = spared[p.pid]
 		orphans[id] = o
 	}
 	r.orphans = orphans
@@ -456,7 +471,9 @@ func logLine(f *os.File, event string) error {
 // parent is not in it, gets SIGTERM of its own. Those the main process left get
 // it at once if a signal ended it or it had ended before this call, otherwise
 // after a grace period for background saves. Those orphaned later get the grace
-// period from then.
+// period from then. An orphan reading a pipe that the group still writes to is
+// left alone, since its death would fail the writer's next write; once the
+// writer is gone it gets the grace period.
 //
 // Nothing is ever killed; after ErrStopTimeout or a cancelled context the job is
 // still running and Stop can be called again. wasRunning is false, with a nil
@@ -570,7 +587,7 @@ func (m *Manager) signalDue(r *run, a *attempt) error {
 		if o.fromMain && (a.atOnce || r.exit.Signaled) {
 			at = o.since
 		}
-		if !a.sent[id] && !time.Now().Before(at) {
+		if !o.spared && !a.sent[id] && !time.Now().Before(at) {
 			a.sent[id] = true
 			due = append(due, o.proc)
 		}

@@ -865,3 +865,84 @@ func TestSignalSparesAProcessWithItsParent(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, found, 2, "a process was signalled although its parent is alive")
 }
+
+// A reader that died with the trainer still writing to it would fail the
+// trainer's next write, before the save.
+func TestStopReachesTrainerInPipeline(t *testing.T) {
+	work := t.TempDir()
+	writeScripts(t, work, map[string]string{"train.sh": `trap 'sleep 0.3; echo saving; echo done > saved; exit 0' TERM
+echo > ready
+` + idle})
+	m := New(t.TempDir())
+	start(t, m, sh(work, "sh train.sh | cat"))
+	waitFile(t, filepath.Join(work, "ready"))
+
+	_, _, err := m.Stop(context.Background())
+	require.NoError(t, err)
+	assert.True(t, exists(filepath.Join(work, "saved")), "Stop returned before the save")
+	assert.Contains(t, read(t, filepath.Join(m.dir, "job.log")), "\nsaving\n")
+}
+
+// pipeReader never reads its input, so only a SIGTERM ends it.
+const pipeReader = `trap 'echo > reader-term; exit 0' TERM
+sleep 0.1
+echo > ready
+` + idle
+
+func TestStopSignalsReaderWhoseWriterIsGone(t *testing.T) {
+	work := t.TempDir()
+	writeScripts(t, work, map[string]string{"reader.sh": pipeReader})
+	m := New(t.TempDir())
+	start(t, m, sh(work, "true | sh reader.sh"))
+	waitFile(t, filepath.Join(work, "ready"))
+
+	_, _, err := m.Stop(context.Background())
+	require.NoError(t, err)
+	assert.FileExists(t, filepath.Join(work, "reader-term"))
+}
+
+func TestSparedReaderGetsGraceOnceItsWriterGoes(t *testing.T) {
+	const save = 200 * time.Millisecond
+	work := t.TempDir()
+	writeScripts(t, work, map[string]string{
+		"writer.sh": `trap 'sleep 0.2; exit 0' TERM
+echo > writer-ready
+` + idle,
+		"reader.sh": pipeReader,
+	})
+	m := New(t.TempDir())
+	m.grace = 200 * time.Millisecond
+	start(t, m, sh(work, "sh writer.sh | sh reader.sh"))
+	waitFile(t, filepath.Join(work, "writer-ready"))
+	waitFile(t, filepath.Join(work, "ready"))
+
+	began := time.Now()
+	stopped := stopAsync(m, context.Background())
+	waitFile(t, filepath.Join(work, "reader-term"))
+	assert.GreaterOrEqual(t, time.Since(began), save+m.grace)
+	require.NoError(t, (<-stopped).err)
+}
+
+// Holding the read end of a pipe, as a sibling reader does, is not writing.
+func TestOnlyAWriterSparesAReader(t *testing.T) {
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	defer r.Close()
+	defer w.Close()
+	hold := func(stdin, extra *os.File) proc {
+		t.Helper()
+		cmd := exec.Command("sleep", "20")
+		cmd.Stdin, cmd.ExtraFiles = stdin, []*os.File{extra}
+		require.NoError(t, cmd.Start())
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill() // already gone is fine
+			_ = cmd.Wait()         // reports that kill
+		})
+		return proc{pid: cmd.Process.Pid}
+	}
+	reader, sibling, writer := hold(r, r), hold(nil, r), hold(nil, w)
+
+	assert.False(t, fedByGroup(reader, []proc{reader, sibling}))
+	assert.True(t, fedByGroup(reader, []proc{reader, sibling, writer}))
+	assert.False(t, fedByGroup(sibling, []proc{reader, sibling, writer}), "its stdin is no pipe")
+}
