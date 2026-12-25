@@ -14,6 +14,7 @@ import (
 	"github.com/restic/chunker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"satchel/internal/backend"
 	"satchel/internal/crypt"
@@ -66,7 +67,7 @@ func TestLatestRefusesAnIndexOfNothing(t *testing.T) {
 // Whatever Save lets through must fit in what is read for one entry.
 func TestTheLargestFileCanBeReadAgain(t *testing.T) {
 	st, _ := newStore(t)
-	e := stored(t, st, "/"+strings.Repeat(strings.Repeat("\x01", nameMax)+"/", 16)+"f", "x")
+	e := stored(t, st, "/"+strings.Repeat(strings.Repeat("\x01", nameMax)+"/", 15)+"f", "x")
 	e.Chunks = slices.Repeat(e.Chunks, maxFileChunks)
 	e.Size = int64(len(e.Chunks))
 	save(t, st, "", Index{Entries: []Entry{e, folder("/z")}})
@@ -177,6 +178,20 @@ func TestCaptureRefusesTooLongAListBeforeUploading(t *testing.T) {
 	assert.ErrorContains(t, err, "pack folders of many small files")
 	assert.ErrorContains(t, err, "nothing on this machine was lost")
 	assert.Zero(t, objects(t, r))
+}
+
+// Nothing that a scan finds has such a path, and it can name thousands of folders.
+func TestTooLongAPathIsRefused(t *testing.T) {
+	st, _ := newStore(t)
+	root := newRoot(t)
+	most := strings.Repeat("/d", unix.PathMax/2-1) + "/"
+	require.Len(t, most, unix.PathMax-1)
+	_, err := checkEntries([]Entry{folder(most[:len(most)-1])})
+	assert.NoError(t, err)
+	_, err = checkEntries([]Entry{folder(most[:len(most)-2] + "ee")})
+	assert.NoError(t, err)
+	assert.ErrorContains(t, apply(st, root, Index{Entries: []Entry{folder(most + "e")}}), "path too long")
+	assert.Empty(t, snapshotOf(t, root))
 }
 
 // Only the fewest chunks a file can have count: more is not certain yet.

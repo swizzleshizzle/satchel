@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -35,22 +36,31 @@ var beforeWrite func(p string)
 // ErrNoSpace reports files that do not fit on the disk they are restored to.
 var ErrNoSpace = errors.New("not enough disk space")
 
-// diskSpace returns how many bytes can still be written to the disk that an open
-// folder is on, and the size of its blocks. Tests replace it.
-var diskSpace = func(folder int) (free, block int64, err error) {
+// space is what can still be written to a disk, in bytes and in files.
+type space struct {
+	free, block int64 // block is the size of one
+	inodes      int64
+}
+
+// diskSpace describes the disk that an open folder is on. Tests replace it.
+var diskSpace = func(folder int) (space, error) {
 	var st unix.Statfs_t
 	if err := unix.Fstatfs(folder, &st); err != nil {
-		return 0, 0, fmt.Errorf("find the free disk space: %w", err)
+		return space{}, fmt.Errorf("find the free disk space: %w", err)
 	}
-	block = st.Frsize
-	if block <= 0 {
-		block = max(st.Bsize, 1)
+	s := space{free: unlimited, block: st.Frsize, inodes: unlimited}
+	if s.block <= 0 {
+		s.block = max(st.Bsize, 1)
 	}
 	// One without a size, such as a tmpfs that has no limit, does not say.
-	if st.Blocks == 0 || st.Bavail > uint64(unlimited/block) {
-		return unlimited, block, nil
+	if st.Blocks != 0 && st.Bavail <= uint64(unlimited/s.block) {
+		s.free = int64(st.Bavail) * s.block
 	}
-	return int64(st.Bavail) * block, block, nil
+	// Nor does one that makes inodes as it needs them, such as btrfs.
+	if st.Files != 0 && st.Ffree <= unlimited {
+		s.inodes = int64(st.Ffree)
+	}
+	return s, nil
 }
 
 // unlimited leaves room to add to it.
@@ -86,6 +96,9 @@ func checkEntries(entries []Entry) (map[string]*Entry, error) {
 
 func checkEntry(e *Entry) error {
 	p := e.Path
+	if len(p) >= unix.PathMax {
+		return errors.New("path too long")
+	}
 	if !strings.HasPrefix(p, "/") || p == "/" || path.Clean(p) != p || strings.ContainsRune(p, 0) {
 		return errors.New("not a clean absolute path below the root")
 	}
@@ -175,7 +188,7 @@ func Apply(ctx context.Context, st *store.Store, d crypt.Domain, root string, id
 	if err := checkAgainst(t, kept, byPath, ex); err != nil {
 		return err
 	}
-	if err := checkSpace(t, files, removed, ex); err != nil {
+	if err := checkSpace(t, kept, removed, ex); err != nil {
 		return err
 	}
 
@@ -277,111 +290,208 @@ func checkAgainst(t tree, kept []Entry, byPath map[string]*Entry, ex envdiff.Exc
 	return nil
 }
 
-// disk is what a restore does to one filesystem, in bytes.
+// disk is what a restore does to one filesystem.
 type disk struct {
-	free, block int64
-	added       int64 // by the files written
-	replaced    int64 // what those take that they replace
-	deleted     int64
-	largest     int64 // file written
+	space
+	added    amount // by what is written
+	replaced amount // what that takes the place of
+	deleted  amount
+	largest  int64 // file written
 }
 
-// checkSpace refuses, before anything is changed, files that do not fit on the
-// disks they go to. A few chunks can be named any number of times, so a small
-// snapshot can ask for any amount. What is replaced or deleted counts as free,
-// though in a container a file of the image goes on taking its space.
-func checkSpace(t tree, files, removed []Entry, ex envdiff.Excludes) error {
-	disks := map[uint64]*disk{}
-	on := map[string]*disk{} // by folder
-	var diskOf func(folder string) (*disk, error)
-	diskOf = func(folder string) (*disk, error) {
-		if d := on[folder]; d != nil {
-			return d, nil
-		}
-		fd, _, err := t.parent(path.Join(folder, "x"), false)
-		var d *disk
-		switch {
-		case err == nil:
-			d, err = diskAt(fd, disks)
-			closeFD(fd)
-		// It is made in the folder above, in place of what is there.
-		case notThere(err) && folder != "/":
-			d, err = diskOf(path.Dir(folder))
-		}
-		if err != nil {
-			return nil, err
-		}
-		on[folder] = d
-		return d, nil
+type amount struct{ bytes, inodes int64 }
+
+func (a *amount) add(bytes int64) {
+	a.bytes += bytes
+	a.inodes++
+}
+
+// checkSpace refuses, before anything is changed, what does not fit on the disks
+// it goes to. A few chunks can be named any number of times, and a path names
+// every folder above it, so a small snapshot can ask for any amount. What is
+// replaced or deleted counts as free, though in a container a file of the image
+// goes on taking its space.
+func checkSpace(t tree, kept, removed []Entry, ex envdiff.Excludes) error {
+	c := counter{t: t, disks: map[uint64]*disk{}}
+	entries := make([]*Entry, len(kept))
+	for i := range kept {
+		entries[i] = &kept[i]
 	}
-	for _, e := range files {
-		d, err := diskOf(path.Dir(e.Path))
-		if err != nil {
+	slices.SortFunc(entries, func(a, b *Entry) int { return compareByFolder(a.Path, b.Path) })
+	for _, e := range entries {
+		if err := c.count(e); err != nil {
 			return fmt.Errorf("%s: %w", e.Path, err)
 		}
-		size := (e.Size + d.block - 1) / d.block * d.block
-		d.added += size
-		d.largest = max(d.largest, size)
-		there, err := taken(t, e.Path)
-		if err != nil {
-			return fmt.Errorf("%s: %w", e.Path, err)
-		}
-		d.replaced += there
 	}
 	for _, e := range removed {
 		if ex.Match(e.Path) {
 			continue // a file stays
 		}
-		there, err := taken(t, e.Path)
-		if err != nil {
+		if err := c.credit(e.Path, func(d *disk) *amount { return &d.deleted }); err != nil {
 			return fmt.Errorf("%s: %w", e.Path, err)
 		}
-		if there == 0 {
-			continue
-		}
-		d, err := diskOf(path.Dir(e.Path))
-		if err != nil {
-			return fmt.Errorf("%s: %w", e.Path, err)
-		}
-		d.deleted += there
 	}
-	for _, d := range disks {
+	for _, d := range c.disks {
 		// A file is there twice until the new one takes the name.
-		need, free := max(d.added-d.replaced, d.largest), d.free+d.deleted
+		need, free := max(d.added.bytes-d.replaced.bytes, d.largest), d.free+d.deleted.bytes
 		if need > free {
-			return fmt.Errorf("%w: the files need %d bytes more, and %d are free", ErrNoSpace, need, free)
+			return fmt.Errorf("%w: %d bytes more are needed, and %d are free", ErrNoSpace, need, free)
+		}
+		if need, free := d.added.inodes-d.replaced.inodes, d.inodes+d.deleted.inodes; need > free {
+			return fmt.Errorf("%w: it is to hold %d more files and folders, and %d are possible", ErrNoSpace, need, free)
 		}
 	}
 	return nil
 }
 
-func diskAt(folder int, disks map[uint64]*disk) (*disk, error) {
+// compareByFolder orders paths so that all that is in a folder comes right after
+// it: "/a", "/a/x", "/a-b".
+func compareByFolder(a, b string) int {
+	for i := range min(len(a), len(b)) {
+		switch {
+		case a[i] == b[i]:
+		case a[i] == '/':
+			return -1
+		case b[i] == '/':
+			return 1
+		default:
+			return cmp.Compare(a[i], b[i])
+		}
+	}
+	return cmp.Compare(len(a), len(b))
+}
+
+// counter goes from path to path in the order of compareByFolder. It remembers only
+// the folders above the one it is at: an index can name far too many of them.
+type counter struct {
+	t     tree
+	disks map[uint64]*disk
+	above []level // from the root down
+}
+
+type level struct {
+	path  string // "" for the root
+	disk  *disk  // what is in it goes to
+	there bool   // now
+}
+
+// to goes to a folder, counting those that have to be made.
+func (c *counter) to(p string) (level, error) {
+	if p == "/" {
+		p = ""
+	}
+	if c.above == nil {
+		d, err := c.diskAt(c.t.root)
+		if err != nil {
+			return level{}, err
+		}
+		c.above = []level{{disk: d, there: true}}
+	}
+	for {
+		at := c.above[len(c.above)-1]
+		if p == at.path {
+			return at, nil
+		}
+		if !strings.HasPrefix(p, at.path+"/") {
+			c.above = c.above[:len(c.above)-1]
+			continue
+		}
+		next := level{path: p, disk: at.disk}
+		if i := strings.IndexByte(p[len(at.path)+1:], '/'); i >= 0 {
+			next.path = p[:len(at.path)+1+i]
+		}
+		if at.there {
+			fd, _, err := c.t.parent(next.path+"/x", false)
+			switch {
+			case err == nil:
+				next.there = true
+				next.disk, err = c.diskAt(fd)
+				closeFD(fd)
+				if err != nil {
+					return level{}, err
+				}
+			case !notThere(err):
+				return level{}, err
+			}
+		}
+		if !next.there {
+			next.disk.added.add(next.disk.block)
+		}
+		c.above = append(c.above, next)
+	}
+}
+
+// count adds what writing e takes.
+func (c *counter) count(e *Entry) error {
+	if e.Mode.IsDir() {
+		_, err := c.to(e.Path)
+		return err
+	}
+	at, err := c.to(path.Dir(e.Path))
+	if err != nil {
+		return err
+	}
+	d := at.disk
+	size := d.block // of a link
+	if e.Mode.IsRegular() {
+		size = (e.Size + d.block - 1) / d.block * d.block
+	}
+	d.added.add(size)
+	d.largest = max(d.largest, size)
+	if !at.there {
+		return nil
+	}
+	return c.credit(e.Path, func(d *disk) *amount { return &d.replaced })
+}
+
+// credit counts what removing the file or link at p gives back.
+func (c *counter) credit(p string, to func(d *disk) *amount) error {
+	dir, name, err := c.t.parent(p, false)
+	if notThere(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer closeFD(dir)
+	st, err := lstatAt(dir, name)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil || st.Nlink > 1 {
+		return err
+	}
+	kind := st.Mode & unix.S_IFMT
+	if kind != unix.S_IFREG && kind != unix.S_IFLNK {
+		return nil
+	}
+	d, err := c.diskAt(dir)
+	if err != nil {
+		return err
+	}
+	size := st.Blocks * 512 // whatever the size of the disk's own blocks
+	if kind == unix.S_IFLNK {
+		size = max(size, d.block) // as it was counted
+	}
+	to(d).add(size)
+	return nil
+}
+
+func (c *counter) diskAt(folder int) (*disk, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(folder, &st); err != nil {
 		return nil, err
 	}
-	d := disks[uint64(st.Dev)]
+	d := c.disks[uint64(st.Dev)]
 	if d == nil {
-		free, block, err := diskSpace(folder)
+		s, err := diskSpace(folder)
 		if err != nil {
 			return nil, err
 		}
-		d = &disk{free: free, block: block}
-		disks[uint64(st.Dev)] = d
+		d = &disk{space: s}
+		c.disks[uint64(st.Dev)] = d
 	}
 	return d, nil
-}
-
-// taken is the space that removing the file at p gives back.
-func taken(t tree, p string) (int64, error) {
-	st, found, err := find(t, p)
-	if notThere(err) {
-		return 0, nil
-	}
-	if err != nil || !found || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink > 1 {
-		return 0, err
-	}
-	return st.Blocks * 512, nil // whatever the size of the disk's own blocks
 }
 
 // notThere reports that a path leads through something that is gone or is no

@@ -22,7 +22,7 @@ func leaveFree(t *testing.T, free int64) {
 	t.Helper()
 	was := diskSpace
 	t.Cleanup(func() { diskSpace = was })
-	diskSpace = func(int) (int64, int64, error) { return free, testBlock, nil }
+	diskSpace = func(int) (space, error) { return space{free: free, block: testBlock, inodes: unlimited}, nil }
 }
 
 func TestApplyRefusesWhatDoesNotFit(t *testing.T) {
@@ -75,11 +75,80 @@ func TestApplyTakesWhatJustFits(t *testing.T) {
 	for i := range 2000 {
 		entries = append(entries, stored(t, st, fmt.Sprintf("/small/%d", i), "x"))
 	}
-	leaveFree(t, 2500*testBlock)
+	leaveFree(t, 2503*testBlock) // the two folders and the link take one each
 	require.NoError(t, apply(st, root, Index{Entries: entries}))
 	info, err := os.Stat(filepath.Join(root, "zeros"))
 	require.NoError(t, err)
 	assert.EqualValues(t, 500*testBlock, info.Size())
+}
+
+// Folders and links take space too, also the folders that are only named in the
+// path of something else, each once.
+func TestApplyCountsFoldersAndLinks(t *testing.T) {
+	for name, c := range map[string]struct {
+		entries []Entry
+		blocks  int64
+	}{
+		"a deep folder":      {[]Entry{folder("/a" + strings.Repeat("/a", 49))}, 50},
+		"above a link":       {[]Entry{symlink("/x/y/link", "z")}, 3},
+		"shared":             {[]Entry{folder("/a"), folder("/a-b"), folder("/a/x/y"), folder("/a/x/z"), folder("/a/x")}, 5},
+		"one that is here":   {[]Entry{folder("/here"), folder("/here/deep/new")}, 1},
+		"in place of a file": {[]Entry{folder("/file"), folder("/file/new")}, 2},
+		"a link here":        {[]Entry{symlink("/link", "other"), folder("/new")}, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st, _ := newStore(t)
+			root := newRoot(t)
+			mkdir(t, root, "here/deep", 0o755)
+			put(t, root, "file", "")
+			link(t, root, "link", "old")
+			before := snapshotOf(t, root)
+			leaveFree(t, c.blocks*testBlock-1)
+			assert.ErrorIs(t, apply(st, root, Index{Entries: c.entries}), ErrNoSpace)
+			assert.Equal(t, before, snapshotOf(t, root))
+			leaveFree(t, c.blocks*testBlock)
+			assert.NoError(t, apply(st, root, Index{Entries: c.entries}))
+		})
+	}
+}
+
+// A few entries can name very many folders, which must not all be remembered to
+// count them. Only counted here: were they made, they would fill a disk.
+func TestCountingFoldersTakesLittleMemory(t *testing.T) {
+	tr, err := openTree(newRoot(t))
+	require.NoError(t, err)
+	defer tr.close()
+	var entries []Entry
+	for i := range 5000 {
+		entries = append(entries, folder(fmt.Sprintf("/%d%s", i, strings.Repeat("/a", 1000))))
+	}
+	leaveFree(t, 5000*1001*testBlock)
+	peak := peakHeap(func() { err = checkSpace(tr, entries, nil, nil) })
+	assert.NoError(t, err)
+	assert.Less(t, peak, uint64(50<<20))
+	leaveFree(t, 5000*1001*testBlock-1)
+	assert.ErrorIs(t, checkSpace(tr, entries, nil, nil), ErrNoSpace)
+}
+
+// A disk can run out of inodes long before it is full.
+func TestApplyCountsInodes(t *testing.T) {
+	st, _ := newStore(t)
+	root := newRoot(t)
+	put(t, root, "old", "x")
+	put(t, root, "gone", "x")
+	idx := Index{Entries: []Entry{stored(t, st, "/old", "y"), stored(t, st, "/dir/empty", ""), symlink("/dir/link", "x"),
+		stored(t, st, "/new", "x"), deleted("/gone")}} // 4 more, and one less
+	was := diskSpace
+	t.Cleanup(func() { diskSpace = was })
+	inodes := int64(2)
+	diskSpace = func(int) (space, error) { return space{free: unlimited, block: testBlock, inodes: inodes}, nil }
+	before := snapshotOf(t, root)
+	err := apply(st, root, idx)
+	assert.ErrorIs(t, err, ErrNoSpace)
+	assert.ErrorContains(t, err, "4 more files and folders, and 3 are possible")
+	assert.Equal(t, before, snapshotOf(t, root))
+	inodes = 3
+	assert.NoError(t, apply(st, root, idx))
 }
 
 // Each file replaces the one that is there, so only the largest needs space.
@@ -116,7 +185,7 @@ func TestApplyFailsIfTheSpaceIsNotKnown(t *testing.T) {
 	st, _ := newStore(t)
 	was := diskSpace
 	t.Cleanup(func() { diskSpace = was })
-	diskSpace = func(int) (int64, int64, error) { return 0, 0, errNet }
+	diskSpace = func(int) (space, error) { return space{}, errNet }
 	root := newRoot(t)
 	assert.ErrorIs(t, apply(st, root, Index{Entries: []Entry{stored(t, st, "/f", "x")}}), errNet)
 	assert.Empty(t, snapshotOf(t, root))
@@ -126,8 +195,9 @@ func TestDiskSpace(t *testing.T) {
 	tr, err := openTree(t.TempDir())
 	require.NoError(t, err)
 	defer tr.close()
-	free, block, err := diskSpace(tr.root)
+	s, err := diskSpace(tr.root)
 	require.NoError(t, err)
-	assert.Positive(t, free)
-	assert.Positive(t, block)
+	assert.Positive(t, s.free)
+	assert.Positive(t, s.block)
+	assert.Positive(t, s.inodes)
 }
