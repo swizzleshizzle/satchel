@@ -1,0 +1,161 @@
+package mesh
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"slices"
+	"strings"
+	"time"
+
+	"tailscale.com/client/tailscale/apitype"
+	"tailscale.com/net/tsaddr"
+	"tailscale.com/tsnet"
+	"tailscale.com/types/logger"
+)
+
+// attemptTimeout bounds one address of a name that has more to try.
+const attemptTimeout = 10 * time.Second
+
+type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// Node is this machine's place in the tailnet. Its parts are functions so that
+// the services can be tested without one.
+type Node struct {
+	listen func(network, addr string) (net.Listener, error)
+	dial   dialFunc
+	whois  func(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error)
+	close  func() error
+}
+
+// Start joins the tailnet as hostname and returns once the node is up.
+// stateDir keeps the node's identity; authKey may be empty if it already holds
+// one.
+func Start(ctx context.Context, hostname, authKey, stateDir string) (*Node, error) {
+	if stateDir == "" {
+		// tsnet would pick a folder of its own.
+		return nil, errors.New("join tailnet: no state folder")
+	}
+	srv := &tsnet.Server{
+		Hostname:  hostname,
+		AuthKey:   authKey,
+		Dir:       stateDir,
+		Ephemeral: true,
+		// Its logs can show keys and login URLs; without UserLogf it would
+		// write the latter to the standard logger.
+		Logf:     logger.Discard,
+		UserLogf: logger.Discard,
+	}
+	if _, err := srv.Up(ctx); err != nil {
+		return nil, errors.Join(startError(ctx, err, authKey), srv.Close())
+	}
+	client, err := srv.LocalClient()
+	if err != nil {
+		return nil, errors.Join(startError(ctx, err, authKey), srv.Close())
+	}
+	return &Node{
+		listen: srv.Listen,
+		dial:   splitDial(srv.LookupIP, srv.Dial, (&net.Dialer{}).DialContext),
+		whois:  client.WhoIs,
+		close:  srv.Close,
+	}, nil
+}
+
+// startError hides the auth key in an error from tsnet. It does not wrap err,
+// whose text would still hold the key.
+func startError(ctx context.Context, err error, authKey string) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("join tailnet: %w", ctxErr)
+	}
+	return fmt.Errorf("join tailnet: %s", redact(err.Error(), authKey))
+}
+
+// Listen accepts connections made to this node over the tailnet.
+func (n *Node) Listen(network, addr string) (net.Listener, error) {
+	ln, err := n.listen(network, addr)
+	if err != nil {
+		return nil, fmt.Errorf("listen on tailnet %s: %w", addr, err)
+	}
+	return ln, nil
+}
+
+// Dial connects to addr, over the tailnet if it is a tailnet address and
+// directly if not.
+func (n *Node) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	return n.dial(ctx, network, addr)
+}
+
+// Close leaves the tailnet and closes its listeners and connections.
+func (n *Node) Close() error {
+	if err := n.close(); err != nil {
+		return fmt.Errorf("leave tailnet: %w", err)
+	}
+	return nil
+}
+
+// WhoIs identifies the tailnet peer at remoteAddr. On any doubt it returns the
+// zero Peer and an error.
+func (n *Node) WhoIs(ctx context.Context, remoteAddr string) (Peer, error) {
+	who, err := n.whois(ctx, remoteAddr)
+	switch {
+	case err != nil:
+		return Peer{}, fmt.Errorf("identify %s: %w", remoteAddr, err)
+	case who == nil || who.Node == nil:
+		return Peer{}, fmt.Errorf("identify %s: unknown node", remoteAddr)
+	case len(who.Node.Tags) != 0:
+		return Peer{Tags: slices.Clone(who.Node.Tags)}, nil
+	case who.UserProfile == nil:
+		return Peer{}, fmt.Errorf("identify %s: unknown user", remoteAddr)
+	}
+	return Peer{Login: who.UserProfile.LoginName}, nil
+}
+
+// splitDial sends only tailnet addresses through tailnet. tsnet could dial the
+// others too, but the connections it makes on the host's network cannot be
+// half-closed, and a name like localhost could be sent to the tailnet's DNS
+// servers.
+func splitDial(
+	lookup func(ctx context.Context, network, host string) ([]netip.Addr, error),
+	tailnet, direct dialFunc,
+) dialFunc {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("dial: %w", err)
+		}
+		if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+			return direct(ctx, network, addr)
+		}
+		var ips []netip.Addr
+		if ip, err := netip.ParseAddr(host); err == nil {
+			ips = []netip.Addr{ip}
+		} else if ips, err = lookup(ctx, network, host); err != nil {
+			return nil, fmt.Errorf("dial %s: %w", addr, err)
+		}
+		var first error
+		for i, ip := range ips {
+			dial := direct
+			if tsaddr.IsTailscaleIP(ip) {
+				dial = tailnet
+			}
+			attempt, cancel := ctx, context.CancelFunc(func() {})
+			if i < len(ips)-1 {
+				attempt, cancel = context.WithTimeout(ctx, attemptTimeout)
+			}
+			conn, err := dial(attempt, network, net.JoinHostPort(ip.String(), port))
+			cancel()
+			if err == nil {
+				return conn, nil
+			}
+			if first == nil {
+				first = err
+			}
+		}
+		if first == nil {
+			first = errors.New("no addresses")
+		}
+		return nil, fmt.Errorf("dial %s: %w", addr, first)
+	}
+}

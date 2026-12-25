@@ -1,0 +1,339 @@
+package mesh
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	gossh "golang.org/x/crypto/ssh"
+)
+
+func signer(t *testing.T) gossh.Signer {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	s, err := gossh.NewSignerFromKey(key)
+	require.NoError(t, err)
+	return s
+}
+
+// startSSH serves SSH on a plain listener. HOME is emptied so that the login
+// shell does not run the dotfiles of whoever runs the tests.
+func startSSH(t *testing.T, key gossh.Signer, allow func(string) bool) (addr string, stop func()) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	ln := listen(t)
+	stop = run(t, func(ctx context.Context) error { return SSH(ctx, plainNode(ln), key, allow) })
+	return ln.Addr().String(), stop
+}
+
+func allowAll(string) bool { return true }
+
+func connect(t *testing.T) (*gossh.Client, func()) {
+	t.Helper()
+	key := signer(t)
+	addr, stop := startSSH(t, key, allowAll)
+	return client(t, addr, key.PublicKey()), stop
+}
+
+func client(t *testing.T, addr string, host gossh.PublicKey) *gossh.Client {
+	t.Helper()
+	// No Auth: the server must ask for none.
+	c, err := gossh.Dial("tcp", addr, &gossh.ClientConfig{
+		User: "root", HostKeyCallback: gossh.FixedHostKey(host), Timeout: wait,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+func session(t *testing.T, c *gossh.Client) *gossh.Session {
+	t.Helper()
+	s, err := c.NewSession()
+	require.NoError(t, err)
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func exitStatus(t *testing.T, err error) int {
+	t.Helper()
+	if err == nil {
+		return 0
+	}
+	var exit *gossh.ExitError
+	require.ErrorAs(t, err, &exit)
+	return exit.ExitStatus()
+}
+
+func TestSSHRefusesDisallowedBeforeHandshake(t *testing.T) {
+	var mu sync.Mutex
+	var seen string
+	addr, stop := startSSH(t, signer(t), func(remote string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		seen = remote
+		return false
+	})
+	c := dialTCP(t, addr)
+	// Not even the version banner: the connection closes before SSH starts.
+	data, _ := io.ReadAll(c)
+	assert.Empty(t, data)
+	stop()
+	assert.Equal(t, c.LocalAddr().String(), seen)
+}
+
+func TestSSHOffersPassedHostKey(t *testing.T) {
+	key := signer(t)
+	addr, _ := startSSH(t, key, allowAll)
+	client(t, addr, key.PublicKey())
+	_, err := gossh.Dial("tcp", addr, &gossh.ClientConfig{
+		User: "root", HostKeyCallback: gossh.FixedHostKey(signer(t).PublicKey()), Timeout: wait,
+	})
+	assert.ErrorContains(t, err, "host key mismatch")
+}
+
+func TestSSHNeedsHostKeyAndAccessRule(t *testing.T) {
+	assert.Error(t, SSH(t.Context(), &Node{}, nil, allowAll))
+	assert.Error(t, SSH(t.Context(), &Node{}, signer(t), nil))
+}
+
+func TestSSHRunsCommand(t *testing.T) {
+	c, _ := connect(t)
+	s := session(t, c)
+	var out, errOut bytes.Buffer
+	s.Stdout, s.Stderr = &out, &errOut
+	s.Stdin = strings.NewReader("from stdin\n")
+	err := s.Run(`cat; echo "two  spaces" >&2; exit 7`)
+	assert.Equal(t, 7, exitStatus(t, err))
+	assert.Equal(t, "from stdin\n", out.String())
+	assert.Equal(t, "two  spaces\n", errOut.String())
+}
+
+func TestSSHCommandDoesNotWaitForOpenStdin(t *testing.T) {
+	c, _ := connect(t)
+	s := session(t, c)
+	_, err := s.StdinPipe() // never closed
+	require.NoError(t, err)
+	out, err := s.Output("echo done")
+	require.NoError(t, err)
+	assert.Equal(t, "done\n", string(out))
+}
+
+func TestSSHReportsSignalAsStatus(t *testing.T) {
+	c, _ := connect(t)
+	assert.Equal(t, 128+15, exitStatus(t, session(t, c).Run("kill -TERM $$")))
+}
+
+func TestSSHShellWithoutPTYReadsStdin(t *testing.T) {
+	c, _ := connect(t)
+	s := session(t, c)
+	var out bytes.Buffer
+	s.Stdout = &out
+	s.Stdin = strings.NewReader("echo $((6*7))\nexit 3\n")
+	require.NoError(t, s.Shell())
+	assert.Equal(t, 3, exitStatus(t, s.Wait()))
+	assert.Equal(t, "42\n", out.String())
+}
+
+func TestSSHEnvironment(t *testing.T) {
+	t.Setenv("TS_AUTHKEY", "tskey-secret")
+	t.Setenv("TS_CLIENT_SECRET", "tskey-client-secret")
+	t.Setenv("SATCHEL_TOKEN", "secret")
+	t.Setenv("ALL_PROXY", "http://old.example.com")
+	t.Setenv("KEPT_VARIABLE", "kept")
+	c, _ := connect(t)
+	s := session(t, c)
+	// What the client sends must not override the proxy or add secrets.
+	require.NoError(t, s.Setenv("SATCHEL_FROM_CLIENT", "1"))
+	out, err := s.Output("env")
+	require.NoError(t, err)
+	env := strings.Split(string(out), "\n")
+	assert.Contains(t, env, "ALL_PROXY=socks5h://127.0.0.1:1055")
+	assert.Contains(t, env, "KEPT_VARIABLE=kept")
+	assert.NotContains(t, string(out), "TS_AUTHKEY")
+	assert.NotContains(t, string(out), "TS_CLIENT_SECRET")
+	assert.NotContains(t, string(out), "SATCHEL_")
+}
+
+// output collects a session's output while a test waits for parts of it.
+type output struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (o *output) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.buf.Write(p)
+}
+
+func (o *output) String() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.buf.String()
+}
+
+func (o *output) waitFor(t *testing.T, want string) {
+	t.Helper()
+	require.Eventually(t, func() bool { return strings.Contains(o.String(), want) }, wait, 10*time.Millisecond,
+		"no %q in output", want)
+}
+
+func TestSSHShellWithPTY(t *testing.T) {
+	c, _ := connect(t)
+	s := session(t, c)
+	var out output
+	s.Stdout = &out
+	in, err := s.StdinPipe()
+	require.NoError(t, err)
+	require.NoError(t, s.RequestPty("xterm-test", 24, 80, nil))
+	require.NoError(t, s.Shell())
+	type_ := func(line string) {
+		_, err := io.WriteString(in, line+"\n")
+		require.NoError(t, err)
+	}
+	type_(`echo "term=$TERM size=$(stty size)"`)
+	out.waitFor(t, "term=xterm-test size=24 80")
+	require.NoError(t, s.WindowChange(40, 120))
+	// The resize arrives on its own; ask until the terminal has it.
+	require.Eventually(t, func() bool {
+		type_(`echo "now=$(stty size)"`)
+		return strings.Contains(out.String(), "now=40 120")
+	}, wait, 100*time.Millisecond)
+	type_("exit 5")
+	assert.Equal(t, 5, exitStatus(t, s.Wait()))
+}
+
+func TestSSHPTYOutputIsNotRewritten(t *testing.T) {
+	c, _ := connect(t)
+	s := session(t, c)
+	require.NoError(t, s.RequestPty("xterm", 24, 80, nil))
+	// Full-screen programs turn off newline translation and use a bare LF.
+	out, err := s.Output(`stty -onlcr; printf 'a\nb'`)
+	require.NoError(t, err)
+	assert.Equal(t, "a\nb", string(out))
+}
+
+func TestSSHRefusesExtras(t *testing.T) {
+	c, _ := connect(t)
+
+	s := session(t, c)
+	assert.Error(t, s.RequestSubsystem("sftp"))
+
+	agent, err := session(t, c).SendRequest("auth-agent-req@openssh.com", true, nil)
+	require.NoError(t, err)
+	assert.False(t, agent, "agent forwarding")
+
+	x11, err := session(t, c).SendRequest("x11-req", true, nil)
+	require.NoError(t, err)
+	assert.False(t, x11, "X11 forwarding")
+
+	backend := listen(t)
+	_, err = c.Dial("tcp", backend.Addr().String())
+	var refused *gossh.OpenChannelError
+	assert.True(t, errors.As(err, &refused), "local forwarding: %v", err)
+
+	_, err = c.Listen("tcp", "127.0.0.1:0")
+	assert.Error(t, err, "remote forwarding")
+}
+
+// alive reports whether pid is running; a zombie has ended.
+func alive(pid int) bool {
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return false
+	}
+	_, state, _ := strings.Cut(string(stat), ") ")
+	return !strings.HasPrefix(state, "Z")
+}
+
+// startSleeper runs command, which must print "pid=N" for a long-lived process.
+func startSleeper(t *testing.T, s *gossh.Session, command string) int {
+	t.Helper()
+	var out output
+	s.Stdout = &out
+	require.NoError(t, s.Start(command))
+	var pid int
+	require.Eventually(t, func() bool {
+		_, rest, found := strings.Cut(out.String(), "pid=")
+		line, _, whole := strings.Cut(rest, "\n")
+		pid, _ = strconv.Atoi(strings.TrimSpace(line))
+		return found && whole && pid > 0
+	}, wait, 10*time.Millisecond)
+	require.True(t, alive(pid))
+	return pid
+}
+
+func TestSSHProcessesEndWithTheConnection(t *testing.T) {
+	const plain = `sleep 300 & echo pid=$!; wait`
+	// Ignores the hangup, so only a kill ends it.
+	const stubborn = `trap '' HUP; sleep 300 & echo pid=$!; wait`
+	// The shell has exited but its child still holds the output open.
+	const orphan = `sleep 300 & echo pid=$!`
+	for name, tc := range map[string]struct {
+		command string
+		pty     bool
+		end     func(c *gossh.Client, s *gossh.Session, stop func())
+	}{
+		"client drops":       {command: plain, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
+		"session closes":     {command: plain, end: func(_ *gossh.Client, s *gossh.Session, _ func()) { s.Close() }},
+		"server stops":       {command: plain, end: func(_ *gossh.Client, _ *gossh.Session, stop func()) { stop() }},
+		"hangup ignored":     {command: stubborn, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
+		"shell already gone": {command: orphan, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
+		"terminal drops":     {command: plain, pty: true, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
+		"terminal ignoring":  {command: stubborn, pty: true, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, stop := connect(t)
+			s := session(t, c)
+			if tc.pty {
+				require.NoError(t, s.RequestPty("xterm", 24, 80, nil))
+			}
+			pid := startSleeper(t, s, tc.command)
+			tc.end(c, s, stop)
+			assert.Eventually(t, func() bool { return !alive(pid) }, 2*wait, 20*time.Millisecond)
+		})
+	}
+}
+
+// Work the user detaches, such as a training run, outlives the connection.
+func TestSSHLeavesDetachedWorkRunning(t *testing.T) {
+	c, stop := connect(t)
+	out, err := session(t, c).Output(`nohup sleep 30 >/dev/null 2>&1 & echo $!`)
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	require.NoError(t, err)
+	p, err := os.FindProcess(pid)
+	require.NoError(t, err)
+	t.Cleanup(func() { p.Kill() })
+	c.Close()
+	stop()
+	assert.True(t, alive(pid))
+}
+
+func TestSSHCancelRefusesNewConnections(t *testing.T) {
+	key := signer(t)
+	addr, stop := startSSH(t, key, allowAll)
+	c := client(t, addr, key.PublicKey())
+	idle := dialTCP(t, addr) // still in the handshake
+	stop()
+	_, err := io.ReadAll(idle)
+	var timeout net.Error
+	assert.False(t, errors.As(err, &timeout) && timeout.Timeout(), "idle connection left open")
+	_, err = c.NewSession()
+	assert.Error(t, err)
+	_, err = net.DialTimeout("tcp", addr, wait)
+	assert.Error(t, err)
+}

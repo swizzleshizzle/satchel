@@ -1,0 +1,257 @@
+// Package mesh connects a session to the user's tailnet: it mints keys, runs
+// the tsnet node and serves what the user reaches through it.
+//
+// The tailnet also holds the user's own machines, so nothing here may change or
+// delete a device that is not a session.
+package mesh
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/clientcredentials"
+
+	"satchel/internal/config"
+)
+
+const (
+	defaultBaseURL = "https://api.tailscale.com"
+	apiTimeout     = 30 * time.Second
+	maxReply       = 16 << 20
+)
+
+// API calls the part of the Tailscale API that satchel needs. Its errors never
+// hold a key, secret or token.
+type API struct {
+	BaseURL string
+	Tailnet string
+	HTTP    *http.Client
+}
+
+// NewAPI returns an API authenticated as the OAuth client in tc. It contacts
+// nobody: a token is fetched at the first request, from BaseURL as it is then,
+// and refreshed when it expires.
+func NewAPI(ctx context.Context, tc config.TailscaleConfig) *API {
+	a := &API{BaseURL: defaultBaseURL, Tailnet: tc.Tailnet}
+	if a.Tailnet == "" {
+		a.Tailnet = "-"
+	}
+	// The source outlives this call, so it must not end with ctx. Its client's
+	// timeout bounds each token request instead.
+	ctx = context.WithValue(context.WithoutCancel(ctx), oauth2.HTTPClient, &http.Client{Timeout: apiTimeout})
+	source := &tokenSource{ctx: ctx, api: a, id: tc.OAuthClientID, secret: tc.OAuthClientSecret}
+	a.HTTP = &http.Client{
+		Timeout:   apiTimeout,
+		Transport: &oauth2.Transport{Source: oauth2.ReuseTokenSource(nil, source)},
+	}
+	return a
+}
+
+// tokenSource fetches client-credentials tokens.
+type tokenSource struct {
+	ctx        context.Context
+	api        *API
+	id, secret string
+}
+
+// Token cleans up a refusal here, where the secret is known: the library's own
+// error quotes the whole response body.
+func (s *tokenSource) Token() (*oauth2.Token, error) {
+	cc := clientcredentials.Config{
+		ClientID:     s.id,
+		ClientSecret: s.secret,
+		TokenURL:     s.api.BaseURL + "/api/v2/oauth/token",
+		AuthStyle:    oauth2.AuthStyleInParams,
+	}
+	token, err := cc.Token(s.ctx)
+	var refused *oauth2.RetrieveError
+	if errors.As(err, &refused) {
+		msg := apiMessage(refused.Body)
+		if msg == "" {
+			msg = refused.ErrorDescription
+		}
+		return nil, fmt.Errorf("oauth token: %s: %s", refused.Response.Status, redact(msg, s.secret))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("oauth token: %w", err)
+	}
+	return token, nil
+}
+
+var tailscaleKey = regexp.MustCompile(`tskey-[A-Za-z0-9_-]+`)
+
+// redact removes Tailscale keys and the given secrets from text that came from
+// outside.
+func redact(text string, secrets ...string) string {
+	for _, secret := range secrets {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "[redacted]")
+		}
+	}
+	return tailscaleKey.ReplaceAllString(text, "[redacted]")
+}
+
+// apiMessage is the message of a Tailscale error body. The rest of the body is
+// never shown, because it may repeat what was sent.
+func apiMessage(body []byte) string {
+	var reply struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &reply) != nil {
+		return ""
+	}
+	return reply.Message
+}
+
+// statusError is a reply other than 2xx.
+type statusError struct {
+	code    int
+	status  string
+	message string
+}
+
+func (e *statusError) Error() string {
+	if e.message == "" {
+		return e.status
+	}
+	return e.status + ": " + e.message
+}
+
+// call sends in as JSON, if not nil, and decodes the reply into out, if not
+// nil. The segments of path are escaped here.
+func (a *API) call(ctx context.Context, method string, path []string, in, out any) error {
+	target := a.BaseURL + "/api/v2"
+	for _, segment := range path {
+		target += "/" + url.PathEscape(segment)
+	}
+	var body io.Reader
+	if in != nil {
+		data, err := json.Marshal(in)
+		if err != nil {
+			return fmt.Errorf("encode request: %w", err)
+		}
+		body = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, body)
+	if err != nil {
+		return fmt.Errorf("tailscale API: %w", err)
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := a.HTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("tailscale API: %w", err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReply))
+	if err != nil {
+		return fmt.Errorf("tailscale API: read reply: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return &statusError{code: resp.StatusCode, status: resp.Status, message: redact(apiMessage(data))}
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("tailscale API: decode reply: %w", err)
+	}
+	return nil
+}
+
+type createDevice struct {
+	Reusable      bool     `json:"reusable"`
+	Ephemeral     bool     `json:"ephemeral"`
+	Preauthorized bool     `json:"preauthorized"`
+	Tags          []string `json:"tags"`
+}
+
+type createKeyRequest struct {
+	Capabilities struct {
+		Devices struct {
+			Create createDevice `json:"create"`
+		} `json:"devices"`
+	} `json:"capabilities"`
+	ExpirySeconds int64 `json:"expirySeconds"`
+}
+
+// MintKey creates a single-use auth key for an ephemeral, preauthorized node
+// with the given tags.
+func (a *API) MintKey(ctx context.Context, tags []string, ttl time.Duration) (string, error) {
+	// Tailscale reads an expiry of 0 as its default of 90 days.
+	if ttl < time.Second {
+		return "", fmt.Errorf("mint tailnet key: lifetime %s is under a second", ttl)
+	}
+	if len(tags) == 0 {
+		return "", errors.New("mint tailnet key: no tags")
+	}
+	req := createKeyRequest{ExpirySeconds: int64(ttl / time.Second)}
+	req.Capabilities.Devices.Create = createDevice{Ephemeral: true, Preauthorized: true, Tags: tags}
+	var reply struct {
+		Key string `json:"key"`
+	}
+	if err := a.call(ctx, http.MethodPost, []string{"tailnet", a.Tailnet, "keys"}, req, &reply); err != nil {
+		return "", fmt.Errorf("mint tailnet key: %w", err)
+	}
+	if reply.Key == "" {
+		return "", errors.New("mint tailnet key: the reply holds no key")
+	}
+	return reply.Key, nil
+}
+
+type device struct {
+	ID       string   `json:"id"`
+	NodeID   string   `json:"nodeId"`
+	Name     string   `json:"name"`
+	Hostname string   `json:"hostname"`
+	Tags     []string `json:"tags"`
+}
+
+// DeleteDeviceByHostname removes the session devices called hostname; it is not
+// an error if there are none. A device of that name without the session tag is
+// one of the user's own machines: it is left alone and reported as an error.
+func (a *API) DeleteDeviceByHostname(ctx context.Context, hostname string) error {
+	var reply struct {
+		Devices []device `json:"devices"`
+	}
+	if err := a.call(ctx, http.MethodGet, []string{"tailnet", a.Tailnet, "devices"}, nil, &reply); err != nil {
+		return fmt.Errorf("list tailnet devices: %w", err)
+	}
+	var errs []error
+	for _, d := range reply.Devices {
+		if d.Hostname != hostname {
+			continue
+		}
+		if !slices.Contains(d.Tags, tagSession) {
+			errs = append(errs, fmt.Errorf("device %q has hostname %q but not %s: left alone", d.Name, hostname, tagSession))
+			continue
+		}
+		id := d.NodeID
+		if id == "" {
+			id = d.ID
+		}
+		if id == "" {
+			errs = append(errs, fmt.Errorf("device %q has no ID", d.Name))
+			continue
+		}
+		err := a.call(ctx, http.MethodDelete, []string{"device", id}, nil, nil)
+		var status *statusError
+		// Tailscale may have removed an ephemeral node since it was listed.
+		if err != nil && !(errors.As(err, &status) && status.code == http.StatusNotFound) {
+			errs = append(errs, fmt.Errorf("delete tailnet device %q: %w", d.Name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
