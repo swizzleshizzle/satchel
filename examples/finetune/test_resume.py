@@ -15,7 +15,8 @@ import torch
 import train
 
 TRAIN = str(Path(__file__).with_name("train.py"))
-ENV = dict(os.environ, HF_HUB_OFFLINE="1")
+# One thread: the toy model is tiny, and torch starts up faster.
+ENV = dict(os.environ, HF_HUB_OFFLINE="1", OMP_NUM_THREADS="1")
 TIMEOUT = 60
 OUTPUT = r"step=\d+ loss=\d+\.\d{4}|starting at step 0|(resumed from|already finished at) step \d+"
 
@@ -173,7 +174,7 @@ def test_checkpoint_loads_safely_with_everything_needed(whole_run):
 
     assert set(state) == {"step", "seed", "adapter", "optimizer", "scaler", "rng", "cuda_rng"}
     assert state["step"] == 20
-    assert state["adapter"] and all("lora_" in name for name in state["adapter"])
+    assert state["adapter"] and all(name.startswith("head.") for name in state["adapter"])  # no base
     assert state["optimizer"]["state"] and state["scaler"]
 
 

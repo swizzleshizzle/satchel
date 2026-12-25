@@ -24,11 +24,11 @@ import os
 import re
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
-from huggingface_hub import hf_hub_download
-from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
-from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen2Config, Qwen2ForCausalLM
+from torch import nn
+from torch.nn.functional import cross_entropy
 
 # Pinned revisions: a resumed run must see the same weights and the same text.
 MODEL = "Qwen/Qwen2.5-0.5B"
@@ -41,23 +41,44 @@ SEED = 1234
 
 def load_real():
     """Return model, training tokens, batch size, sequence length, learning rate."""
+    # Imported here: they are slow to import, and --tiny needs none of them.
+    from huggingface_hub import hf_hub_download
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
     path = hf_hub_download(DATASET, DATASET_FILE, repo_type="dataset", revision=DATASET_REVISION)
     with open(path, encoding="utf-8") as f:
         text = f.read(1_000_000)
     tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=MODEL_REVISION)
     tokens = torch.tensor(tokenizer(text, verbose=False)["input_ids"])
-    model = AutoModelForCausalLM.from_pretrained(MODEL, revision=MODEL_REVISION, torch_dtype=torch.float32)
-    return model, tokens, 8, 256, 2e-4  # fits in 8 GB of GPU memory
+    # The model's config leaves sliding-window attention off but still names a window
+    # size, which makes transformers warn on every start.
+    model = AutoModelForCausalLM.from_pretrained(
+        MODEL, revision=MODEL_REVISION, torch_dtype=torch.float32, sliding_window=None
+    )
+    lora = LoraConfig(
+        r=8, lora_alpha=16, lora_dropout=0.05,
+        target_modules=["q_proj", "v_proj"], task_type="CAUSAL_LM",
+    )
+    return get_peft_model(model, lora), tokens, 8, 256, 2e-4  # fits in 8 GB of GPU memory
+
+
+class ToyModel(nn.Module):
+    """Like the real one: a frozen base, a small trainable part, and dropout."""
+
+    def __init__(self):
+        super().__init__()
+        self.base = nn.Embedding(64, 32).requires_grad_(False)
+        self.head = nn.Sequential(nn.Linear(32, 64), nn.ReLU(), nn.Dropout(0.1), nn.Linear(64, 64))
+
+    def forward(self, input_ids, labels, use_cache=False):
+        logits = self.head(self.base(input_ids[:, :-1]))
+        return SimpleNamespace(loss=cross_entropy(logits.flatten(0, 1), labels[:, 1:].flatten()))
 
 
 def load_tiny():
-    """A random toy model and random tokens, for the tests. Downloads nothing."""
-    config = Qwen2Config(
-        vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
-        num_attention_heads=4, num_key_value_heads=2, attention_dropout=0.1, sliding_window=None,
-    )
-    tokens = torch.randint(64, (2000,))
-    return Qwen2ForCausalLM(config), tokens, 4, 32, 1e-2
+    """A toy model and random tokens, for the tests. Downloads nothing."""
+    return ToyModel(), torch.randint(64, (2000,)), 4, 32, 1e-2
 
 
 def batch(tokens, seed, step, size, length):
@@ -65,6 +86,11 @@ def batch(tokens, seed, step, size, length):
     pick = torch.Generator().manual_seed(seed * 1_000_000 + step)
     starts = torch.randint(len(tokens) - length, (size,), generator=pick)
     return torch.stack([tokens[s : s + length] for s in starts.tolist()])
+
+
+def trainable(model):
+    """The weights that training changes (here the LoRA adapter), by name."""
+    return {name: p.detach() for name, p in model.named_parameters() if p.requires_grad}
 
 
 def saved_steps(out):
@@ -118,14 +144,9 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
 
     device = torch.device("cpu" if args.tiny or not torch.cuda.is_available() else "cuda")
-    torch.manual_seed(SEED)  # the toy model and the new LoRA weights must be repeatable
+    torch.manual_seed(SEED)  # new weights, and the toy base, must be repeatable
     model, tokens, size, length, lr = load_tiny() if args.tiny else load_real()
-    lora = LoraConfig(
-        r=8, lora_alpha=16, lora_dropout=0.05,
-        target_modules=["q_proj", "v_proj"], task_type="CAUSAL_LM",
-    )
-    model = get_peft_model(model, lora).to(device)
-    model.train()
+    model.to(device).train()
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr)
     # fp16 with loss scaling, because older GPUs such as Pascal have no native bf16.
     scaler = torch.amp.GradScaler(device.type)
@@ -137,7 +158,9 @@ def main():
         # load_state_dict then copies everything to where this run needs it.
         path = args.out / f"step-{steps_on_disk[-1]}" / "state.pt"
         state = torch.load(path, map_location="cpu", weights_only=True)
-        set_peft_model_state_dict(model, state["adapter"])
+        if state["adapter"].keys() != trainable(model).keys():
+            raise ValueError(f"{path} was saved by a differently configured model")
+        model.load_state_dict(state["adapter"], strict=False)  # the base is not in it
         optimizer.load_state_dict(state["optimizer"])
         scaler.load_state_dict(state["scaler"])
         # Last, because building the model above used random numbers.
@@ -170,7 +193,7 @@ def main():
             state = {
                 "step": step,
                 "seed": seed,
-                "adapter": get_peft_model_state_dict(model, save_embedding_layers=False),
+                "adapter": trainable(model),
                 "optimizer": optimizer.state_dict(),
                 "scaler": scaler.state_dict(),
                 "rng": torch.get_rng_state(),

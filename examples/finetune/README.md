@@ -70,8 +70,8 @@ The learning rate here is constant. If you add a schedule, or anything else with
 state, save that too.
 
 The file loads with `torch.load(..., weights_only=True)` onto any device. To use
-the trained adapter, pass `state["adapter"]` to peft's
-`set_peft_model_state_dict`, on a model set up with the same `LoraConfig`.
+the trained adapter, set up the model with the same `LoraConfig` and call
+`model.load_state_dict(state["adapter"], strict=False)`.
 
 ## What is not identical after a move
 
