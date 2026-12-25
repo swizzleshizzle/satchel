@@ -130,6 +130,9 @@ type Mover struct {
 
 func containerName(name string) string { return "satchel-" + name }
 
+// docker is how the user is told to run it: the first one on PATH may be another.
+func (m *Mover) docker() string { return "DOCKER_HOST=" + m.Cfg.DockerHost + " " + m.Cfg.DockerBin }
+
 func (m *Mover) sleep(ctx context.Context, d time.Duration) error {
 	if m.Sleep != nil {
 		return m.Sleep(ctx, d)

@@ -249,7 +249,8 @@ func (v *toVast) handOver(ctx context.Context) error {
 	deleted := m.Mesh.DeleteDeviceByHostname(ctx, name)
 	var failed []error
 	if err := m.Runtime.Remove(ctx, name); err != nil {
-		failed = append(failed, fmt.Errorf("remove the old, paused container (do it yourself with `docker rm -f %s`): %w", name, err))
+		failed = append(failed, fmt.Errorf("remove the old, paused container (do it yourself with `%s rm -f %s`): %w",
+			m.docker(), name, err))
 	}
 	if deleted != nil {
 		if err := m.Mesh.DeleteDeviceByHostname(ctx, name); err != nil {

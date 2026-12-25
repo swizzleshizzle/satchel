@@ -67,7 +67,7 @@ func (l *toLocal) prepare(ctx context.Context) error {
 		return err
 	case state != (runtime.State{}):
 		return fmt.Errorf("the container %s already exists here (%s), and a move never removes one it did not make: "+
-			"see what it holds, then remove it with `docker rm -f %s`", container, state.Status, container)
+			"see what it holds, then remove it with `%s rm -f %s`", container, state.Status, m.docker(), container)
 	}
 	if l.replicas, l.mounts, err = m.Home.Replicas(); err != nil {
 		return err

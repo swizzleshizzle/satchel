@@ -131,15 +131,20 @@ func (v *toVast) restoreHome(ctx context.Context) error {
 		}
 	}
 	a := m.Agents(name)
+	paused := false // and could not be undone
 	if v.pauseTried {
 		// A pause that failed may not have paused anything.
 		if state, err := m.Runtime.State(ctx, name); err != nil || state.Status == "paused" {
 			if err := m.Runtime.Unpause(ctx, name); err != nil {
-				failed = append(failed, fmt.Errorf("unpause the container (`docker unpause %s`): %w", name, err))
+				paused = true
+				failed = append(failed, fmt.Errorf("unpause the container (`%s unpause %s`): %w", m.docker(), name, err))
 			}
 		}
-		if err := m.reconnect(ctx, name, a); err != nil {
-			failed = append(failed, err)
+		// A container that is still paused cannot answer, nor take a key.
+		if !paused {
+			if err := m.reconnect(ctx, name, a); err != nil {
+				failed = append(failed, err)
+			}
 		}
 	}
 	if v.wasRunning {

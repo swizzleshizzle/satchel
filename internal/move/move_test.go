@@ -694,6 +694,20 @@ func TestRollbackRekeysExpiredNode(t *testing.T) {
 	w.inOrder("unpause "+home, "delete "+home, "mint", "rekey "+home, home+" resume")
 }
 
+func TestAContainerThatStaysPausedIsNotReconnected(t *testing.T) {
+	w := newWorld(t)
+	w.fail(arriving+" restore", errors.New("no"))
+	w.on["unpause "+home] = func(context.Context) error {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.mute = true
+		return errors.New("daemon gone")
+	}
+	err := w.toVast()
+	assert.ErrorContains(t, err, "DOCKER_HOST=unix:///var/run/docker.sock /usr/bin/docker unpause "+home)
+	w.hasNot("delete "+home, "rekey "+home)
+}
+
 func TestABusyAgentIsWaitedForBeforeTheResume(t *testing.T) {
 	w := newWorld(t)
 	w.fail(home+" wait ready", errors.New("no"))
