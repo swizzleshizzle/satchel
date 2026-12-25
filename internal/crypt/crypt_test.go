@@ -1,0 +1,192 @@
+package crypt
+
+import (
+	"bytes"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// testRoot is an obviously fake key: the bytes 0..31.
+func testRoot() (k Key) {
+	for i := range k {
+		k[i] = byte(i)
+	}
+	return k
+}
+
+func testDomain() Domain { return SessionDomain(testRoot(), "example") }
+
+func TestSealOpenRoundTrip(t *testing.T) {
+	d := testDomain()
+	for _, size := range []int{0, 1, 1000, 4 << 20} {
+		plain := bytes.Repeat([]byte{0xa5}, size)
+		sealed := d.Seal(plain)
+		// Stored layout: 24-byte nonce, ciphertext, 16-byte tag.
+		require.Len(t, sealed, 24+size+16)
+
+		kept := bytes.Clone(sealed)
+		got, err := d.Open(sealed)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(plain, got), "size %d", size)
+		require.True(t, bytes.Equal(kept, sealed), "Open changed its input")
+		require.True(t, bytes.Equal(bytes.Repeat([]byte{0xa5}, size), plain), "Seal changed its input")
+	}
+}
+
+func TestOpenTamperedFails(t *testing.T) {
+	d := testDomain()
+	sealed := d.Seal([]byte("some chunk"))
+	for i := range sealed {
+		bad := bytes.Clone(sealed)
+		bad[i] ^= 1
+		_, err := d.Open(bad)
+		require.ErrorIs(t, err, ErrDecrypt, "flipped byte %d", i)
+	}
+}
+
+func TestOpenBadInputFails(t *testing.T) {
+	d := testDomain()
+	sealed := d.Seal([]byte("some chunk"))
+	for name, bad := range map[string][]byte{
+		"nil":            nil,
+		"empty":          {},
+		"short of nonce": sealed[:23],
+		"nonce only":     sealed[:24],
+		"short of tag":   make([]byte, 39),
+		"truncated":      sealed[:len(sealed)-1],
+		"extended":       append(bytes.Clone(sealed), 0),
+	} {
+		got, err := d.Open(bad)
+		require.ErrorIs(t, err, ErrDecrypt, name)
+		require.Nil(t, got, name)
+	}
+}
+
+func TestOpenWithOtherDomainFails(t *testing.T) {
+	sealed := testDomain().Seal([]byte("some chunk"))
+	_, err := SessionDomain(testRoot(), "other").Open(sealed)
+	require.ErrorIs(t, err, ErrDecrypt)
+}
+
+func TestSessionDomainsDiffer(t *testing.T) {
+	a, b := SessionDomain(testRoot(), "a"), SessionDomain(testRoot(), "b")
+	require.NotEqual(t, a, b)
+	require.NotEqual(t, a.Enc, a.IDKey)
+	require.NotEqual(t, a.ChunkID([]byte("x")), b.ChunkID([]byte("x")))
+
+	other := testRoot()
+	other[0] ^= 1
+	require.NotEqual(t, a, SessionDomain(other, "a"))
+}
+
+func TestChunkIDDeterministic(t *testing.T) {
+	d := testDomain()
+	require.Equal(t, d.ChunkID([]byte("x")), testDomain().ChunkID([]byte("x")))
+	require.NotEqual(t, d.ChunkID([]byte("x")), d.ChunkID([]byte("y")))
+}
+
+func TestSealNonceRandom(t *testing.T) {
+	d := testDomain()
+	a, b := d.Seal([]byte("same")), d.Seal([]byte("same"))
+	require.NotEqual(t, a[:24], b[:24])
+	require.NotEqual(t, a[24:], b[24:])
+}
+
+// Stored data depends on these formats. The expected values were computed with
+// Python's hmac and hashlib, not with this package: never update them to match
+// a code change.
+func TestStoredFormatsNeverChange(t *testing.T) {
+	d := testDomain()
+	assert.Equal(t, "ec6eea3faad56ae35e47e476ee4beaa153146686ed01ff84f7594a12315edcf4", hex.EncodeToString(d.Enc[:]))
+	assert.Equal(t, "b5a905692aa5461e112810be24b6a658d00f48ee558cc4c9a86d661723479a04", hex.EncodeToString(d.IDKey[:]))
+	assert.Equal(t, "ec303009aeeb7da6402e072408705532685559284da88b3f056f0e1492a31838", d.ChunkID([]byte("hello satchel")).String())
+}
+
+func TestParseID(t *testing.T) {
+	id := testDomain().ChunkID([]byte("x"))
+	s := id.String()
+	require.Regexp(t, "^[0-9a-f]{64}$", s)
+	got, err := ParseID(s)
+	require.NoError(t, err)
+	require.Equal(t, id, got)
+
+	lower := strings.Repeat("ab", 32)
+	for name, bad := range map[string]string{
+		"empty":          "",
+		"uppercase":      strings.ToUpper(lower),
+		"one uppercase":  "A" + lower[1:],
+		"too short":      lower[:63],
+		"too long":       lower + "a",
+		"two bytes long": lower + "ab",
+		"not hex":        "g" + lower[1:],
+		"leading space":  " " + lower[1:],
+		"newline":        lower + "\n",
+	} {
+		got, err := ParseID(bad)
+		require.Error(t, err, name)
+		require.Zero(t, got, name)
+	}
+}
+
+func TestLoadRoot(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, data []byte) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+		return path
+	}
+
+	want := testRoot()
+	got, err := LoadRoot(write("good", want[:]))
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	for _, size := range []int{0, 31, 33} {
+		path := write(fmt.Sprintf("size%d", size), bytes.Repeat([]byte("S"), size))
+		got, err := LoadRoot(path)
+		require.ErrorContains(t, err, path)
+		require.NotContains(t, err.Error(), "SSS")
+		require.Zero(t, got)
+	}
+
+	missing := filepath.Join(dir, "missing")
+	_, err = LoadRoot(missing)
+	require.ErrorContains(t, err, missing)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestKeysAreRedactedWhenPrinted(t *testing.T) {
+	d := testDomain()
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%x", "%d"} {
+		for _, v := range []any{d.Enc, &d.Enc} {
+			assert.Equal(t, "crypt.Key(redacted)", strings.TrimPrefix(fmt.Sprintf(verb, v), "&"), verb)
+		}
+		for _, v := range []any{d, &d} {
+			assert.Equal(t, "crypt.Domain(redacted)", strings.TrimPrefix(fmt.Sprintf(verb, v), "&"), verb)
+		}
+	}
+}
+
+// The storage layer seals and opens chunks from several goroutines at once.
+func TestDomainConcurrentUse(t *testing.T) {
+	d := testDomain()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			plain := bytes.Repeat([]byte{byte(i)}, 1<<16)
+			got, err := d.Open(d.Seal(plain))
+			assert.NoError(t, err)
+			assert.True(t, bytes.Equal(plain, got))
+			assert.Equal(t, testDomain().ChunkID(plain), d.ChunkID(plain))
+		})
+	}
+	wg.Wait()
+}
