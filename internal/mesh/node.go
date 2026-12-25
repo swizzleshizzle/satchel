@@ -22,16 +22,25 @@ import (
 // attemptTimeout bounds one address of a name that has more to try.
 const attemptTimeout = 10 * time.Second
 
-type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+type (
+	dialFunc   func(ctx context.Context, network, addr string) (net.Conn, error)
+	lookupFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
+)
 
 // Node is this machine's place in the tailnet. Its parts are functions so that
 // the services can be tested without one.
 type Node struct {
 	listen func(network, addr string) (net.Listener, error)
 	dial   dialFunc
-	whois  func(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error)
-	rename func(ctx context.Context, hostname string) error
-	close  func() error
+	// lookup also asks the resolver of the machine's own network, so what it
+	// returns can be anything.
+	lookup lookupFunc
+	// tailnet leaves the tailnet for an address that no peer has.
+	tailnet dialFunc
+	own     func() []netip.Addr // this node's addresses
+	whois   func(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error)
+	rename  func(ctx context.Context, hostname string) error
+	close   func() error
 }
 
 // Start joins the tailnet as hostname and returns once the node is up.
@@ -63,7 +72,12 @@ func Start(ctx context.Context, hostname, authKey, stateDir string) (*Node, erro
 	return &Node{
 		listen: srv.Listen,
 		dial:   splitDial(srv.LookupIP, srv.Dial, (&net.Dialer{}).DialContext),
-		whois:  client.WhoIs,
+		lookup: srv.LookupIP, tailnet: srv.Dial,
+		own: func() []netip.Addr {
+			v4, v6 := srv.TailscaleIPs()
+			return []netip.Addr{v4, v6}
+		},
+		whois: client.WhoIs,
 		rename: func(ctx context.Context, hostname string) error {
 			_, err := client.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{Hostname: hostname}, HostnameSet: true})
 			return err
@@ -141,11 +155,11 @@ func (n *Node) WhoIs(ctx context.Context, remoteAddr string) (Peer, error) {
 	case who == nil || who.Node == nil:
 		return Peer{}, fmt.Errorf("identify %s: unknown node", remoteAddr)
 	case len(who.Node.Tags) != 0:
-		return Peer{Tags: slices.Clone(who.Node.Tags)}, nil
+		return Peer{Tags: slices.Clone(who.Node.Tags), ID: string(who.Node.StableID)}, nil
 	case who.UserProfile == nil:
 		return Peer{}, fmt.Errorf("identify %s: unknown user", remoteAddr)
 	}
-	return Peer{Login: who.UserProfile.LoginName}, nil
+	return Peer{Login: who.UserProfile.LoginName, ID: string(who.Node.StableID)}, nil
 }
 
 // splitDial sends only tailnet addresses through tailnet. tsnet could dial the
@@ -157,7 +171,7 @@ func (n *Node) WhoIs(ctx context.Context, remoteAddr string) (Peer, error) {
 // subnet router are therefore dialled directly and aren't reached through the
 // tailnet.
 func splitDial(
-	lookup func(ctx context.Context, network, host string) ([]netip.Addr, error),
+	lookup lookupFunc,
 	tailnet, direct dialFunc,
 ) dialFunc {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {

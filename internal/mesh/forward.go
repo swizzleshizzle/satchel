@@ -59,8 +59,10 @@ func temporary(err error) bool {
 // PeerAddr returns the address of the other end of conn, and false if it has
 // none, in which case the connection must be refused. gVisor's connections
 // return nil once reset.
-func PeerAddr(conn net.Conn) (string, bool) {
-	addr := conn.RemoteAddr()
+func PeerAddr(conn net.Conn) (string, bool) { return addrText(conn.RemoteAddr()) }
+
+// addrText is the text of an address that may be missing.
+func addrText(addr net.Addr) (string, bool) {
 	if addr == nil {
 		return "", false
 	}

@@ -15,6 +15,7 @@ const (
 type Peer struct {
 	Login string // empty for a tagged node
 	Tags  []string
+	ID    string // Tailscale's ID of the node, which the API can delete it by
 }
 
 // AllowControl reports whether p may control an agent.
