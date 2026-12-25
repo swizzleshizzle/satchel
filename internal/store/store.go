@@ -1,6 +1,6 @@
 // Package store keeps a session's encrypted chunks and objects in every
-// replica. It never returns data it has not verified, and never takes a capped
-// replica past its limit.
+// replica. It never returns data it has not verified, and counts what it writes
+// so as to keep capped replicas within their limits (see Store).
 package store
 
 import (
@@ -46,35 +46,48 @@ func (e *LimitError) Unwrap() error { return ErrStorageLimit }
 
 const (
 	defaultS3LimitGB = 9
+	// capBytesPerGB holds 5% of the user's limit back, for what a count misses:
+	// see Store.
+	capBytesPerGB = 950_000_000
 	// rereadAfter is how much may be written before a replica is measured again,
 	// so that what other programs write is noticed.
-	rereadAfter = 250_000_000
+	rereadAfter = 100_000_000
 	usageTries  = 3
 )
 
-// LimitsFor gives the cap in bytes of each replica that has one. An s3 replica
-// always has one: a value that cannot be a cap means the default, not none.
+// LimitsFor gives the cap in bytes of each replica that has one: 95% of its
+// LimitGB. An s3 replica always has one: a value that cannot be a limit means
+// the default, not none.
 func LimitsFor(rcs []config.ReplicaConfig) map[string]int64 {
 	limits := map[string]int64{}
 	for _, rc := range rcs {
-		bytes := rc.LimitGB * 1e9
+		gb := rc.LimitGB
 		// Written this way round so that NaN, which TOML accepts, is not usable.
-		usable := bytes > 0 && bytes < math.MaxInt64
-		switch {
-		case usable:
-			limits[rc.Name] = int64(bytes)
-		case rc.Kind != "local":
-			limits[rc.Name] = defaultS3LimitGB * 1e9
+		usable := gb > 0 && gb*1e9 < math.MaxInt64
+		if !usable {
+			if rc.Kind == "local" {
+				continue
+			}
+			gb = defaultS3LimitGB
 		}
+		limits[rc.Name] = int64(gb * capBytesPerGB)
 	}
 	return limits
 }
 
 // Store replicates to several backends, the first being the one reads prefer.
 // It is safe for concurrent use.
+//
+// One Store never starts a write that its count says would take a replica past
+// its cap. The count is the last reading plus what this Store has written since,
+// so it misses what others, such as satchel on another machine, have written
+// since that reading, and a write that failed here but was committed after it.
+// The part of the user's limit that LimitsFor holds back is for those; it makes
+// passing the limit unlikely, not impossible.
 type Store struct {
 	replicas []backend.Backend
 	pol      chunker.Pol
+	reread   int64 // rereadAfter; a field so that tests can scale it down
 
 	// gate is a lock over the counts in quotas. It makes checking and reserving
 	// on several replicas one step, and is held while a replica is measured, so
@@ -85,8 +98,8 @@ type Store struct {
 	quotas map[string]*quota // by replica name; only the limited ones
 }
 
-// quota is the running count of one limited replica. It may run high, never low:
-// only a new reading lowers used.
+// quota is one Store's running count of a limited replica. Of this Store's own
+// writes it may count too much until the next reading, which alone lowers used.
 type quota struct {
 	limit     int64
 	used      int64 // the last reading plus everything reserved since
@@ -100,7 +113,7 @@ type quota struct {
 // New returns a store over replicas. limits caps replicas by name, in bytes;
 // one that is absent has no cap. pol is the chunker's polynomial.
 func New(replicas []backend.Backend, limits map[string]int64, pol chunker.Pol) *Store {
-	s := &Store{replicas: replicas, pol: pol, gate: make(chan struct{}, 1), quotas: map[string]*quota{}}
+	s := &Store{replicas: replicas, pol: pol, reread: rereadAfter, gate: make(chan struct{}, 1), quotas: map[string]*quota{}}
 	for name, limit := range limits {
 		s.quotas[name] = &quota{limit: limit}
 	}
@@ -151,6 +164,11 @@ func (q *quota) refresh(ctx context.Context, r backend.Backend) error {
 // finished with all of them, whether or not it wrote: what was not written stays
 // counted until the next reading.
 func (s *Store) reserve(ctx context.Context, size int64, targets []backend.Backend) (release func(), err error) {
+	// With nothing to count there is no reason to wait behind a reading. quotas
+	// does not change after New, so this needs no lock.
+	if !slices.ContainsFunc(targets, func(r backend.Backend) bool { return s.quotas[r.Name()] != nil }) {
+		return func() {}, nil
+	}
 	if err := s.lock(ctx); err != nil {
 		return nil, err
 	}
@@ -163,7 +181,7 @@ func (s *Store) reserve(ctx context.Context, size int64, targets []backend.Backe
 			continue
 		}
 		fresh := false
-		if !q.read || q.sinceRead >= rereadAfter {
+		if !q.read || q.sinceRead >= s.reread {
 			if err := q.refresh(ctx, r); err != nil {
 				return nil, err
 			}
@@ -292,12 +310,14 @@ func (s *Store) PutChunk(ctx context.Context, d crypt.Domain, plain []byte) (cry
 	return id, nil
 }
 
-// readValid tries the replicas in order until valid accepts a copy, then
-// rewrites the missing and invalid copies on the replicas before it. With no
-// valid copy it returns why a replica did not answer, if one did not: a good
-// copy may be there. Otherwise it returns ErrCorrupt if there was any copy, and
+// readValid tries the replicas in order until valid accepts a copy, then, if
+// repair is set, rewrites the missing and invalid copies on the replicas before
+// it. Only an object that is never rewritten may be repaired: a newer value can
+// arrive between reading a copy and writing it elsewhere. With no valid copy it
+// returns why a replica did not answer, if one did not: a good copy may be
+// there. Otherwise it returns ErrCorrupt if there was any copy, and
 // backend.ErrNotFound if there was none.
-func (s *Store) readValid(ctx context.Context, name string, valid func(sealed []byte) bool) error {
+func (s *Store) readValid(ctx context.Context, name string, repair bool, valid func(sealed []byte) bool) error {
 	var bad []backend.Backend
 	var unanswered error
 	invalid := false
@@ -309,6 +329,9 @@ func (s *Store) readValid(ctx context.Context, name string, valid func(sealed []
 		case err != nil:
 			unanswered = errors.Join(unanswered, err)
 		case valid(sealed):
+			if !repair {
+				return nil
+			}
 			for _, b := range bad {
 				// The caller has its data, so a repair that fails or does not fit
 				// is left for Check to report.
@@ -332,7 +355,7 @@ func (s *Store) readValid(ctx context.Context, name string, valid func(sealed []
 // GetChunk returns the chunk's verified plaintext.
 func (s *Store) GetChunk(ctx context.Context, d crypt.Domain, id crypt.ID) ([]byte, error) {
 	var plain []byte
-	err := s.readValid(ctx, chunkName(id), func(sealed []byte) (ok bool) {
+	err := s.readValid(ctx, chunkName(id), true, func(sealed []byte) (ok bool) {
 		plain, ok = openChunk(d, id, sealed)
 		return ok
 	})
@@ -419,8 +442,10 @@ type sealedObject struct {
 }
 
 // PutSealed stores v, encrypted, under name on all replicas. It writes them in
-// reverse order, so the one reads prefer changes last and a write that fails
-// part way leaves the old value in effect.
+// reverse order, so the one reads prefer changes last: if a write fails part way
+// and that replica holds a valid old copy, the old value stays in effect.
+// Callers must not write one name from two places at once, or replicas can be
+// left disagreeing.
 func (s *Store) PutSealed(ctx context.Context, d crypt.Domain, name string, v any) error {
 	value, err := json.Marshal(v)
 	if err != nil {
@@ -436,10 +461,12 @@ func (s *Store) PutSealed(ctx context.Context, d crypt.Domain, name string, v an
 }
 
 // GetSealed decodes into v what PutSealed stored under name. It returns
-// backend.ErrNotFound if no replica has the object.
+// backend.ErrNotFound if no replica has the object. Only names under snapshots/,
+// which are never rewritten, are repaired: repairing a lease could put an old
+// one over a newer one, even one written by another process.
 func (s *Store) GetSealed(ctx context.Context, d crypt.Domain, name string, v any) error {
 	var value json.RawMessage
-	err := s.readValid(ctx, name, func(sealed []byte) bool {
+	err := s.readValid(ctx, name, strings.HasPrefix(name, "snapshots/"), func(sealed []byte) bool {
 		data, err := d.Open(sealed)
 		if err != nil {
 			return false
@@ -496,12 +523,14 @@ type Health struct {
 }
 
 // Check verifies every copy of the chunks on every replica and rewrites the bad
-// ones from a good one. A repair refused by a storage limit leaves its copy
-// counted as bad. Check fails, with no counts, if a replica does not answer or
-// a repair fails for any other reason.
+// ones from a good one. Once a replica refuses a repair for lack of room, its
+// other bad copies are left, and counted as bad, without trying. Check fails,
+// with no counts, if a replica does not answer or a repair fails for any other
+// reason.
 func (s *Store) Check(ctx context.Context, d crypt.Domain, ids []crypt.ID) (Health, error) {
 	health := Health{Replicas: len(s.replicas)}
 	seen := map[crypt.ID]bool{}
+	full := map[string]bool{} // replicas that have refused a repair
 	for _, id := range ids {
 		if seen[id] {
 			continue
@@ -531,7 +560,8 @@ func (s *Store) Check(ctx context.Context, d crypt.Domain, ids []crypt.ID) (Heal
 		// repair returns how many of the copies are still bad.
 		repair := func(bad []backend.Backend) (left int, err error) {
 			for _, r := range bad {
-				if good == nil {
+				// Every further refusal would cost a billed listing.
+				if good == nil || full[r.Name()] {
 					left++
 					continue
 				}
@@ -539,6 +569,7 @@ func (s *Store) Check(ctx context.Context, d crypt.Domain, ids []crypt.ID) (Heal
 				case err == nil:
 					health.Repaired++
 				case errors.Is(err, ErrStorageLimit):
+					full[r.Name()] = true
 					left++
 				default:
 					return 0, fmt.Errorf("repair chunk %s: %w", id, err)

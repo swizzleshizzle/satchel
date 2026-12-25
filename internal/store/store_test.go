@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"slices"
@@ -43,7 +44,9 @@ type fake struct {
 	usageFailures                      int                                 // how many readings fail before one works
 	beforePut                          func(context.Context, string) error // may block
 	beforeUsage                        func()
-	discard                            bool // accept puts without storing them
+	afterGet                           func()
+	others                             int64 // what other programs hold, on top of what is stored
+	discard                            bool  // accept puts without storing them
 
 	mu           sync.Mutex
 	puts, usages int
@@ -75,7 +78,11 @@ func (f *fake) Get(ctx context.Context, name string) ([]byte, error) {
 	if f.getErr != nil {
 		return nil, f.getErr
 	}
-	return f.Backend.Get(ctx, name)
+	data, err := f.Backend.Get(ctx, name)
+	if f.afterGet != nil {
+		f.afterGet()
+	}
+	return data, err
 }
 
 func (f *fake) Exists(ctx context.Context, name string) (bool, error) {
@@ -106,7 +113,8 @@ func (f *fake) Usage(ctx context.Context) (int64, error) {
 	if fail {
 		return 0, errNet
 	}
-	return f.Backend.Usage(ctx)
+	used, err := f.Backend.Usage(ctx)
+	return used + f.others, err
 }
 
 func (f *fake) calls() (puts, usages int) {
@@ -274,6 +282,39 @@ func TestGetSealedRepairsMissing(t *testing.T) {
 	require.NoError(t, s.GetSealed(ctx, domain, "snapshots/demo/a", &got))
 	assert.Equal(t, "far", got.Text)
 	assert.Equal(t, stored(t, cloud), stored(t, home))
+}
+
+// Replica 0 has no lease, and a newer one is written between the reader
+// fetching the old one and returning it.
+func TestGetSealedNeverRevertsNewerValue(t *testing.T) {
+	s, _, cloud := pair(t, -1)
+	const name = "sessions/demo/lease"
+	require.NoError(t, New([]backend.Backend{cloud}, nil, testPol).PutSealed(ctx, domain, name, note{Text: "V1"}))
+	var once sync.Once
+	cloud.afterGet = func() {
+		once.Do(func() { require.NoError(t, s.PutSealed(ctx, domain, name, note{Text: "V2"})) })
+	}
+
+	var got note
+	require.NoError(t, s.GetSealed(ctx, domain, name, &got))
+	require.NoError(t, s.GetSealed(ctx, domain, name, &got))
+	assert.Equal(t, "V2", got.Text)
+}
+
+func TestGetSealedNeverRepairsSessions(t *testing.T) {
+	s, home, cloud := pair(t, -1)
+	const name = "sessions/demo/health"
+	require.NoError(t, New([]backend.Backend{cloud}, nil, testPol).PutSealed(ctx, domain, name, note{Text: "far"}))
+	for _, what := range []string{"missing", "invalid"} {
+		if what == "invalid" {
+			raw(t, home, name, []byte("garbage"))
+		}
+		var got note
+		require.NoError(t, s.GetSealed(ctx, domain, name, &got), what)
+		assert.Equal(t, "far", got.Text, what)
+	}
+	puts, _ := home.calls()
+	assert.Zero(t, puts)
 }
 
 func TestGetSealedNoCopy(t *testing.T) {
@@ -460,6 +501,22 @@ func TestCheckCountsRefusedRepairs(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, Health{Replicas: 2, Chunks: 1, Missing: 1}, got)
 	assert.Empty(t, stored(t, cloud))
+}
+
+func TestCheckStopsRepairingAFullReplica(t *testing.T) {
+	s, home, cloud := pair(t, 0)
+	only := New([]backend.Backend{home}, nil, testPol)
+	var ids []crypt.ID
+	for _, data := range []string{"chunk a", "chunk b", "chunk c"} {
+		id, err := only.PutChunk(ctx, domain, []byte(data))
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+	got, err := s.Check(ctx, domain, ids)
+	require.NoError(t, err)
+	assert.Equal(t, Health{Replicas: 2, Chunks: 3, Missing: 3}, got)
+	_, usages := cloud.calls()
+	assert.Equal(t, 1, usages, "each refusal costs a billed listing")
 }
 
 func TestCheckFailsIfReplicaDoesNotAnswer(t *testing.T) {
@@ -662,24 +719,71 @@ func TestWriteReturnsDuringReading(t *testing.T) {
 	assert.EqualValues(t, 200, <-left)
 }
 
-func TestUsageReadAgainAfter250MB(t *testing.T) {
+// An uncapped replica has nothing to count, so writing to it, as a repair of
+// the home copy does, must not wait for another replica to be measured.
+func TestUncappedWriteDoesNotWaitForReading(t *testing.T) {
+	s, home, cloud := pair(t, 1000)
+	reading, resume := make(chan struct{}), make(chan struct{})
+	cloud.beforeUsage = func() {
+		close(reading)
+		<-resume
+	}
+	done := make(chan error)
+	go func() {
+		_, err := s.Room(ctx)
+		done <- err
+	}()
+	<-reading
+
+	limited, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	assert.NoError(t, s.PutBin(limited, "home", "bin/satchel", []byte("x")))
+	assert.Len(t, stored(t, home), 1)
+	close(resume)
+	require.NoError(t, <-done)
+}
+
+func TestUsageReadAgainAfter100MB(t *testing.T) {
 	cloud := newFake(t, "cloud")
 	cloud.discard = true
-	s := New([]backend.Backend{cloud}, map[string]int64{"cloud": 9e9}, testPol)
+	s := New([]backend.Backend{cloud}, map[string]int64{"cloud": 1e9}, testPol)
 	data := make([]byte, 50e6)
-	for i := range 5 {
-		require.NoError(t, s.PutBin(ctx, "cloud", "bin/satchel", data), "write %d", i)
-	}
+	require.NoError(t, s.PutBin(ctx, "cloud", "bin/satchel", data))
+	// Another program fills the bucket; only a new reading can tell.
+	cloud.others = 1e9
+	require.NoError(t, s.PutBin(ctx, "cloud", "bin/satchel", data), "not yet due")
 	_, usages := cloud.calls()
 	assert.Equal(t, 1, usages)
-	// Another program fills the bucket; only a new reading can tell.
-	raw(t, cloud, "someone-elses", make([]byte, 1000))
-	require.NoError(t, s.PutBin(ctx, "cloud", "bin/satchel", data))
-	_, usages = cloud.calls()
+
+	assert.ErrorIs(t, s.PutBin(ctx, "cloud", "bin/satchel", data), ErrStorageLimit)
+	puts, usages := cloud.calls()
+	assert.Equal(t, 2, puts)
 	assert.Equal(t, 2, usages)
-	require.NoError(t, s.PutBin(ctx, "cloud", "bin/satchel", data))
-	_, usages = cloud.calls()
-	assert.Equal(t, 2, usages)
+}
+
+// Two processes each count only their own writes between readings, so together
+// they pass the cap they were given, but not the limit the user set.
+func TestTwoStoresStayUnderTheLimit(t *testing.T) {
+	const full = 10_000 // bytes; the re-read interval is scaled down to match
+	limits := LimitsFor([]config.ReplicaConfig{{Name: "cloud", Kind: "s3", LimitGB: full / 1e9}})
+	cloud := newFake(t, "cloud")
+	var stores [2]*Store
+	for i := range stores {
+		stores[i] = New([]backend.Backend{cloud}, limits, testPol)
+		stores[i].reread = 300
+	}
+
+	var refused [2]bool
+	for n := 0; !refused[0] || !refused[1]; n++ {
+		require.Less(t, n, 500, "never refused")
+		i := n % 2
+		err := stores[i].PutBin(ctx, "cloud", fmt.Sprintf("bin/%d", n), make([]byte, 100))
+		if err != nil {
+			require.ErrorIs(t, err, ErrStorageLimit)
+			refused[i] = true
+		}
+	}
+	assert.LessOrEqual(t, size(t, cloud), int64(full))
 }
 
 func TestUsageReadingRetries(t *testing.T) {
@@ -777,7 +881,7 @@ func TestPutBin(t *testing.T) {
 func TestS3LimitDefaultsTo9GB(t *testing.T) {
 	for _, gb := range []float64{0, -1, math.NaN(), math.Inf(1), math.Inf(-1), 1e300, 1e10} {
 		got := LimitsFor([]config.ReplicaConfig{{Name: "cloud", Kind: "s3", LimitGB: gb}})
-		assert.Equal(t, map[string]int64{"cloud": 9_000_000_000}, got, "LimitGB %v", gb)
+		assert.Equal(t, map[string]int64{"cloud": 8_550_000_000}, got, "LimitGB %v", gb)
 	}
 }
 
@@ -788,5 +892,5 @@ func TestLimitsFor(t *testing.T) {
 	}
 	rcs = append(rcs, config.ReplicaConfig{Name: "cloud", Kind: "s3", LimitGB: 12.5})
 	slices.SortFunc(rcs, func(a, b config.ReplicaConfig) int { return strings.Compare(a.Name, b.Name) })
-	assert.Equal(t, map[string]int64{"half": 500_000_000, "cloud": 12_500_000_000}, LimitsFor(rcs))
+	assert.Equal(t, map[string]int64{"half": 475_000_000, "cloud": 11_875_000_000}, LimitsFor(rcs))
 }
