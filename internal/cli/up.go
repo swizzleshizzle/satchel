@@ -117,8 +117,8 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 		// can never be reached again. A host can keep the device alive elsewhere.
 		if err := h.starts.Unplug(ctx, name, h.tailnet.DeleteDevice,
 			func(st starts.Start) bool { return st.Holder == lost }); err != nil {
-			fmt.Fprintf(h.errOut, "WARNING: could not delete the tailnet device of %s, which the next move or "+
-				"`satchel up` tries again: %v\n", lost, err)
+			fmt.Fprintf(h.errOut, "WARNING: could not delete the tailnet device of %s. A move or `satchel up` tries "+
+				"again once that machine is gone: %v\n", lost, err)
 		}
 		return nil
 	}

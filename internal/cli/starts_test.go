@@ -8,15 +8,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/restic/chunker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"satchel/internal/backend"
 	"satchel/internal/job"
 	"satchel/internal/move"
 	"satchel/internal/proof"
 	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/starts"
+	"satchel/internal/store"
 )
 
 // accepted is whom the client for hostname takes for the agent.
@@ -186,8 +189,11 @@ func TestTakeOverGoesOnIfTheDeviceCannotBeDeleted(t *testing.T) {
 	assert.Contains(t, r.errOut.String(), "WARNING")
 	assert.Contains(t, r.errOut.String(), "tailscale is down")
 
-	// The next command that clears up tries again, as the machine is still dead.
+	// The next command that clears up tries again, once the machine is gone.
 	r.fail["unplug"], r.unplugged = nil, nil
+	r.h.sweep(context.Background(), "demo")
+	assert.Empty(t, r.unplugged)
+	r.h.rentals = noRentals{}
 	r.h.sweep(context.Background(), "demo")
 	assert.Equal(t, []string{"n7"}, r.unplugged)
 }
@@ -234,4 +240,70 @@ func TestAFailedClearUpIsNotCalledALostSecret(t *testing.T) {
 	require.NoError(t, runJob(context.Background(), r.h, "demo", job.Spec{Command: []string{"a"}}))
 	assert.Contains(t, r.errOut.String(), "tailscale is down")
 	assert.NotContains(t, r.errOut.String(), "cannot tell")
+}
+
+// sometimes is a replica that does not answer while away is set.
+type sometimes struct {
+	backend.Backend
+	away *bool
+}
+
+func (s sometimes) Put(ctx context.Context, name string, data []byte) error {
+	if *s.away {
+		return errors.New("no route to the replica")
+	}
+	return s.Backend.Put(ctx, name, data)
+}
+
+func (s sometimes) Get(ctx context.Context, name string) ([]byte, error) {
+	if *s.away {
+		return nil, errors.New("no route to the replica")
+	}
+	return s.Backend.Get(ctx, name)
+}
+
+// asked calls then once Vast has been asked about a machine.
+type asked struct {
+	move.Provider
+	then func()
+}
+
+func (a asked) Get(ctx context.Context, id int64) (vast.Instance, error) {
+	defer a.then()
+	return a.Provider.Get(ctx, id)
+}
+
+// halfTakenOver is a session whose take-over has failed, as the replica that is
+// read first stopped answering: the other one says local, but vast:7 is in effect.
+func halfTakenOver(t *testing.T, rentals move.Provider) (r *rig, away *bool) {
+	r, away = newRig(t), new(bool)
+	r.h.store = store.New([]backend.Backend{sometimes{backend.NewLocal("a", t.TempDir()), away}, backend.NewLocal("b", t.TempDir())},
+		nil, chunker.Pol(r.h.config.ChunkerPol))
+	r.lease("vast:7")
+	r.save(r.h.config.BaseImage)
+	r.h.rentals = asked{rentals, func() { *away = true }}
+	r.started("satchel-demo-0badcafe", "vast:7", "n7")
+	require.Error(t, r.up(true))
+	require.Equal(t, "local", r.holder(), "what the other replica says")
+	return r, away
+}
+
+// An offline host can come back, and is then still the session.
+func TestAFailedTakeOverLeavesTheMachineItsDevice(t *testing.T) {
+	r, away := halfTakenOver(t, deadRental{})
+	assert.NotContains(t, r.unplugged, "n7")
+	r.h.sweep(context.Background(), "demo")
+	assert.NotContains(t, r.unplugged, "n7", "nor by a later command")
+	*away = false
+	assert.Equal(t, "vast:7", r.holder())
+}
+
+// Of a machine that is gone nothing is left to lose, and it can still be taken over.
+func TestAFailedTakeOverOfAMachineThatIsGoneCanBeRepeated(t *testing.T) {
+	r, away := halfTakenOver(t, noRentals{})
+	*away = false
+	r.h.rentals = noRentals{}
+	require.Equal(t, "vast:7", r.holder())
+	require.NoError(t, r.up(true))
+	assert.Equal(t, "local", r.holder())
 }

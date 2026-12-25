@@ -135,8 +135,9 @@ func (m *Mover) ended(ctx context.Context, id int64, label string) {
 }
 
 // Sweep does what ended does for machines of the session that are gone without
-// it, as after a kill. One that is still there but dead only loses its device: it
-// was given up when the lease moved on. The one that the lease names is left alone.
+// it, as after a kill. The one that the lease names is left alone, and so is any that
+// is still there, even if it looks dead: replicas can disagree about the lease, and
+// an offline host that comes back without its device could never be reached.
 func (m *Mover) Sweep(ctx context.Context, name string) {
 	if err := m.sweep(ctx, name); err != nil {
 		m.say("WARNING: could not clear up after earlier rented machines of %q: %v", name, err)
@@ -161,15 +162,10 @@ func (m *Mover) sweep(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	machine := func(st starts.Start) int {
-		return slices.IndexFunc(there, func(in vast.Instance) bool { return starts.Rented(in.ID, in.Label)(st) })
-	}
-	return errors.Join(
-		m.Starts.Retire(ctx, name, m.Mesh.DeleteDevice, func(st starts.Start) bool { return earlier(st) && machine(st) < 0 }),
-		m.Starts.Unplug(ctx, name, m.Mesh.DeleteDevice, func(st starts.Start) bool {
-			i := machine(st)
-			return earlier(st) && i >= 0 && there[i].Dead()
-		}))
+	return m.Starts.Retire(ctx, name, m.Mesh.DeleteDevice, func(st starts.Start) bool {
+		return earlier(st) &&
+			!slices.ContainsFunc(there, func(in vast.Instance) bool { return starts.Rented(in.ID, in.Label)(st) })
+	})
 }
 
 // destroyLabelled looks for the machine that a create with an unknown outcome
