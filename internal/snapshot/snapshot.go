@@ -284,6 +284,8 @@ var ErrIndexTooLarge = errors.New("the snapshot's list of files is too large")
 // loadIndex decodes the index as it is read, so that its limits are checked
 // before memory is used for what is beyond them.
 func loadIndex(ctx context.Context, st *store.Store, d crypt.Domain, m Manifest) (Index, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	r, w := io.Pipe()
 	read := make(chan struct{})
 	go func() {
@@ -292,7 +294,8 @@ func loadIndex(ctx context.Context, st *store.Store, d crypt.Domain, m Manifest)
 		_ = w.CloseWithError(st.GetBlob(ctx, d, m.Index, limited)) // always nil
 	}()
 	idx, err := decodeIndex(r)
-	// Ends the reading if the decoder has given up.
+	// Both end the reading if the decoder has given up.
+	cancel()
 	_ = r.Close() // always nil
 	<-read
 	if err != nil {

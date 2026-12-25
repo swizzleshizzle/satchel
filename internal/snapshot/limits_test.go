@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"satchel/internal/backend"
 	"satchel/internal/crypt"
 	"satchel/internal/store"
 )
@@ -129,6 +131,35 @@ func TestCaptureRefusesTooManyFiles(t *testing.T) {
 	_, err := Capture(ctx, st, domain, root, base, nil, nil)
 	assert.ErrorIs(t, err, ErrIndexTooLarge)
 	assert.Zero(t, objects(t, r))
+}
+
+// hanging answers for one object, and for any other once the caller gives up.
+type hanging struct {
+	backend.Backend
+	answers string
+}
+
+func (h hanging) Get(ctx context.Context, name string) ([]byte, error) {
+	if strings.HasPrefix(name, "chunks/") && !strings.HasSuffix(name, h.answers) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return h.Backend.Get(ctx, name)
+}
+
+// Once it is clear that it is no index, the rest is not waited for.
+func TestLatestDoesNotWaitForTheRestOfABadIndex(t *testing.T) {
+	st, r := newStore(t)
+	first, err := st.PutChunk(ctx, domain, []byte(`{"Other":[`))
+	require.NoError(t, err)
+	forge(t, st, []crypt.ID{first, {1}, {2}, {3}})
+	slow := store.New([]backend.Backend{hanging{r, first.String()}}, nil, testPol)
+
+	limited, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, _, err = Latest(limited, slow, domain, "demo")
+	assert.ErrorContains(t, err, "not a list of files")
+	assert.NoError(t, limited.Err(), "it was waited for")
 }
 
 // A list that is too long is found out before hours of uploading, and what is
