@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"slices"
@@ -30,6 +31,30 @@ const (
 
 // Tests use this to change the tree while it is being written.
 var beforeWrite func(p string)
+
+// ErrNoSpace reports files that do not fit on the disk they are restored to.
+var ErrNoSpace = errors.New("not enough disk space")
+
+// diskSpace returns how many bytes can still be written to the disk that an open
+// folder is on, and the size of its blocks. Tests replace it.
+var diskSpace = func(folder int) (free, block int64, err error) {
+	var st unix.Statfs_t
+	if err := unix.Fstatfs(folder, &st); err != nil {
+		return 0, 0, fmt.Errorf("find the free disk space: %w", err)
+	}
+	block = st.Frsize
+	if block <= 0 {
+		block = max(st.Bsize, 1)
+	}
+	// One without a size, such as a tmpfs that has no limit, does not say.
+	if st.Blocks == 0 || st.Bavail > uint64(unlimited/block) {
+		return unlimited, block, nil
+	}
+	return int64(st.Bavail) * block, block, nil
+}
+
+// unlimited leaves room to add to it.
+const unlimited = math.MaxInt64 / 2
 
 // checkEntries refuses an index that could not be restored whatever it were
 // restored onto, or that names anything outside the root. It returns the entries
@@ -100,8 +125,8 @@ func checkEntry(e *Entry) error {
 // Apply makes what is under root match idx: it writes what the index holds and
 // removes what it lists as deleted, leaving alone everything that matches ex and
 // the files in secretFiles.
-// The whole index is checked, against root too, before anything is changed. No
-// symlink under root is ever followed.
+// The whole index is checked, against root and the free space there too, before
+// anything is changed. No symlink under root is ever followed.
 //
 // Each file and link is made beside its destination and renamed into place, so a
 // failure leaves the old one or the new, though a whole restore is not atomic
@@ -148,6 +173,9 @@ func Apply(ctx context.Context, st *store.Store, d crypt.Domain, root string, id
 	kept := slices.Concat(folders, files, links)
 	slices.SortFunc(kept, func(a, b Entry) int { return strings.Compare(a.Path, b.Path) })
 	if err := checkAgainst(t, kept, byPath, ex); err != nil {
+		return err
+	}
+	if err := checkSpace(t, files, removed, ex); err != nil {
 		return err
 	}
 
@@ -249,6 +277,119 @@ func checkAgainst(t tree, kept []Entry, byPath map[string]*Entry, ex envdiff.Exc
 	return nil
 }
 
+// disk is what a restore does to one filesystem, in bytes.
+type disk struct {
+	free, block int64
+	added       int64 // by the files written
+	replaced    int64 // what those take that they replace
+	deleted     int64
+	largest     int64 // file written
+}
+
+// checkSpace refuses, before anything is changed, files that do not fit on the
+// disks they go to. A few chunks can be named any number of times, so a small
+// snapshot can ask for any amount. What is replaced or deleted counts as free,
+// though in a container a file of the image goes on taking its space.
+func checkSpace(t tree, files, removed []Entry, ex envdiff.Excludes) error {
+	disks := map[uint64]*disk{}
+	on := map[string]*disk{} // by folder
+	var diskOf func(folder string) (*disk, error)
+	diskOf = func(folder string) (*disk, error) {
+		if d := on[folder]; d != nil {
+			return d, nil
+		}
+		fd, _, err := t.parent(path.Join(folder, "x"), false)
+		var d *disk
+		switch {
+		case err == nil:
+			d, err = diskAt(fd, disks)
+			closeFD(fd)
+		// It is made in the folder above, in place of what is there.
+		case notThere(err) && folder != "/":
+			d, err = diskOf(path.Dir(folder))
+		}
+		if err != nil {
+			return nil, err
+		}
+		on[folder] = d
+		return d, nil
+	}
+	for _, e := range files {
+		d, err := diskOf(path.Dir(e.Path))
+		if err != nil {
+			return fmt.Errorf("%s: %w", e.Path, err)
+		}
+		size := (e.Size + d.block - 1) / d.block * d.block
+		d.added += size
+		d.largest = max(d.largest, size)
+		there, err := taken(t, e.Path)
+		if err != nil {
+			return fmt.Errorf("%s: %w", e.Path, err)
+		}
+		d.replaced += there
+	}
+	for _, e := range removed {
+		if ex.Match(e.Path) {
+			continue // a file stays
+		}
+		there, err := taken(t, e.Path)
+		if err != nil {
+			return fmt.Errorf("%s: %w", e.Path, err)
+		}
+		if there == 0 {
+			continue
+		}
+		d, err := diskOf(path.Dir(e.Path))
+		if err != nil {
+			return fmt.Errorf("%s: %w", e.Path, err)
+		}
+		d.deleted += there
+	}
+	for _, d := range disks {
+		// A file is there twice until the new one takes the name.
+		need, free := max(d.added-d.replaced, d.largest), d.free+d.deleted
+		if need > free {
+			return fmt.Errorf("%w: the files need %d bytes more, and %d are free", ErrNoSpace, need, free)
+		}
+	}
+	return nil
+}
+
+func diskAt(folder int, disks map[uint64]*disk) (*disk, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(folder, &st); err != nil {
+		return nil, err
+	}
+	d := disks[uint64(st.Dev)]
+	if d == nil {
+		free, block, err := diskSpace(folder)
+		if err != nil {
+			return nil, err
+		}
+		d = &disk{free: free, block: block}
+		disks[uint64(st.Dev)] = d
+	}
+	return d, nil
+}
+
+// taken is the space that removing the file at p gives back.
+func taken(t tree, p string) (int64, error) {
+	st, found, err := find(t, p)
+	if notThere(err) {
+		return 0, nil
+	}
+	if err != nil || !found || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink > 1 {
+		return 0, err
+	}
+	return st.Blocks * 512, nil // whatever the size of the disk's own blocks
+}
+
+// notThere reports that a path leads through something that is gone or is no
+// folder. A link in the way is not followed.
+func notThere(err error) bool {
+	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP)
+}
+
 // find describes what is at p, if anything. The folders above p must be there.
 func find(t tree, p string) (unix.Stat_t, bool, error) {
 	dir, name, err := t.parent(p, false)
@@ -302,9 +443,7 @@ func checkEmptied(t tree, p string, byPath map[string]*Entry, ex envdiff.Exclude
 // since it may hold excluded files. So does a file that ex names only as a file.
 func removeDeleted(t tree, p string, ex envdiff.Excludes) error {
 	dir, name, err := t.parent(p, false)
-	// Below something that is gone, or is no folder, there is nothing: a link in
-	// the way is not followed.
-	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
+	if notThere(err) {
 		return nil
 	}
 	if err != nil {
