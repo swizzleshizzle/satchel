@@ -49,6 +49,9 @@ func runCheck(ctx context.Context, out, errOut io.Writer, st *store.Store, d cry
 	if err := session.ValidName(name); err != nil {
 		return err
 	}
+	// Last, below the result, and from before the first read, which repairs too.
+	before := st.Repaired()
+	defer func() { printRepaired(out, st.Repaired()-before) }()
 	m, idx, err := snapshot.Latest(ctx, st, d, name)
 	indexErr := err
 	if errors.Is(err, store.ErrCorrupt) {
@@ -122,6 +125,17 @@ func saveRecord(ctx context.Context, out io.Writer, st *store.Store, d crypt.Dom
 		return fmt.Errorf("could not save the result, so `satchel ls` may still show an older result: %w", err)
 	}
 	return nil
+}
+
+// printRepaired says that copies had to be repaired: what a replica has lost once
+// it may lose again.
+func printRepaired(w io.Writer, n int64) {
+	switch {
+	case n == 1:
+		fmt.Fprintln(w, "Repaired 1 copy that was missing or damaged.")
+	case n > 1:
+		fmt.Fprintf(w, "Repaired %d copies that were missing or damaged.\n", n)
+	}
 }
 
 // printFull says what each full replica still lacks, and how to make room.

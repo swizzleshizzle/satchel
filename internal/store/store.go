@@ -114,6 +114,8 @@ type Store struct {
 	// another.
 	slots chan struct{}
 
+	repaired atomic.Int64 // see Repaired
+
 	// uploading holds the chunks being stored now, each with a channel that is
 	// closed once that attempt is over, however it went.
 	mu        sync.Mutex
@@ -397,7 +399,9 @@ func (s *Store) readValid(ctx context.Context, name string, repair bool, valid f
 			for _, b := range bad {
 				// The caller has its data, so a repair that fails or does not fit
 				// is left for Check to report.
-				_ = s.write(ctx, name, sealed, b)
+				if s.write(ctx, name, sealed, b) == nil {
+					s.repaired.Add(1)
+				}
 			}
 			return nil
 		default:
@@ -413,6 +417,10 @@ func (s *Store) readValid(ctx context.Context, name string, repair bool, valid f
 	}
 	return backend.ErrNotFound
 }
+
+// Repaired is how many missing or invalid copies this Store has rewritten, those
+// that a mere read came across included.
+func (s *Store) Repaired() int64 { return s.repaired.Load() }
 
 // GetChunk returns the chunk's verified plaintext.
 func (s *Store) GetChunk(ctx context.Context, d crypt.Domain, id crypt.ID) ([]byte, error) {
@@ -754,6 +762,7 @@ func (s *Store) CheckSealed(ctx context.Context, d crypt.Domain, name string) (S
 		switch err := s.write(ctx, name, good, r); {
 		case err == nil:
 			found.Valid++
+			s.repaired.Add(1)
 		case errors.Is(err, ErrStorageLimit):
 			found.Full = append(found.Full, r.Name())
 		default:
@@ -938,6 +947,7 @@ func (c *checker) repair(ctx context.Context, id crypt.ID, good []byte, bad []ba
 		switch err := c.store.write(ctx, chunkName(id), good, r); {
 		case err == nil:
 			c.health.Repaired++
+			c.store.repaired.Add(1)
 		case errors.Is(err, ErrStorageLimit):
 			c.full[r.Name()] = true
 			c.found.full(r.Name())

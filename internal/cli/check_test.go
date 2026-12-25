@@ -62,12 +62,39 @@ func TestCheckRepairsAChunkMissingOnOneReplica(t *testing.T) {
 	out, errOut, err := check(t, f, "demo")
 	require.NoError(t, err)
 	assert.Empty(t, errOut)
-	assert.Equal(t, "demo: 2 copies · survives loss of any 1 backend(s) · verified just now\n", out)
+	assert.Equal(t, "demo: 2 copies · survives loss of any 1 backend(s) · verified just now\n"+
+		"Repaired 1 copy that was missing or damaged.\n", out)
 	assert.FileExists(t, chunkFile(f.remote, id))
 	record := saved(t, f, "demo")
 	assert.Equal(t, 1, record.Repaired)
 	// The index is verified too, and each chunk once.
 	assert.Equal(t, len(m.Index)+2, record.Chunks)
+}
+
+// Reading the snapshot already repairs the replica that is read first. Its owner
+// has to hear of that too: it may be a disk that is failing.
+func TestCheckSaysHowManyCopiesItRepaired(t *testing.T) {
+	f := newFixture(t, nil)
+	m := f.save(t, "demo", time.Now(), map[string]string{"/a": "one", "/b": "two"})
+	require.Len(t, m.Index, 1)
+	id := fileChunk(t, f, "demo", "/a").Chunks[0]
+	require.NoError(t, os.WriteFile(chunkFile(f.home, id), []byte("junk"), 0o600))
+	require.NoError(t, os.Remove(manifestFile(f.home, m)))
+	remove(t, m.Index[0], f.home)
+
+	out, _, err := check(t, f, "demo")
+	require.NoError(t, err)
+	assert.True(t, strings.HasSuffix(out, "verified just now\nRepaired 3 copies that were missing or damaged.\n"), out)
+	out, _, err = check(t, f, "demo")
+	require.NoError(t, err)
+	assert.NotContains(t, out, "Repaired")
+
+	// Also when something else is lost.
+	remove(t, id, f.home, f.remote)
+	remove(t, fileChunk(t, f, "demo", "/b").Chunks[0], f.remote)
+	out, _, err = check(t, f, "demo")
+	require.ErrorContains(t, err, "are lost")
+	assert.True(t, strings.HasSuffix(out, "\nRepaired 1 copy that was missing or damaged.\n"), out)
 }
 
 func TestCheckNamesTheFilesThatAreLost(t *testing.T) {
@@ -163,7 +190,8 @@ func TestCheckRestoresAMissingManifest(t *testing.T) {
 	out, errOut, err := check(t, f, "demo")
 	require.NoError(t, err)
 	assert.Empty(t, errOut)
-	assert.Equal(t, "demo: 2 copies · survives loss of any 1 backend(s) · verified just now\n", out)
+	assert.Equal(t, "demo: 2 copies · survives loss of any 1 backend(s) · verified just now\n"+
+		"Repaired 1 copy that was missing or damaged.\n", out)
 	assert.FileExists(t, manifestFile(f.remote, m))
 }
 
