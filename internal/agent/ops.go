@@ -300,7 +300,8 @@ func (s *Server) save(ctx context.Context, c *configuration) error {
 		}
 		parent = id
 	}
-	idx, err := snapshot.Capture(ctx, c.store, c.Domain, s.Root, base, envdiff.DefaultExcludes(), c.SecretFiles)
+	ex := append(envdiff.DefaultExcludes(), s.variableFiles()...)
+	idx, err := snapshot.Capture(ctx, c.store, c.Domain, s.Root, base, ex, c.SecretFiles)
 	if err != nil {
 		return err
 	}
