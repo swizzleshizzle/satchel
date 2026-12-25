@@ -184,46 +184,76 @@ func Save(ctx context.Context, st *store.Store, d crypt.Domain, m Manifest, idx 
 // Latest returns the session's newest snapshot, or ErrNoSnapshot. If the newest
 // cannot be read it fails: going back to an older one would silently lose work.
 func Latest(ctx context.Context, st *store.Store, d crypt.Domain, session string) (Manifest, Index, error) {
+	m, err := LatestManifest(ctx, st, d, session)
+	if err != nil {
+		return Manifest{}, Index{}, err
+	}
+	idx, err := loadIndex(ctx, st, d, m)
+	if err != nil {
+		return Manifest{}, Index{}, fmt.Errorf("read snapshot %s of %q: %w", m.ID, session, err)
+	}
+	return m, idx, nil
+}
+
+// LatestManifest is Latest without reading the index, for a caller that wants to
+// look at an index too damaged to read.
+func LatestManifest(ctx context.Context, st *store.Store, d crypt.Domain, session string) (Manifest, error) {
+	id, err := latestID(ctx, st, session)
+	if err != nil {
+		return Manifest{}, err
+	}
+	var m Manifest
+	err = st.GetSealed(ctx, d, "snapshots/"+session+"/"+id, &m)
+	if err == nil && (m.ID != id || m.Session != session) {
+		err = fmt.Errorf("its manifest is that of snapshot %q of session %q", m.ID, m.Session)
+	}
+	if err != nil {
+		return Manifest{}, fmt.Errorf("read snapshot %s of %q: %w", id, session, err)
+	}
+	return m, nil
+}
+
+// LatestTime returns when the session's newest snapshot was taken, or
+// ErrNoSnapshot. It reads only the names, so it says nothing about whether the
+// snapshot can be read.
+func LatestTime(ctx context.Context, st *store.Store, session string) (time.Time, error) {
+	id, err := latestID(ctx, st, session)
+	if err != nil {
+		return time.Time{}, err
+	}
+	at, _ := idTime(id) // latestID returns only IDs
+	return at, nil
+}
+
+func latestID(ctx context.Context, st *store.Store, session string) (string, error) {
 	prefix, err := snapshotPrefix(session)
 	if err != nil {
-		return Manifest{}, Index{}, fmt.Errorf("find latest snapshot: %w", err)
+		return "", fmt.Errorf("find latest snapshot: %w", err)
 	}
 	names, err := st.List(ctx, prefix)
 	if err != nil {
-		return Manifest{}, Index{}, fmt.Errorf("find latest snapshot of %q: %w", session, err)
+		return "", fmt.Errorf("find latest snapshot of %q: %w", session, err)
 	}
 	// Sorted, and so are IDs by age.
 	for i := len(names) - 1; i >= 0; i-- {
 		id := strings.TrimPrefix(names[i], prefix)
-		if _, ok := idTime(id); !ok {
-			continue
+		if _, ok := idTime(id); ok {
+			return id, nil
 		}
-		m, idx, err := load(ctx, st, d, prefix+id)
-		if err == nil && (m.ID != id || m.Session != session) {
-			err = fmt.Errorf("its manifest is that of snapshot %q of session %q", m.ID, m.Session)
-		}
-		if err != nil {
-			return Manifest{}, Index{}, fmt.Errorf("read snapshot %s of %q: %w", id, session, err)
-		}
-		return m, idx, nil
 	}
-	return Manifest{}, Index{}, fmt.Errorf("session %q: %w", session, ErrNoSnapshot)
+	return "", fmt.Errorf("session %q: %w", session, ErrNoSnapshot)
 }
 
-func load(ctx context.Context, st *store.Store, d crypt.Domain, name string) (Manifest, Index, error) {
-	var m Manifest
-	if err := st.GetSealed(ctx, d, name, &m); err != nil {
-		return Manifest{}, Index{}, err
-	}
+func loadIndex(ctx context.Context, st *store.Store, d crypt.Domain, m Manifest) (Index, error) {
 	var data bytes.Buffer
 	if err := st.GetBlob(ctx, d, m.Index, &data); err != nil {
-		return Manifest{}, Index{}, fmt.Errorf("index: %w", err)
+		return Index{}, fmt.Errorf("index: %w", err)
 	}
 	var idx Index
 	if err := json.Unmarshal(data.Bytes(), &idx); err != nil {
-		return Manifest{}, Index{}, fmt.Errorf("decode index: %w", err)
+		return Index{}, fmt.Errorf("decode index: %w", err)
 	}
-	return m, idx, nil
+	return idx, nil
 }
 
 // errChanged marks an attempt during which a path vanished or changed type.

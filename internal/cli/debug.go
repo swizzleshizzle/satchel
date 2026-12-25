@@ -1,0 +1,66 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/spf13/cobra"
+
+	"satchel/internal/crypt"
+	"satchel/internal/snapshot"
+	"satchel/internal/store"
+)
+
+func newDebugCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "debug",
+		Short: "Look inside stored data",
+	}
+	cmd.AddCommand(&cobra.Command{
+		Use:   "index <name>",
+		Short: "Print every path in a session's latest snapshot",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := loadEnv()
+			var d crypt.Domain
+			if err == nil {
+				d, err = e.domain(args[0])
+			}
+			if err == nil {
+				err = runDebugIndex(cmd.Context(), cmd.OutOrStdout(), e.store, d, args[0])
+			}
+			if err != nil {
+				return fmt.Errorf("debug index: %w", err)
+			}
+			return nil
+		},
+	})
+	return cmd
+}
+
+func runDebugIndex(ctx context.Context, out io.Writer, st *store.Store, d crypt.Domain, name string) error {
+	_, idx, err := snapshot.Latest(ctx, st, d, name)
+	if err != nil {
+		return err
+	}
+	for _, e := range idx.Entries {
+		if _, err := fmt.Fprintln(out, printablePath(e.Path)); err != nil {
+			return fmt.Errorf("print the index: %w", err)
+		}
+	}
+	return nil
+}
+
+// printablePath quotes a path that would not be one plain line on a terminal.
+// File names are whatever the session's programs made them.
+func printablePath(p string) string {
+	if !utf8.ValidString(p) || strings.ContainsFunc(p, func(r rune) bool { return !unicode.IsPrint(r) }) {
+		return strconv.Quote(p)
+	}
+	return p
+}

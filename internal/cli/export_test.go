@@ -7,3 +7,10 @@ func FailSave(err error) (restore func()) {
 	saveConfig = func(string, config.Config) error { return err }
 	return func() { saveConfig = config.Save }
 }
+
+var (
+	RunList       = runList
+	RunCheck      = runCheck
+	RunDebugIndex = runDebugIndex
+	PrintStorage  = printStorage
+)

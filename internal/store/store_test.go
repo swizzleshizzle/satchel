@@ -485,7 +485,7 @@ func TestCheckCounts(t *testing.T) {
 
 	got, err := s.Check(ctx, domain, []crypt.ID{a, b, a})
 	require.NoError(t, err)
-	assert.Equal(t, Health{Replicas: 2, Chunks: 2, FullyReplicated: 2, Repaired: 1}, got)
+	assert.Equal(t, Health{Replicas: 2, Chunks: 2, FullyReplicated: 2, Repaired: 1, MinCopies: 2}, got)
 	assert.Equal(t, stored(t, home), stored(t, cloud))
 
 	// One copy invalid, one missing, one chunk lost altogether.
@@ -494,7 +494,7 @@ func TestCheckCounts(t *testing.T) {
 	raw(t, home, chunkName(lost), []byte("garbage"))
 	got, err = s.Check(ctx, domain, []crypt.ID{a, b, lost})
 	require.NoError(t, err)
-	assert.Equal(t, Health{Replicas: 2, Chunks: 3, FullyReplicated: 2, Missing: 1, Corrupt: 1, Repaired: 1}, got)
+	assert.Equal(t, Health{Replicas: 2, Chunks: 3, FullyReplicated: 2, Missing: 1, Corrupt: 1, Repaired: 1, Lost: 1}, got)
 }
 
 func TestCheckCountsRefusedRepairs(t *testing.T) {
@@ -503,7 +503,7 @@ func TestCheckCountsRefusedRepairs(t *testing.T) {
 	require.NoError(t, err)
 	got, err := s.Check(ctx, domain, []crypt.ID{id})
 	require.NoError(t, err)
-	assert.Equal(t, Health{Replicas: 2, Chunks: 1, Missing: 1}, got)
+	assert.Equal(t, Health{Replicas: 2, Chunks: 1, Missing: 1, MinCopies: 1}, got)
 	assert.Empty(t, stored(t, cloud))
 }
 
@@ -518,9 +518,40 @@ func TestCheckStopsRepairingAFullReplica(t *testing.T) {
 	}
 	got, err := s.Check(ctx, domain, ids)
 	require.NoError(t, err)
-	assert.Equal(t, Health{Replicas: 2, Chunks: 3, Missing: 3}, got)
+	assert.Equal(t, Health{Replicas: 2, Chunks: 3, Missing: 3, MinCopies: 1}, got)
 	_, usages := cloud.calls()
 	assert.Equal(t, 1, usages, "each refusal costs a billed listing")
+}
+
+// With three replicas, neither the copy counts nor FullyReplicated says how close
+// the worst chunk is to being lost.
+func TestCheckDetailNamesTheWeakestAndTheLost(t *testing.T) {
+	home, cloud, third := newFake(t, "home"), newFake(t, "cloud"), newFake(t, "third")
+	s := New([]backend.Backend{home, cloud, third}, map[string]int64{"cloud": 0, "third": 0}, testPol)
+	only := New([]backend.Backend{home}, nil, testPol)
+	weak, err := only.PutChunk(ctx, domain, []byte("on one replica"))
+	require.NoError(t, err)
+	lost := crypt.ID{5}
+	raw(t, home, chunkName(lost), []byte("garbage"))
+
+	health, found, err := s.CheckDetail(ctx, domain, []crypt.ID{weak, lost, lost})
+	require.NoError(t, err)
+	assert.Equal(t, Health{Replicas: 3, Chunks: 2, Missing: 4, Corrupt: 1, MinCopies: 0, Lost: 1}, health)
+	// A lost chunk is not something one replica lacks and another could give.
+	assert.Equal(t, Findings{Lost: []crypt.ID{lost}, Short: map[string]int{"cloud": 1, "third": 1}, Full: []string{"cloud", "third"}}, found)
+
+	health, _, err = s.CheckDetail(ctx, domain, []crypt.ID{weak})
+	require.NoError(t, err)
+	assert.Equal(t, 1, health.MinCopies)
+}
+
+// A record must never claim to survive the loss of -1 backends.
+func TestCheckOfNothing(t *testing.T) {
+	s, _, _ := pair(t, -1)
+	health, found, err := s.CheckDetail(ctx, domain, nil)
+	require.NoError(t, err)
+	assert.Equal(t, Health{Replicas: 2, MinCopies: 2}, health)
+	assert.Zero(t, found)
 }
 
 func TestCheckFailsIfReplicaDoesNotAnswer(t *testing.T) {

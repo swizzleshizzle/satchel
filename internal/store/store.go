@@ -645,19 +645,36 @@ func (s *Store) PutBin(ctx context.Context, replica, name string, data []byte) e
 	return fmt.Errorf("write %q: no replica %q", name, replica)
 }
 
-// Health is what Check found. Chunks and FullyReplicated count distinct chunks;
-// Missing, Corrupt and Repaired count copies.
+// Health is what Check found. Chunks, FullyReplicated and Lost count distinct
+// chunks; Missing, Corrupt and Repaired count copies. MinCopies is the fewest
+// valid copies of any chunk after repairs, and Lost the chunks with none.
 type Health struct {
 	Replicas, Chunks, FullyReplicated, Missing, Corrupt, Repaired int
+	MinCopies, Lost                                               int
 }
 
-// Check verifies every copy of the chunks on every replica and rewrites the bad
-// ones from a good one. Once a replica refuses a repair for lack of room, its
-// other bad copies are left, and counted as bad, without trying. Check fails,
-// with no counts, if a replica does not answer or a repair fails for any other
-// reason.
+// Findings says which chunks and replicas are behind the counts of a Health. It
+// is apart from it because a Health is kept as a record, and these are not.
+type Findings struct {
+	Lost  []crypt.ID     // the chunks with no valid copy
+	Short map[string]int // by replica: the chunks it still lacks that another holds
+	Full  []string       // the replicas that refused a repair for lack of room
+}
+
+// Check is CheckDetail without the findings.
 func (s *Store) Check(ctx context.Context, d crypt.Domain, ids []crypt.ID) (Health, error) {
-	health := Health{Replicas: len(s.replicas)}
+	health, _, err := s.CheckDetail(ctx, d, ids)
+	return health, err
+}
+
+// CheckDetail verifies every copy of the chunks on every replica and rewrites
+// the bad ones from a good one. Once a replica refuses a repair for lack of
+// room, its other bad copies are left, and counted as bad, without trying. It
+// fails, with no results, if a replica does not answer or a repair fails for any
+// other reason.
+func (s *Store) CheckDetail(ctx context.Context, d crypt.Domain, ids []crypt.ID) (Health, Findings, error) {
+	health := Health{Replicas: len(s.replicas), MinCopies: len(s.replicas)}
+	var found Findings
 	seen := map[crypt.ID]bool{}
 	full := map[string]bool{} // replicas that have refused a repair
 	for _, id := range ids {
@@ -677,7 +694,7 @@ func (s *Store) Check(ctx context.Context, d crypt.Domain, ids []crypt.ID) (Heal
 				continue
 			}
 			if err != nil {
-				return Health{}, fmt.Errorf("check chunk %s: %w", id, err)
+				return Health{}, Findings{}, fmt.Errorf("check chunk %s: %w", id, err)
 			}
 			if _, ok := openChunk(d, id, sealed); ok {
 				good = sealed
@@ -690,8 +707,13 @@ func (s *Store) Check(ctx context.Context, d crypt.Domain, ids []crypt.ID) (Heal
 		repair := func(bad []backend.Backend) (left int, err error) {
 			for _, r := range bad {
 				// Every further refusal would cost a billed listing.
-				if good == nil || full[r.Name()] {
+				if good == nil {
 					left++
+					continue
+				}
+				if full[r.Name()] {
+					left++
+					found.short(r.Name())
 					continue
 				}
 				switch err := s.write(ctx, name, good, r); {
@@ -699,6 +721,8 @@ func (s *Store) Check(ctx context.Context, d crypt.Domain, ids []crypt.ID) (Heal
 					health.Repaired++
 				case errors.Is(err, ErrStorageLimit):
 					full[r.Name()] = true
+					found.Full = append(found.Full, r.Name())
+					found.short(r.Name())
 					left++
 				default:
 					return 0, fmt.Errorf("repair chunk %s: %w", id, err)
@@ -708,17 +732,30 @@ func (s *Store) Check(ctx context.Context, d crypt.Domain, ids []crypt.ID) (Heal
 		}
 		stillMissing, err := repair(missing)
 		if err != nil {
-			return Health{}, err
+			return Health{}, Findings{}, err
 		}
 		stillCorrupt, err := repair(corrupt)
 		if err != nil {
-			return Health{}, err
+			return Health{}, Findings{}, err
 		}
 		health.Missing += stillMissing
 		health.Corrupt += stillCorrupt
 		if stillMissing+stillCorrupt == 0 {
 			health.FullyReplicated++
 		}
+		copies := len(s.replicas) - stillMissing - stillCorrupt
+		health.MinCopies = min(health.MinCopies, copies)
+		if copies == 0 {
+			health.Lost++
+			found.Lost = append(found.Lost, id)
+		}
 	}
-	return health, nil
+	return health, found, nil
+}
+
+func (f *Findings) short(replica string) {
+	if f.Short == nil {
+		f.Short = map[string]int{}
+	}
+	f.Short[replica]++
 }
