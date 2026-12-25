@@ -229,6 +229,7 @@ func (e unfinishedRestore) Error() string {
 // was stopped during its first start means recording the whole base image.
 func (h home) rekey(ctx context.Context, container string) error {
 	start := time.Now()
+	var refused time.Time // when the agent first turned a key down
 	var key string
 	for {
 		// A key that may have been delivered cannot be used again.
@@ -242,14 +243,18 @@ func (h home) rekey(ctx context.Context, container string) error {
 		if err == nil {
 			return nil
 		}
-		wait := h.scanFor
+		since, wait := start, h.scanFor
 		if !errors.Is(err, runtime.ErrNoSocket) {
-			key, wait = "", h.retryFor
+			key = ""
+			if refused.IsZero() {
+				refused = time.Now()
+			}
+			since, wait = refused, h.retryFor
 		}
 		if state, stateErr := h.containers.State(ctx, container); stateErr == nil && gone(state.Status) {
 			return errors.Join(err, h.exitedError(ctx, container))
 		}
-		if time.Since(start) > wait {
+		if time.Since(since) > wait {
 			return err
 		}
 		select {

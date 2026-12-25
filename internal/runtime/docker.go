@@ -135,7 +135,11 @@ func Exec(bin, host string) ExecFunc {
 			cmd.Stderr = &out
 		}
 		if err := cmd.Run(); err != nil {
-			return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+			said := &stderr
+			if c.Combined {
+				said = &out
+			}
+			return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(said.String()))
 		}
 		return out.Bytes(), nil
 	}

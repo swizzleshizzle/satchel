@@ -53,17 +53,18 @@ type rig struct {
 	events      []string
 	listErr     error
 
-	state    runtime.State
-	specs    []runtime.ContainerSpec
-	fail     map[string]error // by event
-	rekeys   int              // how many Rekeys fail first
-	rekeyErr error            // how they fail
-	keys     []string
-	settings []agent.Settings
-	status   agent.Status // what a wait ends with
-	now      agent.Status // what the agent says when just asked
-	jobs     []job.Spec
-	forgot   []string
+	state     runtime.State
+	specs     []runtime.ContainerSpec
+	fail      map[string]error // by event
+	rekeys    int              // how many Rekeys fail first
+	rekeyErr  error            // how they fail
+	rekeyErrs []error          // or how each does, in turn
+	keys      []string
+	settings  []agent.Settings
+	status    agent.Status // what a wait ends with
+	now       agent.Status // what the agent says when just asked
+	jobs      []job.Spec
+	forgot    []string
 }
 
 func newRig(t *testing.T) *rig {
@@ -136,6 +137,9 @@ func (r *rig) ReadFile(context.Context, string, string) ([]byte, bool, error) { 
 func (r *rig) Rekey(_ context.Context, _, key string) error {
 	r.keys = append(r.keys, key)
 	r.events = append(r.events, "rekey")
+	if len(r.keys) <= len(r.rekeyErrs) {
+		return r.rekeyErrs[len(r.keys)-1]
+	}
 	if len(r.keys) <= r.rekeys {
 		return cmp.Or(r.rekeyErr, errors.New("not joined"))
 	}
@@ -263,6 +267,7 @@ func TestNewRefuses(t *testing.T) {
 			assert.NotContains(t, r.events, "run")
 			assert.NotContains(t, r.events, "remove")
 			assert.NotContains(t, r.events, "mint")
+			assert.Empty(t, r.forgot, "a node that may be live elsewhere")
 		})
 	}
 	assert.Error(t, runNew(context.Background(), newRig(t).h, "Bad Name", ""))
@@ -649,6 +654,16 @@ func TestUpWaitsForASocketThatIsNotThereYet(t *testing.T) {
 	require.NoError(t, r.up(false))
 	assert.Len(t, r.keys, 21)
 	assert.Equal(t, 1, strings.Count(strings.Join(r.events, ","), "mint"), "an undelivered key is still good")
+}
+
+// The time an agent may refuse keys does not include the time it did not listen.
+func TestUpRetriesARefusalAfterALongScan(t *testing.T) {
+	r := stopped(t)
+	r.h.retryEvery, r.h.retryFor = 20*time.Millisecond, 200*time.Millisecond
+	r.rekeyErrs = slices.Repeat([]error{runtime.ErrNoSocket}, 15) // longer than retryFor
+	r.rekeyErrs = append(r.rekeyErrs, errors.New("join failed"))
+	require.NoError(t, r.up(false))
+	assert.Len(t, r.keys, 17)
 }
 
 // diesAtOnce is a rig whose container exits as soon as it is started.

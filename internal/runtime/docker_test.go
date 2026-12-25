@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"satchel/internal/agent"
 )
 
 var ctx = context.Background()
@@ -167,10 +170,34 @@ func TestCheckMountsReportsEmptyMount(t *testing.T) {
 	assert.NotErrorIs(t, err, ErrMountsBroken)
 }
 
+// What Rekey looks for is what the client in the container really says.
+func TestRekeyKnowsTheRealMessage(t *testing.T) {
+	assert.Equal(t, agent.DefaultSocket, agentSocket)
+	// A socket's path has to be short, which a test's temporary folder is not.
+	dir, err := os.MkdirTemp("", "sa")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	// Left by an agent that ran before: nothing listens on it.
+	stale := filepath.Join(dir, "stale")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: stale, Net: "unix"})
+	require.NoError(t, err)
+	ln.SetUnlinkOnClose(false)
+	require.NoError(t, ln.Close())
+
+	for _, socket := range []string{filepath.Join(dir, "missing"), stale} {
+		real := agent.Rekey(ctx, socket, testKey)
+		require.Error(t, real)
+		said := strings.ReplaceAll(real.Error(), socket, agentSocket)
+		r := &recorder{err: errors.New("exit status 1: satchel: " + said)}
+		assert.ErrorIs(t, NewDocker(r.exec).Rekey(ctx, "satchel-demo", testKey), ErrNoSocket, said)
+	}
+}
+
 // The real exec, against a script that stands in for docker.
 func TestExec(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "docker")
 	script := "#!/bin/sh\nif [ \"$1\" = fail ]; then echo boom >&2; exit 3; fi\n" +
+		"if [ \"$1\" = bothfail ]; then echo why >&2; exit 4; fi\n" +
 		"if [ \"$1\" = both ]; then echo out; echo err >&2; exit 0; fi\n" +
 		"echo \"$*|$DOCKER_HOST|${DOCKER_CONTEXT-unset}|$TS_AUTHKEY|$(cat)\"\n"
 	require.NoError(t, os.WriteFile(bin, []byte(script), 0o700))
@@ -185,6 +212,9 @@ func TestExec(t *testing.T) {
 	out, err = run(ctx, Command{Args: []string{"both"}, Combined: true})
 	require.NoError(t, err)
 	assert.Equal(t, "out\nerr\n", string(out))
+
+	_, err = run(ctx, Command{Args: []string{"bothfail"}, Combined: true})
+	assert.ErrorContains(t, err, "why")
 
 	_, err = run(ctx, Command{Args: []string{"fail"}})
 	require.Error(t, err)
