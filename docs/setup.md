@@ -108,13 +108,24 @@ Other settings you may want to change:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `base_image` | `pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime` | what new sessions start from |
+| `base_image` | `pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime` | what new sessions start from. Use a fixed version tag or an `@sha256:` digest, see [below](#a-fixed-image) |
 | `memory_gb` | 8 | memory limit of a session on the home machine |
 | `shm_gb` | 2 | shared memory of a session on the home machine |
 | `disk_gb` | 100 | disk to rent on Vast |
 | `forward_ports` | `[8888, 6006]` | ports of a session you can reach (Jupyter, TensorBoard) |
-| `secret_files` | Claude Code's login | secrets, by full path, that never enter a snapshot. A move sends them separately; a rented machine keeps them in memory only. List files, not folders. Copies beside such a file, such as `<file>~`, `<file>.tmp`, `<file>.bak`, `<file>.old` and `<file>.orig`, are left out too. If you set this, repeat Claude Code's login (`/root/.claude/.credentials.json`) to keep it in the list |
-| `limit_gb` (per replica) | 9 for `s3`, none for `local` | storage cap, see the [README](../README.md#how-your-data-is-kept) |
+| `secret_files` | Claude Code's login | secrets, by full path, that never enter a snapshot. Up to 16 files of at most 1 MiB; list files, not folders. If you set this, repeat Claude Code's login (`/root/.claude/.credentials.json`) to keep it in the list. See [below](#secret-files) |
+| `limit_gb` (per replica) | 9 for `s3`, none for `local` | storage cap, see the [README](../README.md#how-your-data-is-kept). It is for one bucket, but R2's free 10 GB are for your whole Cloudflare account: with several buckets, keep the sum of their limits at 9 or below. `satchel ls` warns if it is more |
+
+### A fixed image
+
+A snapshot holds only what differs from the image, so home and the rented machine have to start from the very same one. A tag such as `latest` can mean another image tomorrow. For `base_image` and `--image`, use a tag that names one version, as the default does, or a digest (`name@sha256:...`), which can never change.
+
+### Secret files
+
+- A move sends secret files separately. satchel writes them on a rented machine in memory only. A file that you, or a program, create or replace there is on that machine's disk like any other.
+- A move home fetches the listed files from the rented machine, also ones made or changed there. If you deleted one there, the copy kept at home comes back, and satchel says so. If you deleted one at home, it isn't sent any more.
+- The home machine keeps the copies from the last move in `~/.satchel/secrets/<session>/files.json`, readable only by you. The contents are in base64.
+- Common copies beside such a file are left out of snapshots too: `<file>~`, `.tmp`, `.bak`, `.old`, `.orig`, `.new`, `.prev`, numbered ones such as `<file>.1`, and vim's swap files. **Copies with any other name are saved**, encrypted, with the rest of your work.
 
 ## 5. The client PC
 
@@ -139,6 +150,8 @@ Other settings you may want to change:
 
 ## 6. Your first session
 
+Type these on the client PC, where `satchel` is the function or alias from step 5. The PC has to be connected to your tailnet, signed in with one of the accounts you gave to `--login`.
+
 ```bash
 satchel new demo
 ssh root@satchel-demo
@@ -152,7 +165,10 @@ To copy files in and out, use `scp` or `sftp`:
 
 ```bash
 scp -r examples/finetune root@satchel-demo:/work/
+ssh root@satchel-demo pip install -r /work/finetune/requirements.txt
 ```
+
+Run this on the PC too, in a copy of this repository. The second line installs what the example needs.
 
 This needs `scp` from OpenSSH 9.0 or newer (`ssh -V` shows the version). An older one needs an `scp` program in the session too, which the default image doesn't seem to have: use `sftp`, or run `apt-get update && apt-get install -y openssh-client` in the session.
 
@@ -182,7 +198,9 @@ satchel check demo                                                    # verify e
 satchel ls                                                            # sessions, where they run, storage used
 ```
 
-A job runs in `/work` (change with `--dir`) and has 10 minutes to exit when stopped (`--stop-timeout`). It is started directly, not through a shell: use `bash -c '...'` for pipes. It does not see variables you `export` in an SSH shell.
+A job runs in `/work` (change with `--dir`) and has 10 minutes to exit when stopped (`--stop-timeout`). It is started directly, not through a shell. **For pipes, `&&` or variables, put the commands in a script** in the session and run that: `satchel run demo -- bash /work/job.sh`. Don't write `bash -c '...'` on the client PC: `satchel` runs there through `ssh home`, which loses the quotes, so the wrong command would start. The job does not see variables you `export` in an SSH shell.
+
+`run`, `stop` and `snapshot` refuse while a move or another command for the same session is running. Try again when it's done.
 
 [The example](../examples/finetune/README.md) shows what a training script has to do to survive a move.
 
@@ -202,7 +220,7 @@ A move to Vast needs a running session, an `s3` replica with at least 1 GB free 
 | `--max-price` | `--to vast` | most to pay per hour |
 | `--min-cuda` | `--to vast` | oldest CUDA version the host's driver may have |
 | `--disk` | `--to vast` | disk to rent in GB |
-| `--image` | `--to local` | the image the session was made from, if it is not `base_image` |
+| `--image` | `--to local` | the image the session was made from, if it is not `base_image`; a [fixed one](#a-fixed-image) |
 
 ## When a move goes wrong
 
@@ -221,15 +239,33 @@ A move that fails by itself rolls back the same way. If it could not finish the 
 
 If `satchel ls` shows `vast:<id>` as the holder, the session lives on that machine: `satchel move demo --to local` brings it back. If a command refuses because of a leftover container, its message says what to do.
 
-**`satchel up demo --take-over`** is for a rented machine that is gone. satchel asks Vast first, and refuses while the machine still exists and can run. It starts the last snapshot here, and **you lose the work done since that snapshot**. You also have to log in to Claude Code again.
+**`satchel up demo --take-over`** is for a rented machine that is gone. satchel asks Vast first, and refuses while the machine still exists and can run. It starts the last snapshot here, and **you lose the work done since that snapshot**. Every file in `secret_files` is missing too, Claude Code's login among them: log in again, or take the contents from the [kept copies](#secret-files) before your next move replaces them.
+
+**If the rented machine runs but satchel can't reach the session on it**, first try again in a while. If it stays that way, end the machine yourself, or it goes on billing:
+
+```bash
+satchel destroy <id> --force     # ends it; the work since the last snapshot is lost
+satchel up demo --take-over      # starts the last snapshot here
+```
+
+`satchel ls` shows the ID as `vast:<id>`. `destroy` refuses while a move of the session is running.
+
+**If satchel keeps saying that a machine may be billing** although you ended it in Vast's console, it can't check that, because the Vast key is missing or refused. The message names the note to delete.
 
 ## After a reboot
 
 A session does not start by itself:
 
 ```bash
+satchel ls          # warns if a move left a rented machine billing
 satchel up demo     # starts the stopped container; nothing is restored
 satchel run demo    # starts the job again
 ```
 
+If you restarted the container yourself with `docker restart`, `satchel up demo` reconnects it.
+
 Your Claude Code login is still there, also after a move home. Only a session that an older version of satchel brought home still has it in memory: log in again there.
+
+## Back up the first copy
+
+Every session's container can read and write the whole folder `~/.satchel/replica`, not only its own part. A move home also brings the files and the job from the rented machine. A hostile rented host could therefore delete both copies of your data after that: the one in R2, whose key it had, and the one at home. If your work matters, back up `~/.satchel/replica` regularly to a place that containers can't reach, such as another computer or a disk you unplug.

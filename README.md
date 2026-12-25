@@ -47,7 +47,7 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 
 - **Encrypted** on your machine before it is stored. Each session has its own key.
 - **Two copies**, once you add an R2 replica: one in a folder on the home machine, one in R2. A rented machine writes only to R2, so run `satchel check <name>` after moving back to copy that work home. `check` verifies the latest snapshot in every copy and repairs what it can.
-- **A 9 GB cap** on R2, so you aren't charged by surprise. satchel keeps 5% back and refuses uploads that would pass 8.55 GB. It warns from about 6.8 GB. The cap counts everything in the bucket. The provider does not enforce it, so set a billing alert too.
+- **A 9 GB cap** on R2, so you aren't charged by surprise. The cap is for one bucket, while R2's free 10 GB are for the whole account. satchel keeps 5% back and refuses uploads that would pass 8.55 GB. It warns from about 6.8 GB. The cap counts everything in the bucket. The provider does not enforce it, so set a billing alert too.
 - **Saved when you ask.** A snapshot is taken by `satchel snapshot` and by a move, not on a timer.
 
 ## Limits of this first version
@@ -59,7 +59,7 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 **What moves and what doesn't**
 
 - Hard links become separate files, sparse files come back at full size, and extended attributes are lost.
-- Files that hold another tool's credentials never travel: `/root/.ssh`, `.netrc`, `.git-credentials`, the Hugging Face token and SSH host keys. Log in again after a move. Claude Code's login is the exception, with any file you add to `secret_files`: these never enter a snapshot. A move sends them separately. A rented machine keeps them in memory only, and your home machine on disk.
+- Files that hold another tool's credentials never travel: `/root/.ssh`, `.netrc`, `.git-credentials`, the Hugging Face token and SSH host keys. Log in again after a move. Claude Code's login is the exception, with any file you add to `secret_files`: these never enter a snapshot. A move sends them separately. satchel writes them on a rented machine in memory only, and on your home machine on disk. See [secret files](docs/setup.md#secret-files).
 - `/tmp`, `/var/tmp`, `/mnt`, `/media`, the apt package cache and the Hugging Face download cache (`/root/.cache/huggingface/hub`) are not saved. Models and dataset files in it are downloaded again on the new machine.
 
 **Jobs**
@@ -79,4 +79,5 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 **Security**
 
 - Rented hosts hold the R2 key and the session's keys while they run. The R2 key can read, write and delete anything in that bucket. Only datacenter hosts are rented.
+- Every session's container can reach the whole first copy of your data, `~/.satchel/replica`. A hostile rented host could therefore delete both copies after a move home, because its files and its job then run there. The protection is [a backup of that folder](docs/setup.md#back-up-the-first-copy) where containers can't reach it.
 - Tailnets that require network flow or audit logging refuse satchel's nodes, because satchel turns Tailscale's log upload off.

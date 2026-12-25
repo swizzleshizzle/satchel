@@ -52,50 +52,65 @@ Limiting the token to one bucket matters: in this first version, the rented GPU 
 
 Cloudflare has no setting that stops R2 at a limit, so there are two safeguards:
 
-- **Satchel has a 9 GB cap.** It keeps count of what the whole bucket holds. It keeps 5% of the cap back, so an upload that would pass 8.55 GB is refused before it is sent, and you are told. It warns you from about 6.8 GB, and `satchel ls` shows the current total. Only you can raise the limit, by editing satchel's config file.
+- **Satchel has a 9 GB cap for each bucket.** The free 10 GB are for your whole Cloudflare account, so with other buckets in it, satchel's or not, lower `limit_gb` until everything together fits. It keeps count of what the whole bucket holds. It keeps 5% of the cap back, so an upload that would pass 8.55 GB is refused before it is sent, and you are told. It warns you from about 6.8 GB, and `satchel ls` shows the current total. Only you can raise the limit, by editing satchel's config file.
 - **Cloudflare emails you if any charge appears.** Set this up now: **Manage Account → Billing → Billable Usage → Create budget alert**. Enter the lowest amount it accepts and your email. This alert covers your whole Cloudflare account and doesn't stop usage, so treat it as a backup.
 
 You can check the bucket yourself under its **Metrics** tab. If you did go over, the checkout page lists $0.015 per GB per month, so 1 GB over for a whole month is about 2 cents.
 
 ## 3. Tailscale
 
-You need to be an Owner or Admin of your tailnet. These steps assume a policy that denies by default and has a `group:admins` that can reach everything.
+You need to be an Owner or Admin of your tailnet.
+
+**A new tailnet lets every device reach every other.** With that rule a rented GPU machine could open connections to all your devices, so it has to go. The policy below denies by default and allows only what satchel needs.
 
 1. Open the [Access controls](https://console.tailscale.com/admin/acls) page and **save a copy of the current policy** somewhere safe.
-2. **Add the tags.** Paste this between the end of the `"groups"` section and the start of `"acls"`:
+2. If you have never changed the policy, replace all of it with this. Put your own Tailscale login in place of `you@example.com`, in all three places:
 
    ```
-       // Satchel: which accounts may create its temporary devices.
+   {
+       // Who may create satchel's temporary devices.
        "tagOwners": {
-           "tag:satchel-admin": ["group:admins"],
+           "tag:satchel-admin": ["autogroup:admin"],
            "tag:satchel":       ["tag:satchel-admin"],
            "tag:satchel-cli":   ["tag:satchel-admin"],
        },
+
+       // Whatever no rule allows is denied.
+       "acls": [
+           // Everyone reaches their own devices.
+           {"action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:self:*"]},
+           // You reach your sessions.
+           {"action": "accept", "src": ["you@example.com"], "dst": ["tag:satchel:*"]},
+           // satchel's own command reaches the control port of sessions.
+           {"action": "accept", "src": ["tag:satchel-cli"], "dst": ["tag:satchel:7777"]},
+           // No rule has tag:satchel as a source, so a session reaches nothing.
+       ],
+
+       // Tailscale refuses to save a policy that fails these.
+       "tests": [
+           {"src": "you@example.com", "accept": ["tag:satchel:22"]},
+           {"src": "tag:satchel-cli", "accept": ["tag:satchel:7777"], "deny": ["tag:satchel:22"]},
+           {"src": "tag:satchel", "deny": ["you@example.com:22", "tag:satchel:22", "tag:satchel:7777"]},
+       ],
+   }
    ```
 
-3. **Add one rule.** Paste this inside `"acls"`, after your own rules:
+   If you use several accounts for your sessions, add each to the second rule.
 
-   ```
-           // Satchel's own command-line tool: control port on sessions only.
-           {
-               "action": "accept",
-               "users":  ["tag:satchel-cli"],
-               "ports":  ["tag:satchel:7777"],
-           },
-   ```
-
-4. Save. If the editor rejects the new rule, change `"users"` to `"src"` and `"ports"` to `"dst"` in that rule only. Leave everything else as it is.
+   **What else this changes:** other people in your tailnet no longer reach your devices, nor you theirs. Devices with other tags, subnet routes and exit nodes can't be used until you add a rule for them. An exit node, for example, needs `{"action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:internet:*"]}`. The policy above also leaves out the `"ssh"` section, which only matters if you use Tailscale SSH; satchel doesn't.
+3. If you already have a policy of your own, add the three tags, the last two rules and the tests to it instead. Then **remove every rule that has `*` as a source**, such as `"src": ["*"], "dst": ["*"]`, in `"acls"` and in `"grants"`, and replace it with rules for what you use. A rule with `*` as a source includes the rented machines.
+4. Save. If a test fails, the editor says which, and nothing changes. To check later, use the **Preview rules** tab or run `tailscale ping` between two of your own devices: they should still reach each other.
 5. Open [Trust credentials](https://console.tailscale.com/admin/settings/trust-credentials), then choose **Credential → OAuth**. Give it **write** access to these two scopes and nothing else:
    - Auth keys (`auth_keys`), with the tag `tag:satchel-admin`
    - Devices, core (`devices:core`), with the same tag
 6. Generate it, then copy the client ID and secret into the file. The secret is shown only once.
-7. In `TS_LOGIN`, put the email of the Tailscale account signed in on the PC you'll work from. If you use two accounts, separate them with a comma. Only these accounts will be able to open your sessions.
+7. In `TS_LOGIN`, put the email of the Tailscale account signed in on the PC you'll work from. If you use two accounts, note both: later you give `satchel init` one `--login` for each (`--login you@example.com --login other@example.com`), not a list with commas. Only these accounts will be able to open your sessions.
 
 **What this allows:**
 
 | Who | Access to satchel sessions |
 |---|---|
-| Your own accounts (`group:admins`) | Full, through your own rules |
+| The accounts in the second rule | Full; the session also checks its own list (`--login`) |
 | Anyone else in your tailnet | None, because no rule grants it |
 | A rented GPU machine | Can't open connections to any of your devices, because no rule lists `tag:satchel` as a source |
 
