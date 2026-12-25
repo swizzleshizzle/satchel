@@ -52,7 +52,7 @@ func TestRunArgs(t *testing.T) {
 	require.Len(t, r.calls, 1)
 	assert.Equal(t, []string{
 		"run", "-d", "--init", "--name", "satchel-demo", "--label", "satchel.run=r1", "--gpus", "all",
-		"--memory", "8g", "--shm-size", "2g", "--stop-timeout", "660",
+		"--memory", "8g", "--shm-size", "2g", "--stop-timeout", "660", "--security-opt", "no-new-privileges",
 		"-v", "/home/u/satchel:/opt/satchel/satchel:ro",
 		"-v", "/home/u/replica:/opt/satchel/replica-0",
 		"-e", "SATCHEL_HOSTNAME", "-e", "SATCHEL_PROOF", "-e", "SATCHEL_SESSION", "-e", "TS_AUTHKEY",

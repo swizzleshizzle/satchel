@@ -198,6 +198,9 @@ func (d *Docker) Run(ctx context.Context, spec ContainerSpec) error {
 	args = append(args,
 		"--memory", strconv.Itoa(spec.MemoryGB)+"g", "--shm-size", strconv.Itoa(spec.ShmGB)+"g",
 		"--stop-timeout", strconv.Itoa(stopSeconds),
+		// What comes home from a rented machine may hold a setuid program. Nothing
+		// the agent starts needs one: it is root already.
+		"--security-opt", "no-new-privileges",
 		"-v", spec.BinPath+":"+binTarget+":ro")
 	for _, m := range spec.Mounts {
 		args = append(args, "-v", m.Source+":"+m.Target)
