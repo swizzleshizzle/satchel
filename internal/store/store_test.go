@@ -1019,3 +1019,87 @@ func TestSplitSmallSourcesAllocateLittle(t *testing.T) {
 	// Under -race a pool drops some of what is put back, hence the slack.
 	assert.Less(t, (after.TotalAlloc-before.TotalAlloc)/n, uint64(1<<20))
 }
+
+// holdFirstPut makes the first put to f wait for release, and fail with what is
+// sent there. started is closed once it is waiting.
+func holdFirstPut(f *fake) (started <-chan struct{}, release chan<- error) {
+	waiting, result := make(chan struct{}), make(chan error)
+	var first sync.Once
+	f.beforePut = func(context.Context, string) (err error) {
+		first.Do(func() {
+			close(waiting)
+			err = <-result
+		})
+		return err
+	}
+	return waiting, result
+}
+
+// putTwice stores one chunk from two callers, the second while the first is
+// uploading it, and returns their errors once the upload ends with result.
+func putTwice(t *testing.T, s *Store, f *fake, result error) (first, second error) {
+	t.Helper()
+	started, release := holdFirstPut(f)
+	a, b := make(chan error, 1), make(chan error, 1)
+	put := func(done chan error) {
+		_, err := s.PutChunk(ctx, domain, []byte("the same"))
+		done <- err
+	}
+	go put(a)
+	<-started
+	go put(b)
+	// Long enough for the second to upload too, if nothing holds it back.
+	time.Sleep(200 * time.Millisecond)
+	release <- result
+	return <-a, <-b
+}
+
+func TestPutChunkUploadsOnceForTwoCallers(t *testing.T) {
+	cloud := newFake(t, "cloud")
+	// Room for the chunk once, not twice.
+	s := New([]backend.Backend{cloud}, map[string]int64{"cloud": sealOverhead + 8}, testPol)
+
+	first, second := putTwice(t, s, cloud, nil)
+	assert.NoError(t, first)
+	assert.NoError(t, second)
+	puts, _ := cloud.calls()
+	assert.Equal(t, 1, puts)
+}
+
+func TestPutChunkWaiterDoesNotTrustAFailedUpload(t *testing.T) {
+	s, home, cloud := pair(t, -1)
+
+	first, second := putTwice(t, s, home, errNet)
+	assert.ErrorIs(t, first, errNet)
+	assert.NoError(t, second)
+	assert.Len(t, stored(t, home), 1)
+	assert.Len(t, stored(t, cloud), 1)
+}
+
+func TestPutChunkWaitEndsWithTheContext(t *testing.T) {
+	s, home, _ := pair(t, -1)
+	started, release := holdFirstPut(home)
+	first := make(chan error, 1)
+	go func() {
+		_, err := s.PutChunk(ctx, domain, []byte("the same"))
+		first <- err
+	}()
+	<-started
+
+	cancelled, cancel := context.WithCancel(ctx)
+	second := make(chan error, 1)
+	go func() {
+		_, err := s.PutChunk(cancelled, domain, []byte("the same"))
+		second <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-second:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(30 * time.Second):
+		t.Error("the wait did not end")
+	}
+	release <- nil
+	assert.NoError(t, <-first)
+}

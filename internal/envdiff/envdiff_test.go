@@ -40,6 +40,10 @@ func diff(t *testing.T, root string, base BaseIndex, ex Excludes) []Change {
 	t.Helper()
 	changes, err := Diff(root, base, ex)
 	require.NoError(t, err)
+	// TestDiffReportsTheTypeItSaw looks at the types.
+	for i := range changes {
+		changes[i].Type = 0
+	}
 	return changes
 }
 
@@ -61,13 +65,13 @@ func TestDiffDetectsAddModifyDelete(t *testing.T) {
 	put(t, root, "work/new.txt", "hi")
 
 	assert.Equal(t, []Change{
-		{"/work/edit.txt", Modified},
-		{"/work/gone.txt", Deleted},
-		{"/work/new.txt", Added},
-		{"/work/old", Deleted},
-		{"/work/old/deep", Deleted},
-		{"/work/old/deep/a.txt", Deleted},
-		{"/work/touch.txt", Modified},
+		{Path: "/work/edit.txt", Kind: Modified},
+		{Path: "/work/gone.txt", Kind: Deleted},
+		{Path: "/work/new.txt", Kind: Added},
+		{Path: "/work/old", Kind: Deleted},
+		{Path: "/work/old/deep", Kind: Deleted},
+		{Path: "/work/old/deep/a.txt", Kind: Deleted},
+		{Path: "/work/touch.txt", Kind: Modified},
 	}, diff(t, root, base, nil))
 }
 
@@ -83,9 +87,9 @@ func TestDiffReportsTypeChanges(t *testing.T) {
 	put(t, root, "dir-to-file", "now a file")
 
 	assert.Equal(t, []Change{
-		{"/dir-to-file", Modified},
-		{"/dir-to-file/child", Deleted},
-		{"/file-to-link", Modified},
+		{Path: "/dir-to-file", Kind: Modified},
+		{Path: "/dir-to-file/child", Kind: Deleted},
+		{Path: "/file-to-link", Kind: Modified},
 	}, diff(t, root, base, nil))
 }
 
@@ -99,7 +103,7 @@ func TestDiffComparesOwner(t *testing.T) {
 		base[p] = st
 	}
 
-	assert.Equal(t, []Change{{"/d", Modified}, {"/d/f", Modified}}, diff(t, root, base, nil))
+	assert.Equal(t, []Change{{Path: "/d", Kind: Modified}, {Path: "/d/f", Kind: Modified}}, diff(t, root, base, nil))
 }
 
 func TestDiffIgnoresFolderTimes(t *testing.T) {
@@ -109,24 +113,25 @@ func TestDiffIgnoresFolderTimes(t *testing.T) {
 	base := scan(t, root, nil)
 
 	put(t, root, "work/b", "b")
-	assert.Equal(t, []Change{{"/work/b", Added}}, diff(t, root, base, nil))
+	assert.Equal(t, []Change{{Path: "/work/b", Kind: Added}}, diff(t, root, base, nil))
 
 	require.NoError(t, os.Chmod(filepath.Join(root, "work"), 0o700))
-	assert.Equal(t, []Change{{"/work", Modified}, {"/work/b", Added}}, diff(t, root, base, nil))
+	assert.Equal(t, []Change{{Path: "/work", Kind: Modified}, {Path: "/work/b", Kind: Added}}, diff(t, root, base, nil))
 }
 
 func TestDefaultExcludesList(t *testing.T) {
-	assert.Equal(t, Excludes{
+	assert.ElementsMatch(t, Excludes{
 		"/proc/", "/sys/", "/dev/", "/run/", "/tmp/", "/var/tmp/", "/mnt/", "/media/", "/lost+found/",
-		"/etc/hostname", "/etc/hosts", "/etc/resolv.conf", "/etc/mtab", "/root/.ssh/", "/etc/ssh/ssh_host_*",
+		"/etc/hostname", "/etc/hosts", "/etc/resolv.conf", "/etc/mtab",
 		"/usr/lib/wsl/", "/usr/lib/x86_64-linux-gnu/libcuda*", "/usr/lib/x86_64-linux-gnu/libnvidia*",
 		"/usr/lib/x86_64-linux-gnu/libnvcuvid*", "/usr/lib/x86_64-linux-gnu/libnvoptix*",
 		"/usr/lib/x86_64-linux-gnu/lib*_nvidia*", "/usr/lib/x86_64-linux-gnu/vdpau/libvdpau_nvidia*",
 		"/usr/lib/x86_64-linux-gnu/libdxcore.so", "/usr/lib/i386-linux-gnu/libcuda*",
 		"/usr/lib/i386-linux-gnu/libnvidia*", "/usr/lib/firmware/nvidia/", "/usr/bin/nvidia-*", "/var/lib/satchel/", "/opt/satchel/",
-		"/var/log/satchel.log", "/root/.claude/.credentials.json", "/root/.netrc", "/root/.git-credentials",
-		"/root/.cache/huggingface/hub/", "/root/.cache/huggingface/token",
-		"/root/.cache/huggingface/stored_tokens", "/var/cache/apt/",
+		"/var/log/satchel.log",
+		"/root/.ssh/", "/etc/ssh/ssh_host_*", "/root/.claude/.credentials.json*", "/root/.netrc*",
+		"/root/.git-credentials*", "/root/.cache/huggingface/token*", "/root/.cache/huggingface/stored_tokens*",
+		"/root/.cache/huggingface/hub/", "/var/cache/apt/",
 	}, DefaultExcludes())
 	for _, pat := range DefaultExcludes() {
 		_, err := path.Match(pat, "")
@@ -196,7 +201,7 @@ func TestDiffIgnoresExcluded(t *testing.T) {
 	base := scan(t, root, DefaultExcludes())
 	put(t, root, "root/.claude/.credentials.json", "secret")
 
-	assert.Equal(t, []Change{{"/root", Added}, {"/root/.claude", Added}},
+	assert.Equal(t, []Change{{Path: "/root", Kind: Added}, {Path: "/root/.claude", Kind: Added}},
 		diff(t, root, base, DefaultExcludes()))
 }
 
@@ -254,7 +259,7 @@ func TestScanDoesNotFollowSymlinks(t *testing.T) {
 
 	require.NoError(t, os.Remove(filepath.Join(root, "dangling")))
 	require.NoError(t, os.Symlink("/nowhere-else", filepath.Join(root, "dangling")))
-	assert.Equal(t, []Change{{"/dangling", Modified}}, diff(t, root, idx, nil))
+	assert.Equal(t, []Change{{Path: "/dangling", Kind: Modified}}, diff(t, root, idx, nil))
 }
 
 func keys(idx BaseIndex) []string {
@@ -469,7 +474,7 @@ func TestScanDropsAFileThatBecameAPipe(t *testing.T) {
 		require.NoError(t, syscall.Mkfifo(filepath.Join(root, "f"), 0o600))
 	}))
 
-	assert.Equal(t, []Change{{"/f", Deleted}}, diff(t, root, base, nil))
+	assert.Equal(t, []Change{{Path: "/f", Kind: Deleted}}, diff(t, root, base, nil))
 }
 
 func TestDiffRenameIntoAListedFolderIsNotABareDeletion(t *testing.T) {
@@ -482,7 +487,7 @@ func TestDiffRenameIntoAListedFolderIsNotABareDeletion(t *testing.T) {
 		require.NoError(t, os.Rename(filepath.Join(root, "b/f"), filepath.Join(root, "a/f")))
 	}))
 
-	assert.Equal(t, []Change{{"/a/f", Added}, {"/b/f", Deleted}}, diff(t, root, base, nil))
+	assert.Equal(t, []Change{{Path: "/a/f", Kind: Added}, {Path: "/b/f", Kind: Deleted}}, diff(t, root, base, nil))
 }
 
 // renameOnEveryListing moves a file between two names, the first n times the root
@@ -627,5 +632,34 @@ func TestDiffReportsAFileReplacedBySpecialFileAsDeleted(t *testing.T) {
 	require.NoError(t, os.Remove(filepath.Join(root, "f")))
 	require.NoError(t, syscall.Mkfifo(filepath.Join(root, "f"), 0o600))
 
-	assert.Equal(t, []Change{{"/f", Deleted}}, diff(t, root, base, nil))
+	assert.Equal(t, []Change{{Path: "/f", Kind: Deleted}}, diff(t, root, base, nil))
+}
+
+func TestCredentials(t *testing.T) {
+	ex := Credentials()
+	assert.Equal(t, Excludes{
+		"/root/.ssh/", "/etc/ssh/ssh_host_*", "/root/.claude/.credentials.json*", "/root/.netrc*",
+		"/root/.git-credentials*", "/root/.cache/huggingface/token*", "/root/.cache/huggingface/stored_tokens*",
+	}, ex)
+	assert.Subset(t, DefaultExcludes(), ex)
+	for _, p := range []string{
+		"/root/.netrc.bak", "/root/.claude/.credentials.json.tmp", "/root/.cache/huggingface/token.lock",
+	} {
+		assert.True(t, DefaultExcludes().Match(p), p)
+	}
+}
+
+func TestDiffReportsTheTypeItSaw(t *testing.T) {
+	root := t.TempDir()
+	base := scan(t, root, nil)
+	put(t, root, "d/f", "x")
+	require.NoError(t, os.Symlink("f", filepath.Join(root, "d/l")))
+
+	changes, err := Diff(root, base, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []Change{
+		{Path: "/d", Kind: Added, Type: fs.ModeDir},
+		{Path: "/d/f", Kind: Added},
+		{Path: "/d/l", Kind: Added, Type: fs.ModeSymlink},
+	}, changes)
 }

@@ -110,7 +110,7 @@ func Apply(ctx context.Context, st *store.Store, d crypt.Domain, root string, id
 			err = fmt.Errorf("restore into %s: %w", root, err)
 		}
 	}()
-	if err := checkExcludes(ex); err != nil {
+	if err := ex.Validate(); err != nil {
 		return err
 	}
 	entries := slices.Clone(idx.Entries)
@@ -193,16 +193,6 @@ func step(ctx context.Context, e Entry, fn func() error) error {
 	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", e.Path, err)
-	}
-	return nil
-}
-
-// checkExcludes refuses patterns that would silently match nothing.
-func checkExcludes(ex envdiff.Excludes) error {
-	for _, pattern := range ex {
-		if _, err := path.Match(pattern, ""); err != nil || !strings.HasPrefix(pattern, "/") {
-			return fmt.Errorf("invalid exclude pattern %q", pattern)
-		}
 	}
 	return nil
 }

@@ -100,7 +100,7 @@ var onListed, onOpen func(p string)
 // partial index, because whatever is missing from a scan looks deleted, and
 // returns ErrBusy if the entries of its folders would not hold still.
 func Scan(root string, ex Excludes) (BaseIndex, error) {
-	if err := ex.validate(); err != nil {
+	if err := ex.Validate(); err != nil {
 		return nil, err
 	}
 	// Clean would turn "" into the current folder.
@@ -309,6 +309,7 @@ const (
 type Change struct {
 	Path string
 	Kind Kind
+	Type fs.FileMode // the type found now; zero for a deleted path
 }
 
 // Diff compares what is under root now with base. The result is sorted by path.
@@ -324,16 +325,16 @@ func Diff(root string, base BaseIndex, ex Excludes) ([]Change, error) {
 		was, ok := base[p]
 		switch {
 		case !ok:
-			changes = append(changes, Change{p, Added})
+			changes = append(changes, Change{p, Added, now.Mode.Type()})
 		case modified(was, now):
-			changes = append(changes, Change{p, Modified})
+			changes = append(changes, Change{p, Modified, now.Mode.Type()})
 		}
 	}
 	for p := range base {
 		// base may come from a scan with fewer excludes; an excluded path must not be deleted.
 		// An index from an earlier version also holds "/", which Scan no longer lists.
 		if _, ok := current[p]; !ok && p != "/" && !ex.Match(p) {
-			changes = append(changes, Change{p, Deleted})
+			changes = append(changes, Change{Path: p, Kind: Deleted})
 		}
 	}
 	slices.SortFunc(changes, func(a, b Change) int { return strings.Compare(a.Path, b.Path) })

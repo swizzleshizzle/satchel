@@ -100,6 +100,11 @@ type Store struct {
 	// can stop waiting for it.
 	gate   chan struct{}
 	quotas map[string]*quota // by replica name; only the limited ones
+
+	// uploading holds the chunks being stored now, each with a channel that is
+	// closed once that attempt is over, however it went.
+	mu        sync.Mutex
+	uploading map[crypt.ID]chan struct{}
 }
 
 // quota is one Store's running count of a limited replica. Of this Store's own
@@ -117,7 +122,7 @@ type quota struct {
 // New returns a store over replicas. limits caps replicas by name, in bytes;
 // one that is absent has no cap. pol is the chunker's polynomial.
 func New(replicas []backend.Backend, limits map[string]int64, pol chunker.Pol) *Store {
-	s := &Store{replicas: replicas, pol: pol, reread: rereadAfter, gate: make(chan struct{}, 1), quotas: map[string]*quota{}}
+	s := &Store{replicas: replicas, pol: pol, reread: rereadAfter, gate: make(chan struct{}, 1), quotas: map[string]*quota{}, uploading: map[crypt.ID]chan struct{}{}}
 	for name, limit := range limits {
 		s.quotas[name] = &quota{limit: limit}
 	}
@@ -291,10 +296,43 @@ func openChunk(d crypt.Domain, id crypt.ID, sealed []byte) ([]byte, bool) {
 	return plain, true
 }
 
+// claim waits until no other caller is storing the chunk, and then keeps others
+// out until done is called. Two at once would both send it, and count it twice
+// against a cap.
+func (s *Store) claim(ctx context.Context, id crypt.ID) (done func(), err error) {
+	for {
+		s.mu.Lock()
+		other := s.uploading[id]
+		if other == nil {
+			mine := make(chan struct{})
+			s.uploading[id] = mine
+			s.mu.Unlock()
+			return func() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				delete(s.uploading, id)
+				close(mine)
+			}, nil
+		}
+		s.mu.Unlock()
+		// Whether it succeeded is not passed on: the replicas are asked again.
+		select {
+		case <-other:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("wait for another upload: %w", ctx.Err())
+		}
+	}
+}
+
 // PutChunk stores plain on every replica that lacks it and returns its ID.
 func (s *Store) PutChunk(ctx context.Context, d crypt.Domain, plain []byte) (crypt.ID, error) {
 	id := d.ChunkID(plain)
 	name := chunkName(id)
+	done, err := s.claim(ctx, id)
+	if err != nil {
+		return crypt.ID{}, fmt.Errorf("store chunk %s: %w", id, err)
+	}
+	defer done()
 	var missing []backend.Backend
 	for _, r := range s.replicas {
 		ok, err := r.Exists(ctx, name)

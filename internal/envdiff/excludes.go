@@ -5,6 +5,7 @@ package envdiff
 import (
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -12,13 +13,24 @@ import (
 // folder ending in "/", or a path.Match glob on the full path.
 type Excludes []string
 
+// Credentials lists the secrets among the default excludes. Excluding them by
+// these names is not enough where they can be reached by other names, through a
+// link for one: whoever reads the files has to look for that.
+func Credentials() Excludes {
+	// The stars take in the copies that programs leave beside such a file.
+	return Excludes{
+		"/root/.ssh/", "/etc/ssh/ssh_host_*",
+		"/root/.claude/.credentials.json*", "/root/.netrc*", "/root/.git-credentials*",
+		"/root/.cache/huggingface/token*", "/root/.cache/huggingface/stored_tokens*",
+	}
+}
+
 // DefaultExcludes keeps out kernel and scratch filesystems, host-specific files,
 // the host's GPU driver, credentials and satchel's own files.
 func DefaultExcludes() Excludes {
-	return Excludes{
+	return slices.Concat(Credentials(), Excludes{
 		"/proc/", "/sys/", "/dev/", "/run/", "/tmp/", "/var/tmp/", "/mnt/", "/media/", "/lost+found/",
 		"/etc/hostname", "/etc/hosts", "/etc/resolv.conf", "/etc/mtab",
-		"/root/.ssh/", "/etc/ssh/ssh_host_*",
 		"/usr/lib/wsl/",
 		"/usr/lib/x86_64-linux-gnu/libcuda*",
 		"/usr/lib/x86_64-linux-gnu/libnvidia*",
@@ -32,11 +44,9 @@ func DefaultExcludes() Excludes {
 		"/usr/lib/firmware/nvidia/",
 		"/usr/bin/nvidia-*",
 		"/var/lib/satchel/", "/opt/satchel/", "/var/log/satchel.log",
-		"/root/.claude/.credentials.json", "/root/.netrc", "/root/.git-credentials",
-		"/root/.cache/huggingface/hub/", "/root/.cache/huggingface/token",
-		"/root/.cache/huggingface/stored_tokens",
+		"/root/.cache/huggingface/hub/",
 		"/var/cache/apt/",
-	}
+	})
 }
 
 // Match reports whether p, or any folder above it, matches a pattern. p is a
@@ -71,7 +81,8 @@ func matchPattern(pattern, p string) bool {
 	return false
 }
 
-func (e Excludes) validate() error {
+// Validate refuses patterns that would silently match nothing.
+func (e Excludes) Validate() error {
 	for _, pattern := range e {
 		if !strings.HasPrefix(pattern, "/") {
 			return fmt.Errorf("exclude pattern %q must start with /", pattern)

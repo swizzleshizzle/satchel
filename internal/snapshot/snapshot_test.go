@@ -48,6 +48,7 @@ type replica struct {
 	calls     atomic.Int64
 	mu        sync.Mutex
 	put       []string // names stored
+	onExists  func()   // runs when a chunk has been read and is about to be stored
 }
 
 func newReplica(t *testing.T, name string) *replica {
@@ -80,6 +81,9 @@ func (r *replica) Get(ctx context.Context, name string) ([]byte, error) {
 
 func (r *replica) Exists(ctx context.Context, name string) (bool, error) {
 	r.call()
+	if r.onExists != nil {
+		r.onExists()
+	}
 	return r.Backend.Exists(ctx, name)
 }
 
@@ -168,7 +172,11 @@ func snapshotOf(t *testing.T, root string) map[string]string {
 		if err != nil {
 			return err
 		}
-		what := info.Mode().String()
+		sys, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return errors.New("no owner")
+		}
+		what := fmt.Sprintf("%s %d:%d", info.Mode(), sys.Uid, sys.Gid)
 		switch {
 		case info.Mode().IsRegular():
 			data, err := os.ReadFile(p)
@@ -181,7 +189,7 @@ func snapshotOf(t *testing.T, root string) map[string]string {
 			if err != nil {
 				return err
 			}
-			what += " -> " + target
+			what += fmt.Sprintf(" -> %s %d", target, info.ModTime().UnixNano())
 		}
 		all[strings.TrimPrefix(p, root)] = what
 		return nil
@@ -874,7 +882,7 @@ func TestApplyTypeChanges(t *testing.T) {
 		require.NoError(t, apply(st, root, idx))
 		got := snapshotOf(t, root)
 		assert.Equal(t, []string{"/a", "/b", "/b/x", "/c", "/d", "/d/f"}, sortedKeys(got))
-		assert.Contains(t, got["/a"], "-> "+outside)
+		assert.Contains(t, got["/a"], "-> "+outside+" ")
 		assert.Equal(t, "d", got["/b"][:1])
 		assert.Equal(t, "-", got["/c"][:1])
 		assert.Equal(t, "d", got["/d"][:1])
@@ -982,5 +990,307 @@ func TestApplyNeverFollowsALinkThatAppears(t *testing.T) {
 
 		assert.Error(t, apply(st, root, Index{Entries: []Entry{e}}), name)
 		assert.Empty(t, snapshotOf(t, outside), name)
+	}
+}
+
+// contents reads back every file in idx.
+func contents(t *testing.T, st *store.Store, idx Index) map[string]string {
+	t.Helper()
+	all := map[string]string{}
+	for _, e := range idx.Entries {
+		if !e.Deleted && e.Mode.IsRegular() {
+			var data strings.Builder
+			require.NoError(t, st.GetBlob(ctx, domain, e.Chunks, &data))
+			all[e.Path] = data.String()
+		}
+	}
+	return all
+}
+
+const secret = "SECRET-TOKEN"
+
+func TestCredentialsNeverCaptured(t *testing.T) {
+	for name, setUp := range map[string]func(t *testing.T, root string){
+		"a cache folder that is a link": func(t *testing.T, root string) {
+			link(t, root, "root/.cache", "/work/cache")
+			put(t, root, "work/cache/huggingface/token", secret)
+			put(t, root, "work/cache/huggingface/stored_tokens", secret)
+		},
+		"a relative link that climbs past the root": func(t *testing.T, root string) {
+			link(t, root, "root/.claude", "../../../../work/claude")
+			put(t, root, "work/claude/.credentials.json", secret)
+		},
+		"a chain of links": func(t *testing.T, root string) {
+			link(t, root, "root", "/home/me")
+			link(t, root, "home/me/.ssh", "../../keys")
+			put(t, root, "keys/id", secret)
+		},
+		"a credential that is a link": func(t *testing.T, root string) {
+			link(t, root, "root/.netrc", "/work/netrc")
+			put(t, root, "work/netrc", secret)
+		},
+		"a link to an odd name": func(t *testing.T, root string) {
+			const odd = "work/[a]*?\\x/caf\xe9" // pattern characters, and not UTF-8
+			link(t, root, "root/.git-credentials", "/"+odd)
+			put(t, root, odd, secret)
+		},
+		"a link inside a credential folder": func(t *testing.T, root string) {
+			link(t, root, "root/.ssh/id", "/work/key")
+			put(t, root, "work/key", secret)
+		},
+		"a hard link": func(t *testing.T, root string) {
+			put(t, root, "root/.claude/.credentials.json", secret)
+			require.NoError(t, os.Link(filepath.Join(root, "root/.claude/.credentials.json"), filepath.Join(root, "work/copy")))
+		},
+		"a hard link into a credential folder": func(t *testing.T, root string) {
+			put(t, root, "root/.ssh/deep/id", secret)
+			require.NoError(t, os.Link(filepath.Join(root, "root/.ssh/deep/id"), filepath.Join(root, "work/copy")))
+		},
+		"a backup beside the credential": func(t *testing.T, root string) {
+			put(t, root, "root/.netrc.bak", secret)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st, _ := newStore(t)
+			root := newRoot(t)
+			mkdir(t, root, "work", 0o755)
+			base := scan(t, root)
+			setUp(t, root)
+			put(t, root, "work/mine", "mine")
+
+			// Whatever the caller's excludes hold.
+			for _, ex := range []envdiff.Excludes{nil, envdiff.DefaultExcludes()} {
+				idx, err := Capture(ctx, st, domain, root, base, ex)
+				require.NoError(t, err)
+				got := contents(t, st, idx)
+				assert.Equal(t, "mine", got["/work/mine"])
+				for p, content := range got {
+					assert.NotEqual(t, secret, content, p)
+				}
+			}
+		})
+	}
+}
+
+func TestEstimateLeavesCredentialsOut(t *testing.T) {
+	st, _ := newStore(t)
+	root := newRoot(t)
+	base := scan(t, root)
+	link(t, root, "root/.cache", "/work/cache")
+	put(t, root, "work/cache/huggingface/token", secret)
+
+	n, err := Estimate(ctx, st, domain, root, base, nil)
+	require.NoError(t, err)
+	assert.Zero(t, n)
+}
+
+// A program writes a new credential to a temporary file and renames it into
+// place while that file is being read.
+func TestCredentialsNeverCapturedWhenRenamedIntoPlace(t *testing.T) {
+	st, r := newStore(t)
+	root := newRoot(t)
+	mkdir(t, root, "root/.claude", 0o755)
+	base := scan(t, root)
+	put(t, root, "root/.claude/new-123", secret)
+	var once sync.Once
+	r.onExists = func() {
+		once.Do(func() {
+			assert.NoError(t, os.Rename(filepath.Join(root, "root/.claude/new-123"), filepath.Join(root, "root/.claude/.credentials.json")))
+		})
+	}
+
+	idx := capture(t, st, root, base)
+	assert.Empty(t, contents(t, st, idx))
+}
+
+// Only credentials are looked for again: a checkpoint replaced as training goes
+// on must not start the capture over.
+func TestCaptureKeepsGoingWhenAFileIsReplaced(t *testing.T) {
+	st, r := newStore(t)
+	root := newRoot(t)
+	base := scan(t, root)
+	put(t, root, "work/checkpoint", "one")
+	diffs := 0
+	afterDiff = func() { diffs++ }
+	t.Cleanup(func() { afterDiff = nil })
+	var once sync.Once
+	r.onExists = func() {
+		once.Do(func() {
+			put(t, root, "work/next", "two")
+			assert.NoError(t, os.Rename(filepath.Join(root, "work/next"), filepath.Join(root, "work/checkpoint")))
+		})
+	}
+
+	idx := capture(t, st, root, base)
+	assert.Equal(t, map[string]string{"/work/checkpoint": "one"}, contents(t, st, idx))
+	assert.Equal(t, 1, diffs)
+}
+
+// Only credentials are followed: a link from an excluded folder to the work
+// must not leave the work out.
+func TestCaptureDoesNotResolveOtherExcludes(t *testing.T) {
+	st, _ := newStore(t)
+	root := newRoot(t)
+	base := scan(t, root)
+	link(t, root, "mnt", "/work")
+	put(t, root, "work/model", "weights")
+
+	idx := capture(t, st, root, base)
+	assert.Equal(t, map[string]string{"/work/model": "weights"}, contents(t, st, idx))
+}
+
+func TestCredentialLinkToTheRoot(t *testing.T) {
+	st, _ := newStore(t)
+	for name, at := range map[string]string{"a folder": "root/.ssh", "a file": "root/.netrc"} {
+		root := newRoot(t)
+		link(t, root, at, "/")
+		_, err := Capture(ctx, st, domain, root, envdiff.BaseIndex{}, nil)
+		assert.ErrorContains(t, err, "the root", name)
+	}
+}
+
+// A loop leads to no file, so there is nothing to keep out and nothing to stop
+// the work being saved.
+func TestCredentialLinkLoop(t *testing.T) {
+	st, _ := newStore(t)
+	root := newRoot(t)
+	base := scan(t, root)
+	link(t, root, "root/.ssh", "/root/.ssh")
+	put(t, root, "work/mine", "mine")
+
+	idx := capture(t, st, root, base)
+	assert.Equal(t, "mine", contents(t, st, idx)["/work/mine"])
+}
+
+func TestTypeChangeAfterDiff(t *testing.T) {
+	st, _ := newStore(t)
+	root := newRoot(t)
+	base := scan(t, root)
+	put(t, root, "work/out", "a file")
+	var once sync.Once
+	afterDiff = func() {
+		once.Do(func() {
+			remove(t, root, "work/out")
+			put(t, root, "work/out/inner", "inside")
+		})
+	}
+	t.Cleanup(func() { afterDiff = nil })
+
+	idx := capture(t, st, root, base)
+	assert.Equal(t, map[string]string{"/work/out/inner": "inside"}, contents(t, st, idx))
+}
+
+func TestCaptureStopsAtTheSizeAtOpening(t *testing.T) {
+	st, r := newStore(t)
+	root := newRoot(t)
+	base := scan(t, root)
+	start := random(t, 3<<20)
+	put(t, root, "log", start)
+	more := random(t, 1<<20)
+	var mu sync.Mutex
+	appends := 0
+	r.onExists = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		// Bounded, so that reading to the end still ends.
+		if appends++; appends > 10 {
+			return
+		}
+		f, err := os.OpenFile(filepath.Join(root, "log"), os.O_APPEND|os.O_WRONLY, 0)
+		if !assert.NoError(t, err) {
+			return
+		}
+		_, err = f.WriteString(more)
+		assert.NoError(t, errors.Join(err, f.Close()))
+	}
+
+	idx := capture(t, st, root, base)
+	require.Positive(t, appends)
+	require.Len(t, idx.Entries, 1)
+	assert.EqualValues(t, len(start), idx.Entries[0].Size)
+	assert.True(t, contents(t, st, idx)["/log"] == start)
+}
+
+func TestCaptureStoresAShrunkFileAsRead(t *testing.T) {
+	st, _ := newStore(t)
+	root := newRoot(t)
+	base := scan(t, root)
+	put(t, root, "log", "one two")
+	onRead(t, func(string) { require.NoError(t, os.Truncate(filepath.Join(root, "log"), 3)) })
+
+	idx := capture(t, st, root, base)
+	assert.Equal(t, map[string]string{"/log": "one"}, contents(t, st, idx))
+	assert.EqualValues(t, 3, idx.Entries[0].Size)
+}
+
+func TestCaptureLeavesExcludedFilesOut(t *testing.T) {
+	st, _ := newStore(t)
+	session := newRoot(t)
+	baseImage(t, session)
+	base := scan(t, session)
+	put(t, session, "etc/hosts", "another host entirely")
+	put(t, session, "tmp/scratch", "x")
+	put(t, session, "root/.netrc", secret)
+	put(t, session, "work/new", "new")
+
+	idx := capture(t, st, session, base)
+	// /root is a new folder; what is in it is excluded, as is all of /tmp.
+	assert.Equal(t, []string{"/root", "/work/new"}, paths(idx))
+}
+
+func TestRoundTripFolderBecomesFile(t *testing.T) {
+	st, _ := newStore(t)
+	image := func(root string) {
+		put(t, root, "work/out/a", "a")
+		put(t, root, "work/out/deep/b", "b")
+	}
+	session := newRoot(t)
+	image(session)
+	base := scan(t, session)
+	remove(t, session, "work/out")
+	put(t, session, "work/out", "now a file")
+
+	idx := capture(t, st, session, base)
+	target := newRoot(t)
+	image(target)
+	require.NoError(t, apply(st, target, idx))
+	assert.Equal(t, snapshotOf(t, session), snapshotOf(t, target))
+}
+
+func TestRoundTripOwners(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("only root can give files away")
+	}
+	st, _ := newStore(t)
+	session := newRoot(t)
+	baseImage(t, session)
+	base := scan(t, session)
+	put(t, session, "work/theirs/suid", "x")
+	link(t, session, "work/theirs/link", "suid")
+	for _, p := range []string{"work/theirs", "work/theirs/suid", "work/theirs/link"} {
+		require.NoError(t, os.Lchown(filepath.Join(session, p), 1234, 2345))
+	}
+	// After the owner: changing it clears setuid.
+	require.NoError(t, os.Chmod(filepath.Join(session, "work/theirs/suid"), 0o755|fs.ModeSetuid))
+
+	idx := capture(t, st, session, base)
+	target := restored(t, st, session, idx)
+	got := snapshotOf(t, target)["/work/theirs/suid"]
+	assert.True(t, strings.HasPrefix(got, "urwxr-xr-x 1234:2345 "), got)
+}
+
+// Where a link leads is a name, even if it reads as a pattern: it must neither
+// take in other files nor stop the capture.
+func TestCredentialLinkTargetIsNotAPattern(t *testing.T) {
+	st, _ := newStore(t)
+	for target, neighbour := range map[string]string{"k*": "kept", "k?": "ky", "[k]": "k", "[k": "k"} {
+		root := newRoot(t)
+		base := scan(t, root)
+		link(t, root, "root/.netrc", "/work/"+target)
+		put(t, root, "work/"+target, secret)
+		put(t, root, "work/"+neighbour, "mine")
+
+		idx := capture(t, st, root, base)
+		assert.Equal(t, map[string]string{"/work/" + neighbour: "mine"}, contents(t, st, idx), target)
 	}
 }

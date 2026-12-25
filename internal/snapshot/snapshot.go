@@ -19,9 +19,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -228,8 +230,12 @@ var errChanged = errors.New("changed while it was captured")
 
 const captureAttempts = 3
 
-// Tests use this to change the tree between the diff and the reading of a path.
-var beforeRead func(p string)
+// Tests use these to change the tree just after the diff, and then before each
+// path is opened.
+var (
+	afterDiff  func()
+	beforeRead func(p string)
+)
 
 // startingOver runs fn again for as long as the tree changes under it, then
 // gives up with envdiff.ErrBusy.
@@ -250,7 +256,11 @@ func startingOver[T any](fn func() (T, error)) (T, error) {
 // returns the index of the differences. Nothing is uploaded unless the snapshot
 // fits under the storage cap: if it does not, the error matches
 // store.ErrStorageLimit. It returns envdiff.ErrBusy if paths kept vanishing or
-// changing type. A file that grows or shrinks while it is read is stored as read.
+// changing type. A file that shrinks while it is read is stored as read; one
+// that grows is read up to the size it had when opened.
+//
+// The credentials that envdiff.Credentials names are left out, whatever ex holds
+// and under whatever name they are found.
 func Capture(ctx context.Context, st *store.Store, d crypt.Domain, root string, base envdiff.BaseIndex, ex envdiff.Excludes) (Index, error) {
 	idx, err := startingOver(func() (Index, error) { return captureOnce(ctx, st, d, root, base, ex) })
 	if err != nil {
@@ -268,19 +278,31 @@ func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root stri
 	if err := checkRoom(ctx, st, d, t, entries); err != nil {
 		return Index{}, err
 	}
+	files := make([]identity, len(entries)) // of the files read
 	err = forEach(ctx, len(entries), func(ctx context.Context, i int) error {
 		if entries[i].Deleted {
 			return nil
 		}
-		e, err := read(ctx, st, d, t, entries[i])
+		e, file, err := read(ctx, st, d, t, entries[i])
 		if err != nil {
 			return fmt.Errorf("%s: %w", entries[i].Path, err)
 		}
-		entries[i] = e
+		entries[i], files[i] = e, file
 		return nil
 	})
 	if err != nil {
 		return Index{}, err
+	}
+	// A file that was read under another name may have been renamed onto a
+	// credential's since: a program's temporary file.
+	now, err := findCredentials(t)
+	if err != nil {
+		return Index{}, err
+	}
+	for i, file := range files {
+		if now.files[file] {
+			return Index{}, fmt.Errorf("%s: %w: it is a credential now", entries[i].Path, errChanged)
+		}
 	}
 	// Paths are read at different moments, so a folder can have been replaced
 	// after something below it was read. Such an index could not be restored.
@@ -291,15 +313,32 @@ func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root stri
 }
 
 // changed opens root and describes what differs from base, sorted by path and
-// without content. The caller closes the tree.
+// without content, leaving out credentials under whatever name. The caller
+// closes the tree.
 func changed(root string, base envdiff.BaseIndex, ex envdiff.Excludes) (tree, []Entry, error) {
-	changes, err := envdiff.Diff(root, base, ex)
-	if err != nil {
-		return tree{}, nil, err
-	}
 	t, err := openTree(root)
 	if err != nil {
 		return tree{}, nil, err
+	}
+	entries, err := differences(t, root, base, ex)
+	if err != nil {
+		t.close()
+		return tree{}, nil, err
+	}
+	return t, entries, nil
+}
+
+func differences(t tree, root string, base envdiff.BaseIndex, ex envdiff.Excludes) ([]Entry, error) {
+	secrets, err := findCredentials(t)
+	if err != nil {
+		return nil, err
+	}
+	changes, err := envdiff.Diff(root, base, slices.Concat(ex, secrets.paths))
+	if err != nil {
+		return nil, err
+	}
+	if afterDiff != nil {
+		afterDiff()
 	}
 	var entries []Entry
 	for _, c := range changes {
@@ -307,14 +346,17 @@ func changed(root string, base envdiff.BaseIndex, ex envdiff.Excludes) (tree, []
 			entries = append(entries, Entry{Path: c.Path, Deleted: true})
 			continue
 		}
-		e, err := describe(t, c.Path)
+		e, file, err := describe(t, c.Path, c.Type)
 		if err != nil {
-			t.close()
-			return tree{}, nil, fmt.Errorf("%s: %w", c.Path, gone(err))
+			return nil, fmt.Errorf("%s: %w", c.Path, gone(err))
+		}
+		// A hard link to a credential.
+		if e.Mode.IsRegular() && secrets.files[file] {
+			continue
 		}
 		entries = append(entries, e)
 	}
-	return t, entries, nil
+	return entries, nil
 }
 
 // gone marks errors that mean a path is no longer what it was.
@@ -327,27 +369,29 @@ func gone(err error) error {
 	return err
 }
 
-func describe(t tree, p string) (Entry, error) {
+// describe describes p, which the diff found to be of the given type. A folder
+// that has appeared there since would otherwise be saved without its contents,
+// which the diff did not list.
+func describe(t tree, p string, found fs.FileMode) (Entry, identity, error) {
 	dir, name, err := t.parent(p, false)
 	if err != nil {
-		return Entry{}, err
+		return Entry{}, identity{}, err
 	}
 	defer closeFD(dir)
 	st, err := lstatAt(dir, name)
 	if err != nil {
-		return Entry{}, err
+		return Entry{}, identity{}, err
 	}
 	e := entryOf(p, st)
-	switch e.Mode.Type() {
-	case 0, fs.ModeDir:
-	case fs.ModeSymlink:
+	if e.Mode.Type() != found {
+		return Entry{}, identity{}, errChanged
+	}
+	if found == fs.ModeSymlink {
 		if e.Link, err = readlinkAt(dir, name); errors.Is(err, unix.EINVAL) {
 			err = errChanged // no longer a link
 		}
-	default:
-		err = errChanged // a socket, pipe or device now
 	}
-	return e, err
+	return e, identityOf(st), err
 }
 
 func entryOf(p string, st unix.Stat_t) Entry {
@@ -359,14 +403,14 @@ func entryOf(p string, st unix.Stat_t) Entry {
 }
 
 // open opens the path of e, which must still be of the same type, and describes
-// it from the handle.
-func open(t tree, e Entry) (*os.File, Entry, error) {
+// it and says which file it is, from the handle.
+func open(t tree, e Entry) (*os.File, Entry, identity, error) {
 	if beforeRead != nil {
 		beforeRead(e.Path)
 	}
 	dir, name, err := t.parent(e.Path, false)
 	if err != nil {
-		return nil, Entry{}, gone(err)
+		return nil, Entry{}, identity{}, gone(err)
 	}
 	defer closeFD(dir)
 
@@ -382,34 +426,40 @@ func open(t tree, e Entry) (*os.File, Entry, error) {
 	}
 	fd, err := openAt(dir, name, flags, 0)
 	if err != nil {
-		return nil, Entry{}, gone(err)
+		return nil, Entry{}, identity{}, gone(err)
 	}
 	f := os.NewFile(uintptr(fd), e.Path)
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return nil, Entry{}, errors.Join(err, f.Close())
+		return nil, Entry{}, identity{}, errors.Join(err, f.Close())
 	}
 	now := entryOf(e.Path, st)
 	if now.Mode.Type() != e.Mode.Type() {
-		return nil, Entry{}, errors.Join(errChanged, f.Close())
+		return nil, Entry{}, identity{}, errors.Join(errChanged, f.Close())
 	}
-	return f, now, nil
+	return f, now, identityOf(st), nil
 }
 
-// read returns the entry as it is now, having stored the content of a file.
-func read(ctx context.Context, st *store.Store, d crypt.Domain, t tree, e Entry) (now Entry, err error) {
-	f, now, err := open(t, e)
+// content reads a file up to the size it had when it was opened, so that one
+// growing faster than it can be stored does not go on for ever.
+func content(f *os.File, opened Entry) io.Reader { return io.LimitReader(f, opened.Size) }
+
+// read returns the entry as it is now, having stored the content of a file, and
+// says which file that was.
+func read(ctx context.Context, st *store.Store, d crypt.Domain, t tree, e Entry) (now Entry, file identity, err error) {
+	f, now, id, err := open(t, e)
 	if err != nil {
-		return Entry{}, err
+		return Entry{}, identity{}, err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	switch now.Mode.Type() {
 	case fs.ModeSymlink:
 		now.Link, err = readlinkAt(int(f.Fd()), "")
 	case 0:
-		now.Chunks, now.Size, err = st.PutBlob(ctx, d, f)
+		now.Chunks, now.Size, err = st.PutBlob(ctx, d, content(f, now))
+		file = id
 	}
-	return now, err
+	return now, file, err
 }
 
 const (
@@ -501,12 +551,12 @@ func newBytes(ctx context.Context, st *store.Store, d crypt.Domain, t tree, entr
 		if e.Deleted || !e.Mode.IsRegular() {
 			return nil
 		}
-		f, _, err := open(t, e)
+		f, opened, _, err := open(t, e)
 		if err != nil {
 			return fmt.Errorf("%s: %w", e.Path, err)
 		}
 		defer func() { err = errors.Join(err, f.Close()) }()
-		err = st.Split(f, func(plain []byte) error {
+		err = st.Split(content(f, opened), func(plain []byte) error {
 			id := d.ChunkID(plain)
 			mu.Lock()
 			defer mu.Unlock()
