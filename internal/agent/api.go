@@ -1,0 +1,194 @@
+package agent
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"strings"
+	"unicode"
+
+	"satchel/internal/config"
+	"satchel/internal/crypt"
+	"satchel/internal/envdiff"
+	"satchel/internal/job"
+	"satchel/internal/snapshot"
+	"satchel/internal/store"
+)
+
+// What the agent and its client say to each other.
+
+const (
+	controlPort = "7777"
+
+	maxSecretFiles = 16
+	maxSecretSize  = 1 << 20
+	// maxSecretsBody holds that many files of that size in base64, with their
+	// paths; maxBody is for every other request.
+	maxSecretsBody = maxSecretFiles*(maxSecretSize/3*4+8<<10) + 1<<10
+	maxBody        = 64 << 10
+	maxAuthKey     = 1 << 10
+
+	// The states of an agent.
+	stateIdle         = "idle" // nothing has been restored or saved since it started
+	stateRestoring    = "restoring"
+	stateSnapshotting = "snapshotting"
+	stateStopping     = "stopping"
+	stateReady        = "ready"
+	stateError        = "error"
+)
+
+// Settings is what the home machine tells an agent about its session. It holds
+// keys, so it is kept in memory only.
+type Settings struct {
+	Session string
+	// Domain has the session's keys only. The root key never leaves home.
+	Domain        crypt.Domain
+	ChunkerPol    uint64
+	Replicas      []config.ReplicaConfig
+	BaseImage     string
+	AllowedLogins []string
+	// NewSession is set for a session that has never been saved.
+	NewSession bool
+	// ForwardPorts are the tailnet ports passed on to localhost. nil means the
+	// default ones, an empty list none.
+	ForwardPorts []int
+}
+
+// Format keeps the keys out of logs and error messages.
+func (s Settings) Format(f fmt.State, _ rune) { fmt.Fprintf(f, "agent.Settings(%q)", s.Session) }
+
+type wireDomain struct {
+	Enc []byte `json:"enc"`
+	ID  []byte `json:"id"`
+}
+
+type wireSettings struct {
+	Session       string                 `json:"session"`
+	Domain        wireDomain             `json:"domain"`
+	ChunkerPol    uint64                 `json:"chunkerPol"`
+	Replicas      []config.ReplicaConfig `json:"replicas"`
+	BaseImage     string                 `json:"baseImage"`
+	AllowedLogins []string               `json:"allowedLogins"`
+	NewSession    bool                   `json:"newSession"`
+	ForwardPorts  []int                  `json:"forwardPorts"`
+}
+
+func (s Settings) wire() wireSettings {
+	return wireSettings{
+		Session:    s.Session,
+		Domain:     wireDomain{Enc: s.Domain.Enc[:], ID: s.Domain.IDKey[:]},
+		ChunkerPol: s.ChunkerPol, Replicas: s.Replicas, BaseImage: s.BaseImage,
+		AllowedLogins: s.AllowedLogins, NewSession: s.NewSession, ForwardPorts: s.ForwardPorts,
+	}
+}
+
+func (w wireSettings) settings() (Settings, error) {
+	s := Settings{
+		Session: w.Session, ChunkerPol: w.ChunkerPol, Replicas: w.Replicas, BaseImage: w.BaseImage,
+		AllowedLogins: w.AllowedLogins, NewSession: w.NewSession, ForwardPorts: w.ForwardPorts,
+	}
+	if len(w.Domain.Enc) != len(s.Domain.Enc) || len(w.Domain.ID) != len(s.Domain.IDKey) {
+		return Settings{}, errors.New("domain: each key must be 32 bytes")
+	}
+	copy(s.Domain.Enc[:], w.Domain.Enc)
+	copy(s.Domain.IDKey[:], w.Domain.ID)
+	return s, nil
+}
+
+// SecretFile is a file to be kept in memory in the session.
+type SecretFile struct {
+	Path string      `json:"path"`
+	Mode fs.FileMode `json:"mode"` // not applied: only the owner may read a secret
+	Data []byte      `json:"data"`
+}
+
+type secretsRequest struct {
+	Files []SecretFile `json:"files"`
+}
+
+type promoteRequest struct {
+	Hostname string `json:"hostname"`
+}
+
+// Status is what an agent is doing.
+type Status struct {
+	State    string     `json:"state"`
+	Snapshot string     `json:"snapshot"` // the one last saved or restored
+	Error    *Failure   `json:"error"`    // why the state is "error"
+	Job      job.Status `json:"job"`
+	Stop     *Stopped   `json:"stop"` // how the last stop ended, once it has
+	Session  string     `json:"session"`
+	Hostname string     `json:"hostname"`
+}
+
+// Stopped is the result of a stop.
+type Stopped struct {
+	WasRunning bool     `json:"wasRunning"`
+	Error      *Failure `json:"error"`
+}
+
+// Failure is an error on its way through the API.
+type Failure struct {
+	Message string `json:"error"`
+	Kind    string `json:"kind,omitempty"`
+}
+
+// The errors that a caller tells apart.
+var kinds = []struct {
+	name string
+	err  error
+}{
+	{"storage_limit", store.ErrStorageLimit},
+	{"stop_timeout", job.ErrStopTimeout},
+	{"not_saved", job.ErrNotSaved},
+	{"no_snapshot", snapshot.ErrNoSnapshot},
+	{"busy", envdiff.ErrBusy},
+}
+
+func kindOf(err error) string {
+	for _, k := range kinds {
+		if errors.Is(err, k.err) {
+			return k.name
+		}
+	}
+	return ""
+}
+
+// Err returns f as an error that matches, with errors.Is, what it matched in the
+// agent. It is nil if f is.
+func (f *Failure) Err() error {
+	if f == nil {
+		return nil
+	}
+	e := &remoteError{message: clean(f.Message)}
+	for _, k := range kinds {
+		if f.Kind == k.name {
+			e.kind = k.err
+		}
+	}
+	return e
+}
+
+type remoteError struct {
+	message string
+	kind    error
+}
+
+func (e *remoteError) Error() string { return e.message }
+func (e *remoteError) Unwrap() error { return e.kind }
+
+const maxMessage = 1000
+
+// clean makes text from the other end fit to print: short, and unable to steer
+// a terminal.
+func clean(text string) string {
+	if len(text) > maxMessage {
+		text = text[:maxMessage] + "..."
+	}
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return ' '
+	}, text)
+}

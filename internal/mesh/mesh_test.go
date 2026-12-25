@@ -650,3 +650,37 @@ func TestTailscaleLogsAreOff(t *testing.T) {
 	defer cancel()
 	require.NoError(t, lg.Shutdown(ctx))
 }
+
+func TestRename(t *testing.T) {
+	var names []string
+	n := &Node{rename: func(_ context.Context, hostname string) error {
+		names = append(names, hostname)
+		return nil
+	}}
+	require.NoError(t, n.Rename(t.Context(), "satchel-demo"))
+	assert.Equal(t, []string{"satchel-demo"}, names)
+	// Tailscale would fall back to the machine's own name.
+	assert.Error(t, n.Rename(t.Context(), ""))
+	assert.Len(t, names, 1)
+
+	n.rename = func(context.Context, string) error { return errors.New("refused") }
+	assert.ErrorContains(t, n.Rename(t.Context(), "x"), "refused")
+	assert.Error(t, (&Node{}).Rename(t.Context(), "x"))
+}
+
+func TestRename(t *testing.T) {
+	var names []string
+	n := &Node{rename: func(_ context.Context, hostname string) error {
+		names = append(names, hostname)
+		return nil
+	}}
+	require.NoError(t, n.Rename(t.Context(), "satchel-demo"))
+	assert.Equal(t, []string{"satchel-demo"}, names)
+	// Tailscale would fall back to the machine's own name.
+	assert.Error(t, n.Rename(t.Context(), ""))
+	assert.Len(t, names, 1)
+
+	n.rename = func(context.Context, string) error { return errors.New("refused") }
+	assert.ErrorContains(t, n.Rename(t.Context(), "x"), "refused")
+	assert.Error(t, (&Node{}).Rename(t.Context(), "x"))
+}
