@@ -102,6 +102,23 @@ func TestRemovingWhatWasRestoredIsSaved(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(h.root, "etc/conf"))
 }
 
+// Files with the names of a secret's copies are left out, but this is a folder.
+func TestAFolderNamedLikeACopyOfASecretStaysDeleted(t *testing.T) {
+	files := map[string]string{"work/token.old/keep": "image"}
+	s := newSettings(t)
+	s.SecretFiles = []string{"/work/token"}
+	h, c := image(t, files)
+	configure(t, c, s)
+	require.NoError(t, os.RemoveAll(filepath.Join(h.root, "work/token.old")))
+	saved(t, h, c)
+
+	for range 2 {
+		h, c = arrive(t, s, files)
+		assert.NoDirExists(t, filepath.Join(h.root, "work/token.old"))
+		saved(t, h, c)
+	}
+}
+
 func TestARestoreNeedsItsRecordOfTheImage(t *testing.T) {
 	files := map[string]string{"opt/a": "a"}
 	s := newSettings(t)

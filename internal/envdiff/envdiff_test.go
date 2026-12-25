@@ -216,6 +216,14 @@ func TestDiffNeverReportsExcludedBasePaths(t *testing.T) {
 	assert.Empty(t, diff(t, root, base, DefaultExcludes()))
 }
 
+// What a marked path was is not known, so a pattern for files does not cover it.
+func TestDiffReportsAMarkedPathThatIsGone(t *testing.T) {
+	ex := Excludes{"/work/token", OnlyFiles + "/work/token.old"}
+	base := BaseIndex{"/work/token": Differs, "/work/token.old": Differs, "/work/token.old/keep": Differs}
+	assert.Equal(t, []Change{{Path: "/work/token.old", Kind: Deleted}, {Path: "/work/token.old/keep", Kind: Deleted}},
+		diff(t, t.TempDir(), base, ex))
+}
+
 func TestDiffNeverReportsTheRoot(t *testing.T) {
 	// An index stored by an earlier version has an entry for the root.
 	root := t.TempDir()

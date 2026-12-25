@@ -337,7 +337,10 @@ func Diff(root string, base BaseIndex, ex Excludes) ([]Change, error) {
 	for p, was := range base {
 		// base may come from a scan with fewer excludes; an excluded path must not be deleted.
 		// An index from an earlier version also holds "/", which Scan no longer lists.
-		if _, ok := current[p]; !ok && p != "/" && !ex.MatchEntry(p, was.Mode.IsDir()) {
+		// A marked path may have been a folder. If it was a file that ex names only
+		// as a file, a restore leaves that alone.
+		folder := was == Differs || was.Mode.IsDir()
+		if _, ok := current[p]; !ok && p != "/" && !ex.MatchEntry(p, folder) {
 			changes = append(changes, Change{Path: p, Kind: Deleted})
 		}
 	}
