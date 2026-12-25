@@ -296,7 +296,7 @@ type disk struct {
 	added    amount // by what is written
 	replaced amount // what that takes the place of
 	deleted  amount
-	largest  int64 // file written
+	sizes    []int64 // of the files written
 }
 
 type amount struct{ bytes, inodes int64 }
@@ -332,8 +332,14 @@ func checkSpace(t tree, kept, removed []Entry, ex envdiff.Excludes) error {
 		}
 	}
 	for _, d := range c.disks {
-		// A file is there twice until the new one takes the name.
-		need, free := max(d.added.bytes-d.replaced.bytes, d.largest), d.free+d.deleted.bytes
+		// A file is there twice until the new one takes the name, and several are
+		// written at once. It can take still more, if those that grow come first.
+		slices.Sort(d.sizes)
+		var atOnce int64
+		for _, size := range d.sizes[max(len(d.sizes)-parallel.AtOnce, 0):] {
+			atOnce += size
+		}
+		need, free := max(d.added.bytes-d.replaced.bytes, atOnce), d.free+d.deleted.bytes
 		if need > free {
 			return fmt.Errorf("%w: %d bytes more are needed, and %d are free", ErrNoSpace, need, free)
 		}
@@ -437,7 +443,9 @@ func (c *counter) count(e *Entry) error {
 		size = (e.Size + d.block - 1) / d.block * d.block
 	}
 	d.added.add(size)
-	d.largest = max(d.largest, size)
+	if e.Mode.IsRegular() {
+		d.sizes = append(d.sizes, size)
+	}
 	if !at.there {
 		return nil
 	}

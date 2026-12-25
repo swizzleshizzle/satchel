@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"satchel/internal/envdiff"
+	"satchel/internal/parallel"
 	"satchel/internal/store"
 )
 
@@ -151,7 +152,8 @@ func TestApplyCountsInodes(t *testing.T) {
 	assert.NoError(t, apply(st, root, idx))
 }
 
-// Each file replaces the one that is there, so only the largest needs space.
+// Each file replaces the one that is there, so only those that are written at
+// once need space.
 func TestApplyOverATreeNeedsLittleSpace(t *testing.T) {
 	st, _ := newStore(t)
 	root := newRoot(t)
@@ -161,10 +163,21 @@ func TestApplyOverATreeNeedsLittleSpace(t *testing.T) {
 	}}
 	require.NoError(t, apply(st, root, idx))
 
-	leaveFree(t, size)
+	leaveFree(t, 3*size)
 	assert.NoError(t, apply(st, root, idx))
-	leaveFree(t, size-1)
+	leaveFree(t, 3*size-1)
 	assert.ErrorIs(t, apply(st, root, idx), ErrNoSpace)
+
+	var many []Entry
+	for i := range 2 * parallel.AtOnce {
+		many = append(many, stored(t, st, fmt.Sprintf("/many/%d", i), random(t, (1+i%2)*testBlock)))
+	}
+	leaveFree(t, unlimited)
+	require.NoError(t, apply(st, root, Index{Entries: many}))
+	leaveFree(t, 2*parallel.AtOnce*testBlock)
+	assert.NoError(t, apply(st, root, Index{Entries: many}))
+	leaveFree(t, 2*parallel.AtOnce*testBlock-1)
+	assert.ErrorIs(t, apply(st, root, Index{Entries: many}), ErrNoSpace)
 
 	// What is deleted makes room, but not if it stays under another name.
 	next := Index{Entries: []Entry{deleted("/a/1"), stored(t, st, "/c", random(t, size))}}
