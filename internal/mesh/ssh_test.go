@@ -237,7 +237,7 @@ func TestSSHRefusesExtras(t *testing.T) {
 	c, _ := connect(t)
 
 	s := session(t, c)
-	assert.Error(t, s.RequestSubsystem("sftp"))
+	assert.Error(t, s.RequestSubsystem("netconf"))
 
 	agent, err := session(t, c).SendRequest("auth-agent-req@openssh.com", true, nil)
 	require.NoError(t, err)
@@ -247,13 +247,12 @@ func TestSSHRefusesExtras(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, x11, "X11 forwarding")
 
-	backend := listen(t)
-	_, err = c.Dial("tcp", backend.Addr().String())
-	var refused *gossh.OpenChannelError
-	assert.True(t, errors.As(err, &refused), "local forwarding: %v", err)
-
 	_, err = c.Listen("tcp", "127.0.0.1:0")
 	assert.Error(t, err, "remote forwarding")
+	_, err = c.ListenUnix(t.TempDir() + "/s")
+	assert.Error(t, err, "remote forwarding of a socket")
+	_, err = c.Dial("unix", "/run/satchel.sock")
+	assert.Error(t, err, "local forwarding to a socket")
 }
 
 // alive reports whether pid is running; a zombie has ended.

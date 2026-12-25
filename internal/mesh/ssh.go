@@ -29,9 +29,11 @@ const (
 	drainGrace = time.Second
 )
 
-// SSH serves shells on the node's port 22 to the peers that allow accepts. The
-// tailnet has already authenticated them, so there is no password or key login.
-// Only shells and commands are offered: no file transfer or forwarding.
+// SSH serves the node's port 22 to the peers that allow accepts. The tailnet has
+// already authenticated them, so there is no password or key login. It offers
+// what editors need: shells and commands, file transfer over sftp, and
+// connections to ports on localhost. It refuses to forward to anywhere else, or
+// back to the client, or the client's agent or display.
 func SSH(ctx context.Context, n *Node, hostKey gossh.Signer, allow func(remoteAddr string) bool) error {
 	// Without one the library would make up a key.
 	if hostKey == nil {
@@ -55,34 +57,50 @@ func SSH(ctx context.Context, n *Node, hostKey gossh.Signer, allow func(remoteAd
 			}
 			return conn
 		},
-		// Forwarding needs handlers that are not listed here.
+		// Remote forwarding needs request handlers, and there are none.
 		ChannelHandlers: map[string]ssh.ChannelHandler{
 			"session": func(_ *ssh.Server, conn *gossh.ServerConn, newChan gossh.NewChannel, sctx ssh.Context) {
 				channel := &sessionChannel{NewChannel: newChan, closed: make(chan struct{})}
-				// A server for this channel alone, to hand its handler the
-				// channel. It has no subsystems, so those are refused.
-				ssh.DefaultSessionHandler(&ssh.Server{Handler: func(s ssh.Session) {
-					if !running.enter() {
-						return
-					}
-					defer running.leave()
-					gone, cancel := context.WithCancel(s.Context())
-					defer cancel()
-					defer context.AfterFunc(ctx, cancel)()
-					go func() {
-						select {
-						case <-channel.closed:
-							cancel()
-						case <-gone.Done():
+				// during has use serve a session until its channel, its
+				// connection or the service ends.
+				during := func(use func(gone context.Context, s ssh.Session, raw gossh.Channel)) func(ssh.Session) {
+					return func(s ssh.Session) {
+						if !running.enter() {
+							return
 						}
-					}()
-					runShell(gone, s, channel.raw)
-				}}, conn, channel, sctx)
+						defer running.leave()
+						gone, cancel := context.WithCancel(s.Context())
+						defer cancel()
+						defer context.AfterFunc(ctx, cancel)()
+						go func() {
+							select {
+							case <-channel.closed:
+								cancel()
+							case <-gone.Done():
+							}
+						}()
+						use(gone, s, channel.raw)
+					}
+				}
+				// A server for this channel alone, to hand its handlers the
+				// channel.
+				ssh.DefaultSessionHandler(&ssh.Server{
+					Handler:           during(runShell),
+					SubsystemHandlers: map[string]ssh.SubsystemHandler{"sftp": during(serveFiles)},
+				}, conn, channel, sctx)
+			},
+			"direct-tcpip": func(_ *ssh.Server, _ *gossh.ServerConn, newChan gossh.NewChannel, sctx ssh.Context) {
+				if !running.enter() {
+					_ = newChan.Reject(gossh.ConnectionFailed, "the service is ending")
+					return
+				}
+				defer running.leave()
+				forwardLocal(sctx, newChan)
 			},
 		},
 	}
 	err = serve(ctx, ln, func(_ context.Context, conn net.Conn) { server.HandleConn(conn) })
-	// No shell outlives the service.
+	// Nothing it started outlives the service.
 	running.close()
 	if err != nil {
 		return fmt.Errorf("ssh: %w", err)
@@ -174,6 +192,16 @@ func keepShell(command string) string {
 	return "eval -- " + quoted + "\n(exit $?)"
 }
 
+// startFolder is where a session starts: the home folder, or, if there is none,
+// "", the agent's own.
+func startFolder() string {
+	home := os.Getenv("HOME")
+	if info, err := os.Stat(home); err != nil || !info.IsDir() {
+		return ""
+	}
+	return home
+}
+
 // runShell runs the session's command, or a login shell, and sends its exit
 // status. gone ends when the session does, which hangs up on the shell. Output
 // goes to raw, because the session's own Write rewrites newlines on a terminal.
@@ -184,11 +212,7 @@ func runShell(gone context.Context, s ssh.Session, raw gossh.Channel) {
 	}
 	cmd := exec.Command(shellPath, args...)
 	cmd.Env = shellEnv(os.Environ())
-	if home := os.Getenv("HOME"); home != "" {
-		if info, err := os.Stat(home); err == nil && info.IsDir() {
-			cmd.Dir = home
-		}
-	}
+	cmd.Dir = startFolder()
 
 	start := startPiped
 	if _, _, ok := s.Pty(); ok {
