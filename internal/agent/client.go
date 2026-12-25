@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,9 @@ const (
 	requestTimeout = 30 * time.Second
 	maxReply       = 1 << 20
 	pollEvery      = 2 * time.Second
+	// statusTimeout is short: a status is small, and the next poll may get
+	// through where this one does not.
+	statusTimeout = 5 * time.Second
 	// silenceLimit is how long a stop is waited for without any answer. While
 	// the agent says it is stopping, the job's own timeout decides.
 	silenceLimit = 5 * time.Minute
@@ -34,6 +38,8 @@ type Client struct {
 	http *http.Client
 	poll time.Duration // replaced by tests
 
+	statusTimeout time.Duration
+
 	mu       sync.Mutex
 	hostname string
 }
@@ -43,10 +49,14 @@ func NewClient(dial func(ctx context.Context, network, addr string) (net.Conn, e
 	return &Client{
 		hostname: hostname,
 		poll:     pollEvery,
+
+		statusTimeout: statusTimeout,
 		http: &http.Client{
 			Timeout: requestTimeout,
 			// No proxy: the agent is reached through dial only.
-			Transport: &http.Transport{DialContext: dial, IdleConnTimeout: time.Minute},
+			// No connection is kept: one to a node that has since rejoined is
+			// dead, and says nothing until the request times out.
+			Transport: &http.Transport{DialContext: dial, DisableKeepAlives: true},
 			// What is sent holds keys, and goes nowhere else.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
@@ -101,24 +111,43 @@ func (c *Client) ResumeJob(ctx context.Context) error {
 // StopJob asks the job to stop and waits for the outcome. It returns
 // job.ErrStopTimeout if the job is still running after its own stop timeout.
 func (c *Client) StopJob(ctx context.Context) (wasRunning bool, err error) {
-	if err := c.call(ctx, "stop job", http.MethodPost, "/v1/job/stop", nil, nil); err != nil {
-		return false, err
-	}
+	// The stop has a name, so that asking again after a lost answer cannot
+	// start a second one or lose the outcome of the first.
+	id := rand.Text()
+	taken := false
 	answered := time.Now()
 	for {
-		st, err := c.status(ctx)
-		switch {
-		case err != nil:
-			if time.Since(answered) > silenceLimit {
-				return false, fmt.Errorf("stop job: the agent has stopped answering: %w", err)
+		var failed error
+		if !taken {
+			var reply stopReply
+			failed = c.call(ctx, "stop job", http.MethodPost, "/v1/job/stop", stopRequest{id}, &reply)
+			var refused *statusError
+			switch {
+			case errors.As(failed, &refused):
+				return false, failed
+			case failed != nil:
+			case reply.Done != nil:
+				return reply.Done.WasRunning, reply.Done.Error.Err()
+			default:
+				taken, answered = true, time.Now()
 			}
-		case st.State != stateStopping:
-			if st.Stop == nil {
-				return false, errors.New("stop job: the agent restarted, and the outcome is lost")
+		} else {
+			var st Status
+			if st, failed = c.status(ctx); failed == nil {
+				answered = time.Now()
+				switch {
+				case st.State == stateStopping:
+				case st.Stop == nil:
+					return false, errors.New("stop job: the agent restarted, and the outcome is lost")
+				case st.Stop.ID == id:
+					return st.Stop.WasRunning, st.Stop.Error.Err()
+				default:
+					taken = false // a later stop is shown; ask for this one
+				}
 			}
-			return st.Stop.WasRunning, st.Stop.Error.Err()
-		default:
-			answered = time.Now()
+		}
+		if failed != nil && time.Since(answered) > silenceLimit {
+			return false, fmt.Errorf("stop job: the agent has stopped answering: %w", failed)
 		}
 		if err := c.pause(ctx); err != nil {
 			return false, fmt.Errorf("stop job: %w", err)
@@ -151,8 +180,8 @@ func (c *Client) Promote(ctx context.Context, hostname string) error {
 }
 
 // WaitState polls until the agent is in state want, for at most timeout. It
-// gives up early if the agent reports an error. Polls that get no usable answer
-// are tried again. The status returned is the last one heard.
+// gives up early if the agent reports an error, refuses this machine, or has
+// restarted. Polls that get no usable answer are tried again. The status returned is the last one heard.
 func (c *Client) WaitState(ctx context.Context, want string, timeout time.Duration) (Status, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -172,6 +201,13 @@ func (c *Client) WaitState(ctx context.Context, want string, timeout time.Durati
 				}
 				return st, st.Error.Err()
 			}
+			// An agent is only idle before its first operation, and the one
+			// waited for had begun.
+			if st.State == stateIdle {
+				return st, fmt.Errorf("wait for the agent to be %s: it has restarted, and what it was doing is lost", want)
+			}
+		case forbidden(err):
+			return last, fmt.Errorf("wait for the agent to be %s: %w", want, err)
 		case ctx.Err() == nil:
 			failed = err
 		}
@@ -188,6 +224,20 @@ func (c *Client) WaitState(ctx context.Context, want string, timeout time.Durati
 	}
 }
 
+// statusError is an agent's refusal, as opposed to no answer at all.
+type statusError struct {
+	code int
+	err  error
+}
+
+func (e *statusError) Error() string { return fmt.Sprintf("%d: %v", e.code, e.err) }
+func (e *statusError) Unwrap() error { return e.err }
+
+func forbidden(err error) bool {
+	var refused *statusError
+	return errors.As(err, &refused) && refused.code == http.StatusForbidden
+}
+
 // pause waits until the next poll is due.
 func (c *Client) pause(ctx context.Context) error {
 	select {
@@ -200,6 +250,8 @@ func (c *Client) pause(ctx context.Context) error {
 
 // status asks what the agent is doing, and refuses an answer it cannot be.
 func (c *Client) status(ctx context.Context) (Status, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.statusTimeout)
+	defer cancel()
 	var st Status
 	if err := c.call(ctx, "status", http.MethodGet, "/v1/status", nil, &st); err != nil {
 		return Status{}, err
@@ -216,8 +268,11 @@ func (c *Client) status(ctx context.Context) (Status, error) {
 	if st.Error != nil {
 		st.Error.Message = clean(st.Error.Message)
 	}
-	if st.Stop != nil && st.Stop.Error != nil {
-		st.Stop.Error.Message = clean(st.Stop.Error.Message)
+	if st.Stop != nil {
+		st.Stop.ID = clean(st.Stop.ID)
+		if st.Stop.Error != nil {
+			st.Stop.Error.Message = clean(st.Stop.Error.Message)
+		}
 	}
 	return st, nil
 }
@@ -272,7 +327,7 @@ func exchange(ctx context.Context, hc *http.Client, method, url string, body io.
 		if json.Unmarshal(data, &f) != nil || f.Message == "" {
 			f = Failure{Message: http.StatusText(resp.StatusCode)}
 		}
-		return fmt.Errorf("%d: %w", resp.StatusCode, f.Err())
+		return &statusError{resp.StatusCode, f.Err()}
 	}
 	if out == nil {
 		return nil

@@ -43,7 +43,7 @@ func (s *Server) serveSocket() (closeSocket func(), err error) {
 	server := &http.Server{
 		Handler:           http.HandlerFunc(s.takeKey),
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       time.Minute,
+		ReadTimeout:       s.keyReadTimeout,
 		IdleTimeout:       time.Minute,
 	}
 	done := make(chan struct{})
@@ -68,6 +68,10 @@ func (s *Server) takeKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAuthKey))
+	// The answer waits for the join, which may take longer than reading may.
+	if err := http.NewResponseController(w).SetReadDeadline(time.Time{}); err != nil {
+		log.Printf("listen for new keys: %v", err)
+	}
 	key := strings.TrimSpace(string(data))
 	if err != nil || key == "" {
 		writeReply(w, http.StatusBadRequest, Failure{Message: "no usable key"})
@@ -77,6 +81,8 @@ func (s *Server) takeKey(w http.ResponseWriter, r *http.Request) {
 	select {
 	case s.rekeys <- rekey{key: key, done: done}:
 	case <-r.Context().Done():
+		// Silence would be sent as success.
+		writeReply(w, http.StatusServiceUnavailable, Failure{Message: "the key was not taken"})
 		return
 	case <-s.ctx.Done():
 		writeReply(w, http.StatusServiceUnavailable, Failure{Message: "the agent is stopping"})
@@ -88,8 +94,9 @@ func (s *Server) takeKey(w http.ResponseWriter, r *http.Request) {
 			writeReply(w, http.StatusInternalServerError, s.failure(err))
 			return
 		}
-		writeReply(w, http.StatusOK, struct{}{})
+		writeReply(w, http.StatusOK, rekeyReply{Joined: true})
 	case <-r.Context().Done():
+		writeReply(w, http.StatusServiceUnavailable, Failure{Message: "no longer waiting; the agent may not have joined"})
 	}
 }
 
@@ -105,8 +112,12 @@ func Rekey(ctx context.Context, socket, key string) error {
 			},
 		},
 	}
-	if err := exchange(ctx, client, http.MethodPost, "http://agent"+rekeyPath, strings.NewReader(key), nil); err != nil {
+	var reply rekeyReply
+	if err := exchange(ctx, client, http.MethodPost, "http://agent"+rekeyPath, strings.NewReader(key), &reply); err != nil {
 		return fmt.Errorf("rekey: %w", err)
+	}
+	if !reply.Joined {
+		return errors.New("rekey: the agent did not say that it has joined")
 	}
 	return nil
 }

@@ -12,6 +12,14 @@ import (
 	"satchel/internal/envdiff"
 )
 
+// load reads what the agent keeps on disk, before it serves anything.
+func (s *Server) load() error {
+	if err := s.loadBase(); err != nil {
+		return err
+	}
+	return s.loadSession()
+}
+
 // loadBase reads the record of the pristine image, making it at the first start.
 func (s *Server) loadBase() error {
 	// Lstat, so that a broken link does not pass for a first start.

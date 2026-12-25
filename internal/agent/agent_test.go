@@ -176,8 +176,9 @@ type harness struct {
 
 	mu      sync.Mutex
 	nodes   []*fakeNode
-	fail    []error    // what the next joins answer
-	leftIn  [][]string // what the state folder held at each join
+	fail    []error       // what the next joins answer
+	leftIn  [][]string    // what the state folder held at each join
+	delay   time.Duration // how long a join takes
 	dialled []string
 	stop    func()
 }
@@ -196,6 +197,7 @@ func newHarness(t *testing.T) *harness {
 	s.Root = h.root
 	s.ShmDir = filepath.Join(tmp, "shm")
 	s.basePath = filepath.Join(tmp, "lib", "base.json")
+	s.statePath = filepath.Join(tmp, "lib", "session.json")
 	s.stateDir = filepath.Join(tmp, "lib", "tsnet")
 	s.socket = filepath.Join(short, "s.sock")
 	s.logPath = ""
@@ -216,6 +218,10 @@ func (h *harness) join(_ context.Context, hostname, key, stateDir string) (Node,
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
+	h.mu.Lock()
+	delay := h.delay
+	h.mu.Unlock()
+	time.Sleep(delay)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.leftIn = append(h.leftIn, names)
@@ -299,15 +305,13 @@ func (h *harness) dial(ctx context.Context, network, addr string) (net.Conn, err
 func (h *harness) client() *Client {
 	c := NewClient(h.dial, "satchel-demo")
 	c.poll = tick
-	// Each request on its own connection, so that it reaches the newest node.
-	c.http.Transport.(*http.Transport).DisableKeepAlives = true
 	return c
 }
 
 // serve serves the API without a tailnet, behind gate.
 func (h *harness) serve(gate Gate) *Client {
 	h.t.Helper()
-	require.NoError(h.t, h.s.loadBase())
+	require.NoError(h.t, h.s.load())
 	srv := httptest.NewServer(h.s.handler(gate))
 	h.t.Cleanup(srv.Close)
 	c := NewClient(func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -604,7 +608,7 @@ func TestSnapshotThenRestoreViaAPI(t *testing.T) {
 	h := newHarness(t)
 	h.put("etc/os-release", "base")
 	c := h.serve(allowAll)
-	configure(t, c, settings(t))
+	configure(t, c, newSettings(t))
 
 	h.put("work/train.py", "print(1)")
 	require.NoError(t, c.Snapshot(t.Context()))
@@ -637,7 +641,7 @@ func TestSnapshotThenRestoreViaAPI(t *testing.T) {
 func TestRestoreOtherBaseImage(t *testing.T) {
 	h := newHarness(t)
 	c := h.serve(allowAll)
-	s := settings(t)
+	s := newSettings(t)
 	configure(t, c, s)
 	h.put("work/a", "a")
 	require.NoError(t, c.Snapshot(t.Context()))
@@ -868,7 +872,7 @@ const (
 func TestStopJobViaAPI(t *testing.T) {
 	h := newHarness(t)
 	c := h.serve(allowAll)
-	configure(t, c, settings(t))
+	configure(t, c, newSettings(t))
 
 	was, err := c.StopJob(t.Context())
 	require.NoError(t, err)
@@ -896,7 +900,7 @@ func TestStopJobViaAPI(t *testing.T) {
 func TestSecondOperationRefused(t *testing.T) {
 	h := newHarness(t)
 	c := h.serve(allowAll)
-	configure(t, c, settings(t))
+	configure(t, c, newSettings(t))
 	dir := startJob(t, c, stubbornJob, time.Minute)
 
 	// A snapshot while a job runs is allowed.
@@ -918,7 +922,7 @@ func TestSecondOperationRefused(t *testing.T) {
 func TestRestoreRefusedWhileAJobRuns(t *testing.T) {
 	h := newHarness(t)
 	c := h.serve(allowAll)
-	configure(t, c, settings(t))
+	configure(t, c, newSettings(t))
 	h.put("work/a", "a")
 	require.NoError(t, c.Snapshot(t.Context()))
 	waitState(t, c, "ready")
@@ -939,7 +943,7 @@ func TestRestoreRefusedWhileAJobRuns(t *testing.T) {
 }
 
 func TestErrorKindsSurviveTheAPI(t *testing.T) {
-	for _, target := range []error{store.ErrStorageLimit, job.ErrStopTimeout, job.ErrNotSaved, snapshot.ErrNoSnapshot, envdiff.ErrBusy} {
+	for _, target := range []error{store.ErrStorageLimit, job.ErrStopTimeout, job.ErrNotSaved, snapshot.ErrNoSnapshot, envdiff.ErrBusy, job.ErrRunning, job.ErrNoJob, ErrBusy, ErrNotConfigured} {
 		data, err := json.Marshal((&Server{}).failure(errors.Join(errors.New("while testing"), target)))
 		require.NoError(t, err)
 		var f Failure
@@ -950,7 +954,7 @@ func TestErrorKindsSurviveTheAPI(t *testing.T) {
 
 	h := newHarness(t)
 	c := h.serve(allowAll)
-	s := settings(t)
+	s := newSettings(t)
 	configure(t, c, s)
 
 	// In the status of an operation.
@@ -984,7 +988,7 @@ func TestErrorKindsSurviveTheAPI(t *testing.T) {
 func TestResumeJobViaAPI(t *testing.T) {
 	h := newHarness(t)
 	c := h.serve(allowAll)
-	configure(t, c, settings(t))
+	configure(t, c, newSettings(t))
 	require.ErrorContains(t, c.ResumeJob(t.Context()), "no saved job")
 
 	dir := t.TempDir()
@@ -1049,7 +1053,7 @@ func TestRekeyRestartsNode(t *testing.T) {
 	h := newHarness(t)
 	h.run()
 	c := h.client()
-	configure(t, c, settings(t))
+	configure(t, c, newSettings(t))
 	dir := startJob(t, c, savingJob, 0)
 	require.NoError(t, c.Promote(t.Context(), "satchel-moved"))
 	first := h.node()

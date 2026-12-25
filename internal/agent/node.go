@@ -252,9 +252,15 @@ func (v *services) close() {
 // applyAccess serves SSH and the forwards, if the agent has been configured and
 // has a node.
 func (s *Server) applyAccess() {
+	// Or two configures at once could apply the older one last.
+	s.accessMu.Lock()
+	defer s.accessMu.Unlock()
 	s.mu.Lock()
 	v, c := s.current, s.conf
 	s.mu.Unlock()
+	if s.applying != nil && c != nil {
+		s.applying(c)
+	}
 	if v != nil && c != nil {
 		v.serveUsers(c.hostKey, c.ForwardPorts, s.allowUser(v.node))
 	}

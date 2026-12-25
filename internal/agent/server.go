@@ -32,6 +32,9 @@ const (
 	// shutdownWait is how long an operation has to notice that the agent is
 	// stopping.
 	shutdownWait = 20 * time.Second
+
+	// keptStops is how many stops can still be asked about.
+	keptStops = 16
 )
 
 var validHostname = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -68,12 +71,14 @@ type Server struct {
 	ShmDir string // where secrets are kept, in memory
 
 	// Replaced by tests.
-	basePath, stateDir, socket, logPath, cpuinfo string
-	jobs                                         *job.Manager
-	start                                        func(ctx context.Context, hostname, authKey, stateDir string) (Node, error)
-	run                                          func(ctx context.Context, args ...string) ([]byte, error)
-	gate                                         Gate // nil asks the tailnet
-	joinTimeout, retryMin, retryMax              time.Duration
+	basePath, statePath, stateDir, socket, logPath, cpuinfo string
+	keyReadTimeout                                          time.Duration
+	applying                                                func(*configuration)
+	jobs                                                    *job.Manager
+	start                                                   func(ctx context.Context, hostname, authKey, stateDir string) (Node, error)
+	run                                                     func(ctx context.Context, args ...string) ([]byte, error)
+	gate                                                    Gate // nil asks the tailnet
+	joinTimeout, retryMin, retryMax                         time.Duration
 
 	session string
 	base    envdiff.BaseIndex // set before anything is served
@@ -87,6 +92,10 @@ type Server struct {
 	// opGate makes starting a job and beginning an operation one at a time, so
 	// that neither slips in beside the other. It is taken before mu.
 	opGate sync.Mutex
+	// stopGate makes looking a stop up and beginning it one step.
+	stopGate sync.Mutex
+	// accessMu makes reading the settings and applying them one step.
+	accessMu sync.Mutex
 
 	mu        sync.Mutex
 	hostname  string
@@ -95,6 +104,10 @@ type Server struct {
 	secrets   []string       // everything that must not appear in a message
 	state     string
 	snapshot  string
+	partial   bool                // a restore has not finished
+	closing   bool                // no more jobs are started
+	stops     map[string]*Stopped // by request ID; nil while under way
+	stopIDs   []string            // oldest first
 	lastError *Failure
 	stopped   *Stopped
 	current   *services // nil while there is no node
@@ -107,6 +120,7 @@ func New(o Options) *Server {
 		Root:        "/",
 		ShmDir:      "/dev/shm/satchel",
 		basePath:    "/var/lib/satchel/base.json",
+		statePath:   "/var/lib/satchel/session.json",
 		stateDir:    "/var/lib/satchel/tsnet",
 		socket:      DefaultSocket,
 		logPath:     "/var/log/satchel.log",
@@ -115,8 +129,10 @@ func New(o Options) *Server {
 		start:       startNode,
 		run:         runCommand,
 		joinTimeout: 2 * time.Minute,
-		retryMin:    5 * time.Second,
-		retryMax:    5 * time.Minute,
+
+		keyReadTimeout: time.Minute,
+		retryMin:       5 * time.Second,
+		retryMax:       5 * time.Minute,
 
 		session:  o.Session,
 		hostname: o.Hostname,
@@ -125,16 +141,18 @@ func New(o Options) *Server {
 		ctx:      ctx,
 		cancel:   cancel,
 		rekeys:   make(chan rekey),
+		stops:    map[string]*Stopped{},
 	}
 	s.keepOut(o.AuthKey)
 	return s
 }
 
-// Run serves until ctx ends, then leaves the tailnet. It does not give up if it
-// cannot join: nobody could reach the machine to see why.
+// Run serves until ctx ends, then stops the job, still answering meanwhile, and
+// leaves the tailnet. It does not give up if it cannot join: nobody could reach
+// the machine to see why.
 func (s *Server) Run(ctx context.Context) error {
 	// Before the network and before anything else is written.
-	if err := s.loadBase(); err != nil {
+	if err := s.load(); err != nil {
 		return err
 	}
 	defer s.logToFile()()
@@ -142,7 +160,14 @@ func (s *Server) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s.serveNode(ctx)
+	serving, leave := context.WithCancel(context.Background())
+	defer leave()
+	go func() {
+		<-ctx.Done()
+		s.stopForExit()
+		leave()
+	}()
+	s.serveNode(serving)
 
 	closeSocket()
 	s.cancel()

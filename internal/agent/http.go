@@ -36,7 +36,7 @@ func (s *Server) handler(gate Gate) http.Handler {
 		"/v1/promote":    s.handlePromote,
 		"/v1/job/start":  s.handleStart,
 		"/v1/job/resume": s.handleResume,
-		"/v1/job/stop":   s.accept(s.stopJob),
+		"/v1/job/stop":   s.handleStop,
 	} {
 		mux.HandleFunc("POST "+path, s.needConfigured(h))
 	}
@@ -53,7 +53,7 @@ func (s *Server) handler(gate Gate) http.Handler {
 func (s *Server) needConfigured(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.configured() == nil {
-			s.refuse(w, http.StatusConflict, errNotConfigured)
+			s.refuse(w, http.StatusConflict, ErrNotConfigured)
 			return
 		}
 		h(w, r)
@@ -63,7 +63,7 @@ func (s *Server) needConfigured(h http.HandlerFunc) http.HandlerFunc {
 // refuse answers with err. code is used unless err says that the request came
 // at the wrong time.
 func (s *Server) refuse(w http.ResponseWriter, code int, err error) {
-	for _, conflict := range []error{errNotConfigured, errBusy, errOtherSession, job.ErrRunning, job.ErrNoJob} {
+	for _, conflict := range []error{ErrNotConfigured, ErrBusy, errOtherSession, errClosing, errRestoreNeeded, job.ErrRunning, job.ErrNoJob} {
 		if errors.Is(err, conflict) {
 			code = http.StatusConflict
 		}
@@ -122,6 +122,14 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request) {
 	if !s.decode(w, r, maxSecretsBody, &req) {
 		return
 	}
+	// A restore would write over them. Holding opGate keeps one from starting
+	// while they are written.
+	s.opGate.Lock()
+	defer s.opGate.Unlock()
+	if s.status().State == stateRestoring {
+		s.refuse(w, http.StatusConflict, ErrBusy)
+		return
+	}
 	if err := checkSecrets(s.Root, s.ShmDir, req.Files); err != nil {
 		s.refuse(w, http.StatusBadRequest, err)
 		return
@@ -155,6 +163,26 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleResume(w http.ResponseWriter, _ *http.Request) {
 	s.done(w, http.StatusOK, s.startJob(s.jobs.Resume))
+}
+
+func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
+	var req stopRequest
+	if r.ContentLength != 0 && !s.decode(w, r, maxBody, &req) {
+		return
+	}
+	if len(req.ID) > maxStopID {
+		s.refuse(w, http.StatusBadRequest, fmt.Errorf("the stop's ID is longer than %d bytes", maxStopID))
+		return
+	}
+	done, err := s.stopJob(req.ID)
+	switch {
+	case err != nil:
+		s.refuse(w, http.StatusInternalServerError, err)
+	case done != nil:
+		writeReply(w, http.StatusOK, stopReply{done})
+	default:
+		writeReply(w, http.StatusAccepted, stopReply{})
+	}
 }
 
 func (s *Server) handleFacts(w http.ResponseWriter, r *http.Request) {

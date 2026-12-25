@@ -27,6 +27,7 @@ const (
 	maxSecretsBody = maxSecretFiles*(maxSecretSize/3*4+8<<10) + 1<<10
 	maxBody        = 64 << 10
 	maxAuthKey     = 1 << 10
+	maxStopID      = 64
 
 	// The states of an agent.
 	stateIdle         = "idle" // nothing has been restored or saved since it started
@@ -106,6 +107,18 @@ type secretsRequest struct {
 	Files []SecretFile `json:"files"`
 }
 
+type stopRequest struct {
+	ID string `json:"id"`
+}
+
+type stopReply struct {
+	Done *Stopped `json:"done"` // set if the stop asked about is over
+}
+
+type rekeyReply struct {
+	Joined bool `json:"joined"`
+}
+
 type promoteRequest struct {
 	Hostname string `json:"hostname"`
 }
@@ -123,6 +136,7 @@ type Status struct {
 
 // Stopped is the result of a stop.
 type Stopped struct {
+	ID         string   `json:"id"` // the one its request gave
 	WasRunning bool     `json:"wasRunning"`
 	Error      *Failure `json:"error"`
 }
@@ -143,6 +157,10 @@ var kinds = []struct {
 	{"not_saved", job.ErrNotSaved},
 	{"no_snapshot", snapshot.ErrNoSnapshot},
 	{"busy", envdiff.ErrBusy},
+	{"job_running", job.ErrRunning},
+	{"no_job", job.ErrNoJob},
+	{"operation_running", ErrBusy},
+	{"not_configured", ErrNotConfigured},
 }
 
 func kindOf(err error) string {

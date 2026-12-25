@@ -27,10 +27,11 @@ type configuration struct {
 }
 
 var (
-	errNotConfigured = errors.New("the agent is not configured yet")
-	errBusy          = errors.New("another operation is running")
+	ErrNotConfigured = errors.New("the agent is not configured yet")
+	ErrBusy          = errors.New("another operation is running")
 	// errOtherSession refuses settings that are not for what the agent holds.
 	errOtherSession = errors.New("the agent belongs to another session")
+	errClosing      = errors.New("the agent is shutting down")
 )
 
 func (s *Server) configured() *configuration {
@@ -118,23 +119,29 @@ func (s *Server) keepClaudeHistory() {
 
 // begin runs fn as the one operation, in the state given until it ends. The
 // state has changed when begin returns, so a caller that asks sees it. fn
-// returns the state to end in.
-func (s *Server) begin(state string, fn func(ctx context.Context, c *configuration) (string, error)) error {
+// returns the state to end in. record, if not nil, keeps the outcome: it is
+// called with mu held, as the state changes.
+func (s *Server) begin(state string, fn func(ctx context.Context, c *configuration) (string, error), record func(*Failure)) error {
 	s.opGate.Lock()
 	defer s.opGate.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
 	case s.conf == nil:
-		return errNotConfigured
+		return ErrNotConfigured
 	case s.busy():
-		return errBusy
+		return ErrBusy
 	// A restore would write under the job's feet. opGate keeps one from
 	// starting between this look and the change of state.
 	case state == stateRestoring && s.jobs.Status().State == "running":
 		return job.ErrRunning
 	}
 	c := s.conf
+	if state == stateSnapshotting {
+		if err := s.mustRestore(c); err != nil {
+			return err
+		}
+	}
 	s.state, s.lastError = state, nil
 	if state == stateStopping {
 		s.stopped = nil
@@ -147,8 +154,8 @@ func (s *Server) begin(state string, fn func(ctx context.Context, c *configurati
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if state == stateStopping {
-			s.stopped.Error = failure
+		if record != nil {
+			record(failure)
 		}
 		if end == stateError {
 			s.lastError = failure
@@ -173,7 +180,7 @@ func ended(err error) (string, error) {
 func (s *Server) restore() error {
 	return s.begin(stateRestoring, func(ctx context.Context, c *configuration) (string, error) {
 		return ended(s.applyLatest(ctx, c))
-	})
+	}, nil)
 }
 
 func (s *Server) applyLatest(ctx context.Context, c *configuration) error {
@@ -185,10 +192,20 @@ func (s *Server) applyLatest(ctx context.Context, c *configuration) error {
 	if m.BaseImage != c.BaseImage {
 		return fmt.Errorf("snapshot %s was made from image %q, not from %q", m.ID, m.BaseImage, c.BaseImage)
 	}
+	// Written before anything changes, so that no failure or restart can leave
+	// a half restored system looking whole.
+	s.mu.Lock()
+	before := s.snapshot
+	s.mu.Unlock()
+	if err := s.record(before, true); err != nil {
+		return err
+	}
 	if err := snapshot.Apply(ctx, c.store, c.Domain, s.Root, idx, envdiff.DefaultExcludes()); err != nil {
 		return err
 	}
-	s.setSnapshot(m.ID)
+	if err := s.record(m.ID, false); err != nil {
+		return err
+	}
 	s.keepClaudeHistory()
 	return nil
 }
@@ -196,13 +213,21 @@ func (s *Server) applyLatest(ctx context.Context, c *configuration) error {
 func (s *Server) snapshotNow() error {
 	return s.begin(stateSnapshotting, func(ctx context.Context, c *configuration) (string, error) {
 		return ended(s.save(ctx, c))
-	})
+	}, nil)
 }
 
 func (s *Server) save(ctx context.Context, c *configuration) error {
 	s.mu.Lock()
 	parent, host := s.snapshot, s.hostname
 	s.mu.Unlock()
+	// The new ID has to sort after what is already there.
+	if parent == "" {
+		id, _, err := snapshot.LatestTime(ctx, c.store, c.Session)
+		if err != nil && !errors.Is(err, snapshot.ErrNoSnapshot) {
+			return err
+		}
+		parent = id
+	}
 	idx, err := snapshot.Capture(ctx, c.store, c.Domain, s.Root, s.base, envdiff.DefaultExcludes())
 	if err != nil {
 		return err
@@ -215,8 +240,9 @@ func (s *Server) save(ctx context.Context, c *configuration) error {
 	if err := snapshot.Save(ctx, c.store, c.Domain, m, idx); err != nil {
 		return err
 	}
+	// It is saved, and is the next one's parent even if that cannot be noted.
 	s.setSnapshot(m.ID)
-	return nil
+	return s.record(m.ID, false)
 }
 
 func (s *Server) setSnapshot(id string) {
@@ -225,35 +251,96 @@ func (s *Server) setSnapshot(id string) {
 	s.snapshot = id
 }
 
-func (s *Server) stopJob() error {
-	return s.begin(stateStopping, func(ctx context.Context, _ *configuration) (string, error) {
+// stopJob begins stopping the job, or, given the ID of a stop it already knows,
+// reports on that one: done is its result once it is over. A caller that lost
+// the answer can so ask again without stopping anything twice.
+func (s *Server) stopJob(id string) (done *Stopped, err error) {
+	s.stopGate.Lock()
+	defer s.stopGate.Unlock()
+	s.mu.Lock()
+	result, known := s.stops[id]
+	if !known && id != "" {
+		s.remember(id)
+	}
+	s.mu.Unlock()
+	if known {
+		return result, nil // nil while it runs
+	}
+
+	var wasRunning bool
+	err = s.begin(stateStopping, func(ctx context.Context, _ *configuration) (string, error) {
 		// The job's own StopTimeout bounds this.
-		wasRunning, _, err := s.jobs.Stop(ctx)
-		s.mu.Lock()
-		s.stopped = &Stopped{WasRunning: wasRunning}
-		s.mu.Unlock()
+		var err error
+		wasRunning, _, err = s.jobs.Stop(ctx)
 		// The job is still there to be stopped again; nothing is broken.
 		if errors.Is(err, job.ErrStopTimeout) {
 			return stateReady, err
 		}
 		return ended(err)
+	}, func(failure *Failure) {
+		s.stopped = &Stopped{ID: id, WasRunning: wasRunning, Error: failure}
+		if id != "" {
+			s.stops[id] = s.stopped
+		}
 	})
+	if err != nil {
+		s.mu.Lock()
+		delete(s.stops, id)
+		s.mu.Unlock()
+	}
+	return nil, err
+}
+
+// remember notes a stop under way, forgetting the oldest ones. It is called
+// with mu held.
+func (s *Server) remember(id string) {
+	s.stops[id] = nil
+	s.stopIDs = append(s.stopIDs, id)
+	if len(s.stopIDs) > keptStops {
+		delete(s.stops, s.stopIDs[0])
+		s.stopIDs = s.stopIDs[1:]
+	}
+}
+
+// stopForExit stops the job before the agent leaves: the container ends with the
+// agent, and the kernel would kill what is still running in it.
+func (s *Server) stopForExit() {
+	// Under opGate, so that no start is under way and none follows.
+	s.opGate.Lock()
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
+	s.opGate.Unlock()
+
+	if wasRunning, _, err := s.jobs.Stop(context.Background()); err != nil {
+		log.Printf("leaving the job running: %s", s.redact(err.Error()))
+	} else if wasRunning {
+		log.Print("stopped the job")
+	}
 }
 
 // startJob runs start unless an operation is changing or reading the session.
 func (s *Server) startJob(start func() error) error {
 	s.opGate.Lock()
 	defer s.opGate.Unlock()
-	s.mu.Lock()
-	busy, conf := s.busy(), s.conf
-	s.mu.Unlock()
-	switch {
-	case conf == nil:
-		return errNotConfigured
-	case busy:
-		return errBusy
+	if err := s.mayStart(); err != nil {
+		return err
 	}
 	return start()
+}
+
+func (s *Server) mayStart() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.closing:
+		return errClosing
+	case s.conf == nil:
+		return ErrNotConfigured
+	case s.busy():
+		return ErrBusy
+	}
+	return s.mustRestore(s.conf)
 }
 
 // rename gives the node, without restarting it, the name it will keep.
