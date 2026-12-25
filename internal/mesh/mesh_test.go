@@ -192,6 +192,18 @@ func TestDeleteDeviceByHostname(t *testing.T) {
 	})
 }
 
+func TestSessionDevicesAreThoseWithTheTag(t *testing.T) {
+	a := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/api/v2/tailnet/-/devices", r.URL.Path)
+		io.WriteString(w, `{"devices":[
+			{"id":"1","nodeId":"n1","hostname":"a","name":"a.example.ts.net","tags":["tag:x","tag:satchel"]},
+			{"id":"2","nodeId":"n2","hostname":"b","tags":["tag:satchel-cli"]},{"id":"3","nodeId":"n3","hostname":"laptop"}]}`)
+	})
+	got, err := a.SessionDevices(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []SessionDevice{{ID: "n1", Name: "a.example.ts.net", Hostname: "a"}}, got)
+}
+
 func TestDeleteDeviceByID(t *testing.T) {
 	for what, c := range map[string]struct {
 		get, del int

@@ -239,6 +239,37 @@ type device struct {
 	Tags     []string `json:"tags"`
 }
 
+func (a *API) devices(ctx context.Context) ([]device, error) {
+	var reply struct {
+		Devices []device `json:"devices"`
+	}
+	if err := a.call(ctx, http.MethodGet, []string{"tailnet", a.Tailnet, "devices"}, nil, &reply); err != nil {
+		return nil, fmt.Errorf("list tailnet devices: %w", err)
+	}
+	return reply.Devices, nil
+}
+
+// SessionDevice is a device with the session tag. Whoever runs it chose its names.
+type SessionDevice struct {
+	ID             string // what DeleteDevice takes
+	Name, Hostname string
+}
+
+// SessionDevices returns every device with the session tag.
+func (a *API) SessionDevices(ctx context.Context) ([]SessionDevice, error) {
+	devices, err := a.devices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var all []SessionDevice
+	for _, d := range devices {
+		if slices.Contains(d.Tags, tagSession) {
+			all = append(all, SessionDevice{ID: d.NodeID, Name: d.Name, Hostname: d.Hostname})
+		}
+	}
+	return all, nil
+}
+
 // DeleteDeviceByHostname removes the session devices called hostname; it is not
 // an error if there are none. A device of that name without the session tag is
 // one of the user's own machines: it is left alone and reported as an error.
@@ -246,14 +277,12 @@ func (a *API) DeleteDeviceByHostname(ctx context.Context, hostname string) error
 	if hostname == "" {
 		return errors.New("delete tailnet device: no hostname")
 	}
-	var reply struct {
-		Devices []device `json:"devices"`
-	}
-	if err := a.call(ctx, http.MethodGet, []string{"tailnet", a.Tailnet, "devices"}, nil, &reply); err != nil {
-		return fmt.Errorf("list tailnet devices: %w", err)
+	devices, err := a.devices(ctx)
+	if err != nil {
+		return err
 	}
 	var errs []error
-	for _, d := range reply.Devices {
+	for _, d := range devices {
 		if d.Hostname != hostname {
 			continue
 		}

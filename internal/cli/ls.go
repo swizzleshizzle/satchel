@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -14,10 +15,12 @@ import (
 	"satchel/internal/backend"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
+	"satchel/internal/mesh"
 	"satchel/internal/move"
 	"satchel/internal/provider/vast"
 	"satchel/internal/session"
 	"satchel/internal/snapshot"
+	"satchel/internal/starts"
 	"satchel/internal/store"
 )
 
@@ -33,10 +36,16 @@ func newListCmd() *cobra.Command {
 			if err == nil {
 				err = runList(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), e.store, e.domain, time.Now())
 				warnSharedAccount(cmd.ErrOrStderr(), e.config.Replicas)
+				h := home{dir: config.Dir(), starts: starts.New(filepath.Join(config.Dir(), startsFolder))}
+				var rentals move.Provider
 				// Without a key nothing can have been rented.
 				if e.config.Vast.APIKey != "" {
-					home{dir: config.Dir()}.warnStrays(cmd.Context(), cmd.ErrOrStderr(), "",
-						move.Stored{Store: e.store, Domain: e.domain}, vast.New(e.config.Vast, nil))
+					rentals = vast.New(e.config.Vast, nil)
+					h.warnStrays(cmd.Context(), cmd.ErrOrStderr(), "", move.Stored{Store: e.store, Domain: e.domain}, rentals)
+				}
+				if e.config.Tailscale.OAuthClientID != "" {
+					h.warnUnknown(cmd.Context(), cmd.ErrOrStderr(),
+						mesh.NewAPI(cmd.Context(), e.config.Tailscale).SessionDevices, rentals)
 				}
 			}
 			if err != nil {
