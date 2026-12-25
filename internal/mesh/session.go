@@ -44,16 +44,9 @@ func (n *Node) DialSession(ctx context.Context, peer, port string) (net.Conn, st
 	if err != nil || !tsaddr.IsTailscaleIP(ip) {
 		return nil, "", fmt.Errorf("%q is not a tailnet address, so it is not connected to", peer)
 	}
-	// Without a port, or an address that is no node's could be taken for one that
-	// a node here connects from.
-	who, err := n.WhoIs(ctx, peer)
-	switch {
-	case err != nil:
+	id, err := n.sessionAt(ctx, peer)
+	if err != nil {
 		return nil, "", err
-	case !slices.Contains(who.Tags, tagSession):
-		return nil, "", fmt.Errorf("the device at %s does not have %s, so it is not connected to", peer, tagSession)
-	case who.ID == "":
-		return nil, "", fmt.Errorf("identify %s: the node has no ID", peer)
 	}
 	conn, err := n.tailnet(ctx, "tcp", net.JoinHostPort(peer, port))
 	if err != nil {
@@ -63,7 +56,31 @@ func (n *Node) DialSession(ctx context.Context, peer, port string) (net.Conn, st
 	if from, ok := addrOf(conn.LocalAddr()); !ok || !slices.Contains(n.own(), from) {
 		return nil, "", errors.Join(fmt.Errorf("dial %s: the connection did not go through the tailnet", peer), conn.Close())
 	}
-	return conn, who.ID, nil
+	// The address may have gone to another node before the connection was made.
+	now, err := n.sessionAt(ctx, peer)
+	if err == nil && now != id {
+		err = fmt.Errorf("dial %s: another device has taken the address", peer)
+	}
+	if err != nil {
+		return nil, "", errors.Join(err, conn.Close())
+	}
+	return conn, id, nil
+}
+
+// sessionAt returns the ID of the session's node at peer.
+func (n *Node) sessionAt(ctx context.Context, peer string) (string, error) {
+	// Without a port, or an address that is no node's could be taken for one that
+	// a node here connects from.
+	who, err := n.WhoIs(ctx, peer)
+	switch {
+	case err != nil:
+		return "", err
+	case !slices.Contains(who.Tags, tagSession):
+		return "", fmt.Errorf("the device at %s does not have %s, so it is not spoken to", peer, tagSession)
+	case who.ID == "":
+		return "", fmt.Errorf("identify %s: the node has no ID", peer)
+	}
+	return who.ID, nil
 }
 
 // LocalPeer returns the address that the other end of conn, a connection made to
