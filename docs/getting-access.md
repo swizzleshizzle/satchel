@@ -33,7 +33,7 @@ TS_OAUTH_CLIENT_SECRET=
 VAST_API_KEY=
 ```
 
-This file never goes in the repo.
+This file never goes in the repo. satchel does not read it: [setup.md](setup.md#4-create-the-config) shows where each value goes in satchel's config.
 
 ## 2. Cloudflare R2
 
@@ -52,7 +52,7 @@ Limiting the token to one bucket matters: in this first version, the rented GPU 
 
 Cloudflare has no setting that stops R2 at a limit, so there are two safeguards:
 
-- **Satchel stops at 9 GB.** Before every upload, it checks how much the whole bucket holds. If the upload would pass 9 GB, it refuses and tells you, and nothing is uploaded. It warns you from 7.2 GB, and `satchel ls` always shows the current total. Only you can raise the limit, by editing satchel's config file. Until satchel is built, nothing uses the bucket except a tiny test of your key.
+- **Satchel has a 9 GB cap.** It keeps count of what the whole bucket holds. It keeps 5% of the cap back, so an upload that would pass 8.55 GB is refused before it is sent, and you are told. It warns you from about 6.8 GB, and `satchel ls` shows the current total. Only you can raise the limit, by editing satchel's config file.
 - **Cloudflare emails you if any charge appears.** Set this up now: **Manage Account → Billing → Billable Usage → Create budget alert**. Enter the lowest amount it accepts and your email. This alert covers your whole Cloudflare account and doesn't stop usage, so treat it as a backup.
 
 You can check the bucket yourself under its **Metrics** tab. If you did go over, the checkout page lists $0.015 per GB per month, so 1 GB over for a whole month is about 2 cents.
@@ -105,7 +105,7 @@ If a training run ever needs something on your home network, add a rule for that
 
 1. Create an account at [cloud.vast.ai](https://cloud.vast.ai).
 2. Go to **Billing → Add Credit** and add **$10** (the minimum is $5).
-3. On the Billing page, leave automatic billing off and turn on the low-balance email. Vast has no spending cap, so prepaid credit is your main limit.
+3. On the Billing page, leave automatic billing off and turn on the low-balance email, set at about $2. Vast has no spending cap, so prepaid credit is your main limit.
 4. Open [Keys](https://cloud.vast.ai/manage-keys/), then under **API Keys** select **+New**. Name it `satchel` and allow only:
    - `misc` (search for machines)
    - `instance_read`
@@ -116,7 +116,7 @@ If a training run ever needs something on your home network, add a rule for that
 
 ## 5. Finish
 
-Tell Claude the file is ready. It will test each key and report only whether it works.
+Go on with [setup.md](setup.md), which copies these values into satchel's config.
 
 You don't need a Hugging Face account, because the example model should download without one. You'll sign in to Claude Code once, inside your first session.
 
@@ -144,7 +144,9 @@ The hours and data sizes are guesses. The rates are real: they come from verifie
 | RTX 3090 | $0.27–0.48 per hour |
 | RTX 4090 | $0.71–1.37 per hour, including 100 GB of disk |
 | Moving data on or off a rented machine | $0.01–0.05 per GB |
-| R2 storage | $0 up to 10 GB; satchel stops at 9 GB. Downloads are free |
+| R2 storage | $0 up to 10 GB; satchel's cap is 9 GB. Downloads are free |
+
+Vast charges for traffic per GB, both ways: about $0.01 per GB in the middle, and up to $0.05. satchel prints the price before it rents.
 
 For example, 10 hours a month on an RTX 4090 comes to roughly $7–14, plus data transfer.
 

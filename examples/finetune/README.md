@@ -34,9 +34,10 @@ ssh root@satchel-demo tail -f /work/.satchel/job.log  # follow it
 | `--keep` | 2 | checkpoints to keep |
 | `--tiny` | off | toy model on the CPU, no downloads, for the tests |
 
-The first run downloads the model (about 1 GB) and about 20 MB of text. Both are
-part of the session, so they move along with it and use up storage once. A stop
-during that first download takes effect only after the model has loaded.
+The first run downloads the model (about 1 GB) and about 20 MB of text into the
+Hugging Face cache. satchel does not save that cache, so both are downloaded again
+on each new machine and use none of your storage. A stop during a download takes
+effect only after the model has loaded.
 
 ## The two rules
 
@@ -80,8 +81,8 @@ the trained adapter, set up the model with the same `LoraConfig` and call
 
 On a different GPU model, losses can differ slightly in the last digits, and
 those differences can grow as training goes on, because different chips round
-differently. A move between a machine with a GPU and one without also changes
-which random numbers dropout gets. The step, the data order and the trained
+differently. Carrying a checkpoint between a GPU and the CPU also changes which
+random numbers dropout gets. The step, the data order and the trained
 weights so far carry over exactly.
 
 ## Tests

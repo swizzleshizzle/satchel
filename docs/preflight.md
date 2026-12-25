@@ -8,7 +8,7 @@ Checks made for the first version, on real hardware and with real accounts.
 | Go on the home machine | go1.27.5. Meets `tailscale.com`'s minimum (1.27.5) | 2026-12-24 |
 | Accounts and keys | **Pass**, all three services, see below | 2026-12-24 |
 | Vast.ai search API | **Settled**, see below | 2026-12-24 |
-| Vast.ai create call (`PUT` or `POST`, quoting in `env`) | Not done, needs a key and a short rental | |
+| Vast.ai create call (`PUT` or `POST`, quoting in `env`) | **Settled**, see "Renting a machine" below | 2026-12-24 |
 
 ## Base image
 

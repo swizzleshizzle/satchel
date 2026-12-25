@@ -1,0 +1,82 @@
+# satchel
+
+satchel moves a training session from your own GPU machine to a rented one, and back.
+
+It is for people who train models at home and sometimes need a bigger GPU. You work in a Linux container, a *session*. When you move it, your files, the packages you installed and your checkpoints go with it, and your training job starts again where it stopped. You don't rebuild the environment on the rented machine.
+
+`satchel` is a working name.
+
+## A two-minute tour
+
+```bash
+satchel new demo                     # a session on your home machine
+ssh root@satchel-demo                # work in /work, pip install what you need
+
+satchel run demo -- python /work/finetune/train.py --out /work/ckpt
+satchel ls                           # what exists, where it runs, how safe it is
+satchel snapshot demo                # save the files now
+
+satchel move demo --to vast --gpu RTX_4090 --max-price 1.0
+ssh root@satchel-demo                # same name, now on the rented machine
+satchel move demo --to local         # back home; the rented machine is destroyed
+
+satchel stop demo                    # the job saves a checkpoint and exits
+
+satchel up demo                      # after a reboot: start the session again...
+satchel run demo                     # ...and its job
+```
+
+For the training script, copy [the example](examples/finetune/README.md) into the session first.
+
+A move stops your job with `SIGTERM`, saves the session, rents a machine, restores the session there and starts the job again. **A rented machine bills by the hour until you move back**, plus traffic per GB. satchel prints both prices before it rents, and does not ask you to confirm.
+
+## What you need
+
+- A **home machine**: Linux or WSL2 with Docker and an NVIDIA GPU
+- **Tailscale**, which connects your machines and sessions
+- For moving: a **Cloudflare R2** bucket (or other S3-compatible storage) and a **Vast.ai** account with prepaid credit
+- Go 1.27.5 or newer, to build it
+
+## Guides
+
+- [Setup](docs/setup.md): install, configure, first session, what to do when a move goes wrong
+- [Getting access](docs/getting-access.md): the accounts, the keys and a budget
+- [Example](examples/finetune/README.md): a fine-tune that survives a move
+
+## How your data is kept
+
+- **Encrypted** on your machine before it is stored. Each session has its own key.
+- **Two copies**, once you add an R2 replica: one in a folder on the home machine, one in R2. A rented machine writes only to R2, so run `satchel check <name>` after moving back to copy that work home. `check` verifies the latest snapshot in every copy and repairs what it can.
+- **A 9 GB cap** on R2, so you aren't charged by surprise. satchel keeps 5% back and refuses uploads that would pass 8.55 GB. It warns from about 6.8 GB. The cap counts everything in the bucket. The provider does not enforce it, so set a billing alert too.
+- **Saved when you ask.** A snapshot is taken by `satchel snapshot` and by a move, not on a timer.
+
+## Limits of this first version
+
+**Storage**
+
+- Old snapshots are never deleted, so storage only grows until it reaches the cap. To raise it, set `limit_gb` under the replica in `~/.satchel/config.toml`. Storage beyond your provider's free allowance costs money.
+
+**What moves and what doesn't**
+
+- Hard links become separate files, sparse files come back at full size, and extended attributes are lost.
+- Files that hold another tool's credentials never travel: `/root/.ssh`, `.netrc`, `.git-credentials`, the Hugging Face token and SSH host keys. Log in again after a move. Claude Code's login is the exception: it is sent separately and kept in memory.
+- `/tmp`, `/var/tmp`, `/mnt`, `/media`, the apt package cache and the Hugging Face download cache (`/root/.cache/huggingface/hub`) are not saved. Models and dataset files in it are downloaded again on the new machine.
+
+**Jobs**
+
+- Only the job started with `satchel run` restarts after a move, and only scripts that save on `SIGTERM` and resume from their newest checkpoint carry on. One job per session.
+- The signal goes to the job's main process. A launcher whose workers start sessions of their own (`torchrun` does) has to pass the signal on and wait for its workers; `torchrun` does wait.
+- A script that leaves a background process behind takes 30 seconds longer to stop. A trainer behind a pipe may hear the signal up to 30 seconds late.
+
+**Machines**
+
+- An image covers one range of GPU architectures. RTX 50 cards don't work with the default image, and satchel won't rent them.
+- A session with a very busy home folder may fail to save with `filesystem kept changing during the scan`. Try again when it's quieter.
+- `satchel move` was tested end to end against a stand-in for Vast on the home server, not yet with a paid rental.
+- One home machine per store. Two home machines sharing a bucket are not protected from each other.
+- Sessions' SSH offers a shell and commands only: no `scp`, `sftp` or port forwarding.
+
+**Security**
+
+- Rented hosts hold the R2 key and the session's keys while they run. The R2 key can read, write and delete anything in that bucket. Only datacenter hosts are rented.
+- Tailnets that require network flow or audit logging refuse satchel's nodes, because satchel turns Tailscale's log upload off.
