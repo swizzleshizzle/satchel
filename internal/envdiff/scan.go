@@ -103,6 +103,10 @@ func Scan(root string, ex Excludes) (BaseIndex, error) {
 	if err := ex.validate(); err != nil {
 		return nil, err
 	}
+	// Clean would turn "" into the current folder.
+	if root == "" {
+		return nil, errors.New("scan root: empty path")
+	}
 	root = filepath.Clean(root)
 	info, err := os.Lstat(root)
 	if err != nil {
@@ -195,22 +199,22 @@ func (w *walker) record(folder *os.File, p string, entries []fs.DirEntry) error 
 		if w.ex.Match(child) {
 			continue
 		}
-		if err := w.add(fmt.Sprintf("%s/%d/%s", fdDir, folder.Fd(), entry.Name()), child, entry.Type()); err != nil {
+		if err := w.add(fmt.Sprintf("%s/%d/%s", fdDir, folder.Fd(), entry.Name()), child); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (w *walker) add(via, p string, listed fs.FileMode) error {
+// add records one entry. Only the lstat says what it is: for a mount point the
+// listing reports the type underneath, and the folder's ctime check already
+// catches an entry that was replaced since the listing.
+func (w *walker) add(via, p string) error {
 	info, err := os.Lstat(via)
 	if err != nil {
 		return fmt.Errorf("%s: %w", p, changed(err))
 	}
 	kind := info.Mode().Type()
-	if kind != listed {
-		return fmt.Errorf("%s: %w", p, errChanged)
-	}
 	if kind != 0 && kind != fs.ModeDir && kind != fs.ModeSymlink {
 		return nil // sockets, pipes and devices
 	}

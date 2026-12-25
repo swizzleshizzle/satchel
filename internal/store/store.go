@@ -91,9 +91,10 @@ type Store struct {
 
 	// gate is a lock over the counts in quotas. It makes checking and reserving
 	// on several replicas one step, and is held while a replica is measured, so
-	// that no write can start during a reading. It is never held while data is
-	// sent, nor needed to finish a write. A channel, so that a caller whose
-	// context ends can stop waiting for it.
+	// that no counted write can start during a reading (a write to replicas
+	// without a cap does not take it). It is never held while data is sent, nor
+	// needed to finish a write. A channel, so that a caller whose context ends
+	// can stop waiting for it.
 	gate   chan struct{}
 	quotas map[string]*quota // by replica name; only the limited ones
 }
@@ -442,8 +443,9 @@ type sealedObject struct {
 }
 
 // PutSealed stores v, encrypted, under name on all replicas. It writes them in
-// reverse order, so the one reads prefer changes last: if a write fails part way
-// and that replica holds a valid old copy, the old value stays in effect.
+// reverse order, so the one reads prefer changes last: if a write fails part way,
+// and that replica holds a valid old copy and answers reads, the old value stays
+// in effect.
 // Callers must not write one name from two places at once, or replicas can be
 // left disagreeing.
 func (s *Store) PutSealed(ctx context.Context, d crypt.Domain, name string, v any) error {

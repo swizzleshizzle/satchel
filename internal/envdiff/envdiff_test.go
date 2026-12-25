@@ -340,6 +340,18 @@ func TestScanFailsOnBadRoot(t *testing.T) {
 	assert.ErrorContains(t, err, "not a folder")
 }
 
+func TestScanRefusesAnEmptyRoot(t *testing.T) {
+	// The current folder is a good root, so this would otherwise succeed.
+	t.Chdir(t.TempDir())
+
+	idx, err := Scan("", nil)
+	assert.ErrorContains(t, err, "empty path")
+	assert.Nil(t, idx)
+	changes, err := Diff("", BaseIndex{}, nil)
+	assert.ErrorContains(t, err, "empty path")
+	assert.Nil(t, changes)
+}
+
 func TestScanCopesWithVanishingEntries(t *testing.T) {
 	// A session keeps writing while it is scanned.
 	root := t.TempDir()
