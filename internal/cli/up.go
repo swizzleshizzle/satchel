@@ -437,8 +437,12 @@ func (h home) rejoin(ctx context.Context, agents func(hostname, holder string) s
 }
 
 // unplugHere deletes the tailnet devices of the container here, which is about to
-// get a new one.
+// get a new one. Without its secret nothing is deleted: then no agent can be heard,
+// and the one here may be well.
 func (h home) unplugHere(ctx context.Context, name string) error {
+	if _, err := h.starts.Known(name, "local").Secrets(); err != nil {
+		return err
+	}
 	for _, gone := range []string{containerName(name), containerName(name) + "-incoming"} {
 		if err := h.forget(ctx, gone); err != nil {
 			return err

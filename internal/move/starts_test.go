@@ -200,3 +200,14 @@ type listed struct {
 }
 
 func (l listed) List(context.Context) ([]vast.Instance, error) { return l.all, nil }
+
+// The rollback cannot hear the agent here without its secret, and must not take
+// that for a lost one.
+func TestALostRecordCostsTheAgentHereNoDevice(t *testing.T) {
+	w := newWorld(t)
+	w.fail(arriving+" restore", errors.New("boom"))
+	w.on["unpause "+home] = func(context.Context) error { return w.m.Starts.Remove("demo", "run-home") }
+	require.ErrorIs(t, w.toVast(), proof.ErrUnknown)
+	w.has("unpause " + home)
+	w.hasNot("delete "+home, "rekey "+home)
+}

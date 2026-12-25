@@ -3,7 +3,10 @@ package cli
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -192,4 +195,32 @@ func TestTakeOverGoesOnIfTheDeviceCannotBeDeleted(t *testing.T) {
 func (w watchedTailnet) DeleteDevice(ctx context.Context, id string) error {
 	w.before(id)
 	return w.rigTailnet.DeleteDevice(ctx, id)
+}
+
+// Without the secret nobody can be heard, which says nothing about the agent.
+func TestARecordThatCannotBeReadCostsNoDevice(t *testing.T) {
+	for what, spoil := range map[string]func(r *rig, dir string){
+		"damaged": func(r *rig, dir string) {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "demo", r.state.RunID), []byte("{}"), 0o600))
+		},
+		"lost, and docker does not say": func(r *rig, dir string) {
+			require.NoError(t, os.RemoveAll(dir))
+			r.fail["proofSecret"] = errors.New("docker is busy")
+		},
+	} {
+		for _, status := range []string{"running", "paused", "exited"} {
+			r, dir := newRig(t), t.TempDir()
+			r.h.starts = starts.New(dir)
+			require.NoError(t, r.newSession())
+			spoil(r, dir)
+			r.state.Status, r.fail["status"], r.forgot = status, errors.New("no answer"), nil
+			r.keys = nil
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			err := runUp(ctx, r.h, "demo", false, "")
+			cancel()
+			assert.ErrorContains(t, err, dir, "%s, %s: it says where to look", what, status)
+			assert.Empty(t, r.forgot, "%s, %s", what, status)
+			assert.Empty(t, r.keys, "%s, %s", what, status)
+		}
+	}
 }

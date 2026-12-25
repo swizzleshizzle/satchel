@@ -258,6 +258,11 @@ func (v *toVast) restoreHome(ctx context.Context) error {
 // that has just come back does not cost it its device.
 func (m *Mover) reconnect(ctx context.Context, p *patience, session string, a AgentAPI) error {
 	name := containerName(session)
+	// Without its secret the agent cannot be heard, however well it is, so it
+	// would lose its device for nothing.
+	if _, err := m.Starts.Known(session, "local").Secrets(); err != nil {
+		return fmt.Errorf("reconnect the agent: %w", err)
+	}
 	err := m.persist(ctx, p, "reconnect the agent here", meshRefused, func(ctx context.Context) error {
 		var err error
 		for spent := time.Duration(0); spent < answerFor; spent += answerEvery {
