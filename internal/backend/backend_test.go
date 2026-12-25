@@ -514,17 +514,27 @@ func TestLocalPutSyncsFolders(t *testing.T) {
 }
 
 func TestLocalPutReportsFailedSync(t *testing.T) {
-	root := t.TempDir()
 	broken := errors.New("disk trouble")
-	for _, bad := range []string{filepath.Join(root, "chunks", "ab"), filepath.Join(root, "chunks"), root} {
-		recordSyncs(t, func(dir string) error {
-			if dir == bad {
-				return broken
-			}
-			return nil
+	// One subtest per level, so that each restores the hook before the next.
+	for what, parts := range map[string][]string{
+		"the object's folder": {"chunks", "ab"},
+		"the folder above it": {"chunks"},
+		"the root":            nil,
+	} {
+		t.Run(what, func(t *testing.T) {
+			root := t.TempDir()
+			bad := filepath.Join(append([]string{root}, parts...)...)
+			synced := recordSyncs(t, func(dir string) error {
+				if dir == bad {
+					return broken
+				}
+				return nil
+			})
+			err := NewLocal("home", root).Put(context.Background(), "chunks/ab/abcd", []byte("x"))
+			assert.ErrorIs(t, err, broken)
+			require.NotEmpty(t, *synced)
+			assert.Equal(t, bad, (*synced)[len(*synced)-1], "another folder's failure was reported")
 		})
-		err := NewLocal("home", root).Put(context.Background(), "chunks/ab/abcd", []byte("x"))
-		assert.ErrorIs(t, err, broken, bad)
 	}
 }
 
