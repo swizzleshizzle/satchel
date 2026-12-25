@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -543,6 +544,67 @@ func TestCheckDetailNamesTheWeakestAndTheLost(t *testing.T) {
 	health, _, err = s.CheckDetail(ctx, domain, []crypt.ID{weak})
 	require.NoError(t, err)
 	assert.Equal(t, 1, health.MinCopies)
+}
+
+// Every read of a replica far away is a round trip, so they must not be made one
+// after the other.
+func TestCheckReadsSeveralChunksAtOnce(t *testing.T) {
+	s, _, cloud := pair(t, -1)
+	const together = 4
+	var ids []crypt.ID
+	for i := range together {
+		id, err := s.PutChunk(ctx, domain, []byte{byte(i)})
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+	var reads atomic.Int32
+	all := make(chan struct{})
+	cloud.afterGet = func() {
+		if reads.Add(1) == together {
+			close(all)
+		}
+		select {
+		case <-all:
+		case <-time.After(10 * time.Second):
+			t.Error("a read waits for another to finish")
+		}
+	}
+	health, err := s.Check(ctx, domain, ids)
+	require.NoError(t, err)
+	assert.Equal(t, Health{Replicas: 2, Chunks: together, FullyReplicated: together, MinCopies: 2}, health)
+}
+
+func TestCheckOfManyChunksCountsAndOrders(t *testing.T) {
+	s, home, _ := pair(t, -1)
+	only := New([]backend.Backend{home}, nil, testPol)
+	var ids, lost []crypt.ID
+	want := Health{Replicas: 2}
+	for i := range 200 {
+		data := fmt.Appendf(nil, "chunk %d", i)
+		var id crypt.ID
+		var err error
+		switch {
+		case i%10 == 3:
+			id = crypt.ID{9, byte(i)}
+			lost = append(lost, id)
+			want.Lost++
+			want.Missing += 2
+		case i%10 == 7:
+			id, err = only.PutChunk(ctx, domain, data)
+			want.Repaired++
+			want.FullyReplicated++
+		default:
+			id, err = s.PutChunk(ctx, domain, data)
+			want.FullyReplicated++
+		}
+		require.NoError(t, err)
+		ids = append(ids, id)
+		want.Chunks++
+	}
+	health, found, err := s.CheckDetail(ctx, domain, append(ids, ids...))
+	require.NoError(t, err)
+	assert.Equal(t, want, health)
+	assert.Equal(t, Findings{Lost: lost}, found)
 }
 
 // A record must never claim to survive the loss of -1 backends.

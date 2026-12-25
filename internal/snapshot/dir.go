@@ -1,14 +1,11 @@
 package snapshot
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
@@ -161,33 +158,4 @@ func permissions(mode fs.FileMode) uint32 {
 		bits |= unix.S_ISVTX
 	}
 	return bits
-}
-
-// parallel is how many files are worked on at once: there can be thousands of
-// small ones, and each takes a few round trips to a replica.
-const parallel = 16
-
-// forEach calls fn for 0 to n-1, several at once. The first error cancels the
-// context of the others, stops any more from starting, and is returned.
-func forEach(ctx context.Context, n int, fn func(ctx context.Context, i int) error) error {
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	var next atomic.Int64
-	var workers sync.WaitGroup
-	for range min(parallel, n) {
-		workers.Go(func() {
-			for ctx.Err() == nil {
-				i := int(next.Add(1)) - 1
-				if i >= n {
-					return
-				}
-				if err := fn(ctx, i); err != nil {
-					cancel(err) // only the first cause is kept
-					return
-				}
-			}
-		})
-	}
-	workers.Wait()
-	return context.Cause(ctx)
 }

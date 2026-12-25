@@ -35,6 +35,7 @@ import (
 
 	"satchel/internal/crypt"
 	"satchel/internal/envdiff"
+	"satchel/internal/parallel"
 	"satchel/internal/store"
 )
 
@@ -320,7 +321,7 @@ func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root stri
 		return Index{}, err
 	}
 	files := make([]identity, len(entries)) // of the files read
-	err = forEach(ctx, len(entries), func(ctx context.Context, i int) error {
+	err = parallel.ForEach(ctx, len(entries), func(ctx context.Context, i int) error {
 		if entries[i].Deleted {
 			return nil
 		}
@@ -591,7 +592,7 @@ func newBytes(ctx context.Context, st *store.Store, d crypt.Domain, t tree, entr
 	}
 	var mu sync.Mutex // guards stored and total
 	var total int64
-	err = forEach(ctx, len(entries), func(ctx context.Context, i int) (err error) {
+	err = parallel.ForEach(ctx, len(entries), func(ctx context.Context, i int) (err error) {
 		e := entries[i]
 		if e.Deleted || !e.Mode.IsRegular() {
 			return nil

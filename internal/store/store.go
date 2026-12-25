@@ -23,6 +23,7 @@ import (
 	"satchel/internal/backend"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
+	"satchel/internal/parallel"
 )
 
 var (
@@ -739,83 +740,118 @@ func (s *Store) Check(ctx context.Context, d crypt.Domain, ids []crypt.ID) (Heal
 // fails, with no results, if a replica does not answer or a repair fails for any
 // other reason.
 func (s *Store) CheckDetail(ctx context.Context, d crypt.Domain, ids []crypt.ID) (Health, Findings, error) {
-	health := Health{Replicas: len(s.replicas), MinCopies: len(s.replicas)}
-	var found Findings
 	seen := map[crypt.ID]bool{}
-	full := map[string]bool{} // replicas that have refused a repair
+	var distinct []crypt.ID
 	for _, id := range ids {
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		health.Chunks++
-
-		name := chunkName(id)
-		var good []byte
-		var missing, corrupt []backend.Backend
-		for _, r := range s.replicas {
-			sealed, err := r.Get(ctx, name)
-			if errors.Is(err, backend.ErrNotFound) {
-				missing = append(missing, r)
-				continue
-			}
-			if err != nil {
-				return Health{}, Findings{}, fmt.Errorf("check chunk %s: %w", id, err)
-			}
-			if _, ok := openChunk(d, id, sealed); ok {
-				good = sealed
-			} else {
-				corrupt = append(corrupt, r)
-			}
-		}
-
-		// repair returns how many of the copies are still bad.
-		repair := func(bad []backend.Backend) (left int, err error) {
-			for _, r := range bad {
-				// Every further refusal would cost a billed listing.
-				if good == nil {
-					left++
-					continue
-				}
-				if full[r.Name()] {
-					left++
-					found.full(r.Name())
-					continue
-				}
-				switch err := s.write(ctx, name, good, r); {
-				case err == nil:
-					health.Repaired++
-				case errors.Is(err, ErrStorageLimit):
-					full[r.Name()] = true
-					found.full(r.Name())
-					left++
-				default:
-					return 0, fmt.Errorf("repair chunk %s: %w", id, err)
-				}
-			}
-			return left, nil
-		}
-		stillMissing, err := repair(missing)
-		if err != nil {
-			return Health{}, Findings{}, err
-		}
-		stillCorrupt, err := repair(corrupt)
-		if err != nil {
-			return Health{}, Findings{}, err
-		}
-		health.Missing += stillMissing
-		health.Corrupt += stillCorrupt
-		if stillMissing+stillCorrupt == 0 {
-			health.FullyReplicated++
-		}
-		copies := len(s.replicas) - stillMissing - stillCorrupt
-		health.MinCopies = min(health.MinCopies, copies)
-		if copies == 0 {
-			health.Lost++
-			found.Lost = append(found.Lost, id)
+		if !seen[id] {
+			seen[id] = true
+			distinct = append(distinct, id)
 		}
 	}
-	return health, found, nil
+	c := checker{
+		store:  s,
+		health: Health{Replicas: len(s.replicas), Chunks: len(distinct), MinCopies: len(s.replicas)},
+		full:   map[string]bool{},
+	}
+	// A chunk is small and a replica far away, so waiting for one answer at a
+	// time would take most of a check.
+	lost := make([]bool, len(distinct))
+	err := parallel.ForEach(ctx, len(distinct), func(ctx context.Context, i int) (err error) {
+		lost[i], err = c.chunk(ctx, d, distinct[i])
+		return err
+	})
+	if err != nil {
+		return Health{}, Findings{}, err
+	}
+	for i, id := range distinct {
+		if lost[i] {
+			c.found.Lost = append(c.found.Lost, id)
+		}
+	}
+	return c.health, c.found, nil
+}
+
+// checker is one CheckDetail. Copies are read several at a time, but repaired
+// one at a time: after a refusal no other repair is tried on that replica.
+type checker struct {
+	store *Store
+
+	mu     sync.Mutex // held for a chunk's repairs, and guards what follows
+	health Health
+	found  Findings        // Lost is left to CheckDetail, which knows the order
+	full   map[string]bool // replicas that have refused a repair
+}
+
+// chunk checks and repairs one chunk, and reports whether no valid copy exists.
+func (c *checker) chunk(ctx context.Context, d crypt.Domain, id crypt.ID) (lost bool, err error) {
+	name := chunkName(id)
+	var good []byte
+	var missing, corrupt []backend.Backend
+	for _, r := range c.store.replicas {
+		sealed, err := r.Get(ctx, name)
+		if errors.Is(err, backend.ErrNotFound) {
+			missing = append(missing, r)
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("check chunk %s: %w", id, err)
+		}
+		if _, ok := openChunk(d, id, sealed); ok {
+			good = sealed
+		} else {
+			corrupt = append(corrupt, r)
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	stillMissing, err := c.repair(ctx, id, good, missing)
+	if err != nil {
+		return false, err
+	}
+	stillCorrupt, err := c.repair(ctx, id, good, corrupt)
+	if err != nil {
+		return false, err
+	}
+	c.health.Missing += stillMissing
+	c.health.Corrupt += stillCorrupt
+	if stillMissing+stillCorrupt == 0 {
+		c.health.FullyReplicated++
+	}
+	copies := len(c.store.replicas) - stillMissing - stillCorrupt
+	c.health.MinCopies = min(c.health.MinCopies, copies)
+	if copies == 0 {
+		c.health.Lost++
+	}
+	return copies == 0, nil
+}
+
+// repair writes good, unless it is nil, to the replicas whose copy is bad, and
+// returns how many are still bad. The caller holds mu.
+func (c *checker) repair(ctx context.Context, id crypt.ID, good []byte, bad []backend.Backend) (left int, err error) {
+	for _, r := range bad {
+		if good == nil {
+			left++
+			continue
+		}
+		// Every further refusal would cost a billed listing.
+		if c.full[r.Name()] {
+			left++
+			c.found.full(r.Name())
+			continue
+		}
+		switch err := c.store.write(ctx, chunkName(id), good, r); {
+		case err == nil:
+			c.health.Repaired++
+		case errors.Is(err, ErrStorageLimit):
+			c.full[r.Name()] = true
+			c.found.full(r.Name())
+			left++
+		default:
+			return 0, fmt.Errorf("repair chunk %s: %w", id, err)
+		}
+	}
+	return left, nil
 }
 
 func (f *Findings) full(replica string) {

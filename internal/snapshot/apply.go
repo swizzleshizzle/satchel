@@ -18,6 +18,7 @@ import (
 
 	"satchel/internal/crypt"
 	"satchel/internal/envdiff"
+	"satchel/internal/parallel"
 	"satchel/internal/store"
 )
 
@@ -162,7 +163,7 @@ func Apply(ctx context.Context, st *store.Store, d crypt.Domain, root string, id
 			return err
 		}
 	}
-	err = forEach(ctx, len(files), func(ctx context.Context, i int) error {
+	err = parallel.ForEach(ctx, len(files), func(ctx context.Context, i int) error {
 		return step(ctx, files[i], func() error {
 			return replace(t, files[i], func(dir int, tmp string) error {
 				return writeFile(ctx, st, d, dir, tmp, files[i])
