@@ -123,7 +123,9 @@ func (c *Client) StopJob(ctx context.Context) (wasRunning bool, err error) {
 			failed = c.call(ctx, "stop job", http.MethodPost, "/v1/job/stop", stopRequest{id}, &reply)
 			var refused *statusError
 			switch {
-			case errors.As(failed, &refused):
+			// 503 is the agent not knowing who asked: it did nothing, and
+			// that is worth asking again.
+			case errors.As(failed, &refused) && refused.code != http.StatusServiceUnavailable:
 				return false, failed
 			case failed != nil:
 			case reply.Done != nil:

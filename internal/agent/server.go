@@ -77,7 +77,6 @@ type Server struct {
 	jobs                                                    *job.Manager
 	start                                                   func(ctx context.Context, hostname, authKey, stateDir string) (Node, error)
 	run                                                     func(ctx context.Context, args ...string) ([]byte, error)
-	gate                                                    Gate // nil asks the tailnet
 	joinTimeout, retryMin, retryMax                         time.Duration
 
 	session string

@@ -397,8 +397,12 @@ func TestGateAsksTheTailnet(t *testing.T) {
 	// The user's own machines may use SSH, not the control API.
 	h.node().setPeer(userPeer, nil)
 	assert.Equal(t, http.StatusForbidden, get())
+	// Not knowing who asks is not a refusal, and nothing is done.
 	h.node().setPeer(cliPeer, errors.New("who knows"))
-	assert.Equal(t, http.StatusForbidden, get())
+	assert.Equal(t, http.StatusServiceUnavailable, get())
+	err := c.Configure(t.Context(), settings(t))
+	assert.ErrorContains(t, err, "503")
+	assert.Nil(t, h.s.configured(), "the handler never ran")
 }
 
 type addressless struct{ net.Conn }

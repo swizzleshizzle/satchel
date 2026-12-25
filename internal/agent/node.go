@@ -103,14 +103,14 @@ func (s *Server) allowUser(n Node) func(remoteAddr string) bool {
 }
 
 // allowControl is the access rule of the control API on n.
-func allowControl(n Node) Gate {
-	return func(r *http.Request) bool {
+func allowControl(n Node) access {
+	return func(r *http.Request) (bool, error) {
 		peer, err := whois(n, r.RemoteAddr)
 		if err != nil {
-			log.Printf("refused: %v", err)
-			return false
+			log.Printf("not served: %v", err)
+			return false, err
 		}
-		return mesh.AllowControl(peer)
+		return mesh.AllowControl(peer), nil
 	}
 }
 
@@ -164,14 +164,10 @@ func (s *Server) startServices(ctx context.Context, n Node) (*services, error) {
 	if err != nil {
 		return nil, err
 	}
-	gate := s.gate
-	if gate == nil {
-		gate = allowControl(n)
-	}
 	v := &services{node: n, forwards: map[int]func(){}}
 	v.ctx, v.cancel = context.WithCancel(ctx)
 	v.http = &http.Server{
-		Handler:           s.handler(gate),
+		Handler:           s.guarded(allowControl(n)),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       time.Minute,
 		IdleTimeout:       2 * time.Minute,

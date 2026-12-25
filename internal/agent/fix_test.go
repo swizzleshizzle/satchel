@@ -504,3 +504,39 @@ func TestRefusedStopDoesNotCrowdOutResults(t *testing.T) {
 	}
 	assert.Equal(t, http.StatusOK, stop("kept"), "one of the last %d is still known", keptStops)
 }
+
+// failLookups makes the tailnet unable to say who asks, for a while.
+func failLookups(h *harness) (mended <-chan struct{}) {
+	n := h.node()
+	n.setPeer(cliPeer, errors.New("the lookup timed out"))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(50 * tick)
+		n.setPeer(cliPeer, nil)
+	}()
+	return done
+}
+
+func TestWaitStateOutlastsFailedLookups(t *testing.T) {
+	h := newHarness(t)
+	h.run()
+	c := h.client()
+	mended := failLookups(h)
+	_, err := c.WaitState(t.Context(), "idle", wait)
+	require.NoError(t, err)
+	<-mended
+}
+
+func TestStopJobOutlastsFailedLookups(t *testing.T) {
+	h := newHarness(t)
+	h.run()
+	c := h.client()
+	configure(t, c, newSettings(t))
+	startJob(t, c, savingJob, 0)
+	mended := failLookups(h)
+	was, err := c.StopJob(t.Context())
+	require.NoError(t, err)
+	assert.True(t, was)
+	<-mended
+}

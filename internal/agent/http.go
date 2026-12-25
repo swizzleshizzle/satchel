@@ -21,8 +21,16 @@ const factsTimeout = 25 * time.Second
 // Gate says whether the sender of a request may control the agent.
 type Gate func(r *http.Request) bool
 
+// access is a Gate that can also say that it could not tell, which is no answer
+// either way.
+type access func(r *http.Request) (allowed bool, err error)
+
 // handler serves the API to those gate lets through.
 func (s *Server) handler(gate Gate) http.Handler {
+	return s.guarded(func(r *http.Request) (bool, error) { return gate(r), nil })
+}
+
+func (s *Server) guarded(may access) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, _ *http.Request) {
 		writeReply(w, http.StatusOK, s.status())
@@ -41,7 +49,12 @@ func (s *Server) handler(gate Gate) http.Handler {
 		mux.HandleFunc("POST "+path, s.needConfigured(h))
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !gate(r) {
+		switch allowed, err := may(r); {
+		case err != nil:
+			// The caller may well be allowed, so it is told to try again.
+			writeReply(w, http.StatusServiceUnavailable, Failure{Message: "could not check who is asking"})
+			return
+		case !allowed:
 			writeReply(w, http.StatusForbidden, Failure{Message: "not allowed to control this agent"})
 			return
 		}
