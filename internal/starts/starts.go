@@ -243,8 +243,10 @@ func (s *Store) All() (map[string][]Start, error) {
 	return all, nil
 }
 
-// Known is the session's agents on holder, or on any if holder is "", for a
-// client that is to talk to no other. It reads them anew each time.
+// Known is the session's agents on holder, for a client that is to talk to no
+// other. A holder of "" means that it is unknown: then it is the only one that is
+// noted, and none if there are more, as one of them may be an earlier host. It
+// reads them anew each time.
 func (s *Store) Known(name, holder string) proof.Known { return known{s, name, holder} }
 
 type known struct {
@@ -256,6 +258,10 @@ func (k known) Secrets() (map[string]proof.Secret, error) {
 	all, err := k.store.Of(k.name)
 	if err != nil {
 		return nil, err
+	}
+	if k.holder == "" && len(all) > 1 {
+		return nil, fmt.Errorf("%w: satchel has started more than one for session %q, and cannot tell which has it now",
+			proof.ErrUnknown, k.name)
 	}
 	secrets := map[string]proof.Secret{}
 	for _, st := range all {

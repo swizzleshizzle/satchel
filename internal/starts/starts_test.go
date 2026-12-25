@@ -52,7 +52,7 @@ func TestKnownIsForOneHolder(t *testing.T) {
 	require.NoError(t, s.Add("demo", Start{ID: "c", Secret: unclear}))
 	require.NoError(t, s.Add("other", Start{ID: "d", Holder: Local, Secret: proof.New()}))
 	for holder, want := range map[string]map[string]proof.Secret{
-		Local: {"a": here}, "vast:7": {"b": there}, "": {"a": here, "b": there, "c": unclear},
+		Local: {"a": here}, "vast:7": {"b": there},
 	} {
 		got, err := s.Known("demo", holder).Secrets()
 		require.NoError(t, err)
@@ -62,6 +62,22 @@ func TestKnownIsForOneHolder(t *testing.T) {
 		_, err := k.Secrets()
 		assert.ErrorIs(t, err, proof.ErrUnknown)
 	}
+}
+
+// If the lease cannot be read, one of several may be an earlier host whose end was
+// never confirmed.
+func TestKnownWithoutAHolderIsTheOnlyStart(t *testing.T) {
+	s := New(t.TempDir())
+	secret := proof.New()
+	require.NoError(t, s.Add("demo", Start{ID: "a", Holder: "vast:7", Secret: secret}))
+	got, err := s.Known("demo", "").Secrets()
+	require.NoError(t, err)
+	assert.Equal(t, map[string]proof.Secret{"a": secret}, got)
+
+	require.NoError(t, s.Add("demo", Start{ID: "b", Holder: "vast:5", Secret: proof.New()}))
+	_, err = s.Known("demo", "").Secrets()
+	assert.ErrorIs(t, err, proof.ErrUnknown)
+	assert.ErrorContains(t, err, "more than one")
 }
 
 func TestRetireDeletesTheDevicesFirst(t *testing.T) {

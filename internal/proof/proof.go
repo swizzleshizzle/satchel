@@ -34,7 +34,7 @@ const (
 var (
 	// ErrUnknown reports that home has no secret to know the agent by. Trying
 	// again will not mend that.
-	ErrUnknown = errors.New("satchel has no record of starting this agent")
+	ErrUnknown = errors.New("satchel does not know which agent to expect")
 	// ErrWrong reports an answer that the agent sought would not have given.
 	ErrWrong = errors.New("its proof is wrong")
 
