@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,6 +27,8 @@ const (
 type fakeHost struct {
 	query, smi, python          string
 	queryErr, smiErr, pythonErr error
+	missing                     []string // programs that are not installed
+	probed                      []string // interpreters asked to run the probe
 }
 
 func newFakeHost(t *testing.T) *fakeHost {
@@ -39,9 +44,11 @@ func (h *fakeHost) run(_ context.Context, args ...string) ([]byte, error) {
 		return []byte(h.smi), h.smiErr
 	case strings.Join(args, " ") == "nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader":
 		return []byte(h.query), h.queryErr
-	case len(args) == 3 && args[0] == "python" && args[1] == "-c" &&
-		strings.Contains(args[2], "torch.version.cuda") &&
-		strings.Contains(args[2], "_cuda_getArchFlags") && strings.Contains(args[2], "torch.cuda.get_arch_list()"):
+	case len(args) == 3 && (args[0] == "python" || args[0] == "python3") && args[1] == "-c" && args[2] == torchProbe:
+		h.probed = append(h.probed, args[0])
+		if slices.Contains(h.missing, args[0]) {
+			return nil, &exec.Error{Name: args[0], Err: exec.ErrNotFound}
+		}
 		return []byte(h.python), h.pythonErr
 	}
 	return nil, errors.New("unexpected command: " + strings.Join(args, " "))
@@ -84,27 +91,67 @@ func TestCollectCapabilityConversion(t *testing.T) {
 }
 
 func TestCollectReadsOtherHeaderLayouts(t *testing.T) {
-	h := newFakeHost(t)
-	h.smi = "NVIDIA-SMI 610.57.04\nCUDA Version:  12.8\n"
-	got, err := h.collect(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, 12.8, got.DriverCUDA)
+	for header, want := range map[string]float64{
+		"CUDA Version:  12.8":    12.8,
+		"CUDA UMD Version: 13.2": 13.2,
+	} {
+		h := newFakeHost(t)
+		h.smi = "NVIDIA-SMI 610.57.04   " + header + "   |\n"
+		got, err := h.collect(context.Background())
+		require.NoError(t, err, header)
+		assert.Equal(t, want, got.DriverCUDA, header)
+	}
 }
 
 func TestCollectWithoutTorch(t *testing.T) {
+	cases := map[string]func(*fakeHost){
+		"no python at all":     func(h *fakeHost) { h.missing = []string{"python", "python3"} },
+		"python without torch": func(h *fakeHost) { h.python = "None\n-\n" },
+	}
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newFakeHost(t)
+			change(h)
+			got, err := h.collect(context.Background())
+			require.NoError(t, err)
+			assert.Empty(t, got.TorchArchs)
+			assert.Zero(t, got.ImageCUDA)
+			assert.Equal(t, 610, got.ComputeCap)
+		})
+	}
+}
+
+func TestCollectFallsBackToPython3(t *testing.T) {
 	h := newFakeHost(t)
-	h.python, h.pythonErr = "", errors.New("No module named 'torch'")
+	h.missing = []string{"python"}
 	got, err := h.collect(context.Background())
 	require.NoError(t, err)
-	assert.Empty(t, got.TorchArchs)
-	assert.Zero(t, got.ImageCUDA)
-	assert.Equal(t, 610, got.ComputeCap)
+	assert.Equal(t, testArchs, got.TorchArchs)
+	assert.Equal(t, []string{"python", "python3"}, h.probed)
+}
+
+func TestCollectBrokenTorch(t *testing.T) {
+	for name, cause := range map[string]error{
+		"probe exits 1":      errors.New("exit status 1"),
+		"killed":             errors.New("signal: killed"),
+		"run fails":          os.ErrPermission,
+		"its own deadline":   context.DeadlineExceeded,
+		"its own cancelling": context.Canceled,
+	} {
+		for _, missing := range [][]string{nil, {"python"}} {
+			h := newFakeHost(t)
+			h.missing, h.pythonErr = missing, fmt.Errorf("run python: %w", cause)
+			_, err := h.collect(context.Background())
+			assert.ErrorIs(t, err, cause, name)
+			// python3 is a stand-in for a missing python, not a second try.
+			assert.Len(t, h.probed, len(missing)+1, name)
+		}
+	}
 }
 
 func TestCollectTorchWithoutCUDA(t *testing.T) {
 	h := newFakeHost(t)
-	// The architecture line is empty, which must not be read as a missing line.
-	for _, out := range []string{"None\n\n", "None\r\n\r\n", "a warning\nNone\n\n"} {
+	for _, out := range []string{"None\n-\n", "None\r\n-\r\n", "a warning\nNone\n-\n"} {
 		h.python = out
 		got, err := h.collect(context.Background())
 		require.NoError(t, err, "%q", out)
@@ -114,43 +161,60 @@ func TestCollectTorchWithoutCUDA(t *testing.T) {
 }
 
 func TestCollectCUDABuildWithoutArchs(t *testing.T) {
-	h := newFakeHost(t)
-	h.python = "12.4\n\n"
-	_, err := h.collect(context.Background())
-	assert.ErrorContains(t, err, "12.4")
-	assert.ErrorContains(t, err, "no GPU architectures")
-}
-
-func TestCollectPythonContextErrors(t *testing.T) {
-	// run may bound a command with its own context, leaving Collect's ctx alive.
-	for _, cause := range []error{context.DeadlineExceeded, context.Canceled} {
+	for _, archs := range []string{"-", "", "compute_90", "[]"} {
 		h := newFakeHost(t)
-		h.pythonErr = fmt.Errorf("run python: %w", cause)
+		h.python = "12.4\n" + archs + "\n"
 		_, err := h.collect(context.Background())
-		assert.ErrorIs(t, err, cause)
+		assert.Error(t, err, "%q", archs)
+		if archs != "" { // an empty line is lost in trimming and reads as short output
+			assert.ErrorContains(t, err, "CUDA 12.4 reports no usable GPU architecture", "%q", archs)
+		}
 	}
 }
 
 func TestCollectErrors(t *testing.T) {
 	boom := errors.New("boom")
-	cases := map[string]func(*fakeHost){
-		"query fails":        func(h *fakeHost) { h.queryErr = boom },
-		"smi fails":          func(h *fakeHost) { h.smiErr = boom },
-		"no GPUs":            func(h *fakeHost) { h.query = "\n" },
-		"no comma":           func(h *fakeHost) { h.query = "No devices were found\n" },
-		"capability unknown": func(h *fakeHost) { h.query = "Some GPU, [N/A]\n" },
-		"one bad GPU":        func(h *fakeHost) { h.query = testGPU + "Some GPU, [N/A]\n" },
-		"header unreadable":  func(h *fakeHost) { h.smi = "CUDA Version: N/A\n" },
-		"python garbage":     func(h *fakeHost) { h.python = "hello\n" },
+	cases := map[string]struct {
+		change func(*fakeHost)
+		is     error
+		says   string
+	}{
+		"query fails":        {change: func(h *fakeHost) { h.queryErr = boom }, is: boom, says: "query GPUs"},
+		"smi fails":          {change: func(h *fakeHost) { h.smiErr = boom }, is: boom, says: "run nvidia-smi"},
+		"no GPUs":            {change: func(h *fakeHost) { h.query = "\n" }, says: "no GPU listed"},
+		"no comma":           {change: func(h *fakeHost) { h.query = "No devices were found\n" }, says: "unexpected line"},
+		"capability unknown": {change: func(h *fakeHost) { h.query = "Some GPU, [N/A]\n" }, says: "unexpected compute capability"},
+		"one bad GPU":        {change: func(h *fakeHost) { h.query = testGPU + "Some GPU, [N/A]\n" }, says: "unexpected compute capability"},
+		"header unreadable":  {change: func(h *fakeHost) { h.smi = "CUDA Version: N/A\n" }, says: "read driver CUDA version"},
+		"python garbage":     {change: func(h *fakeHost) { h.python = "hello\n" }, says: "unexpected output"},
+		"version garbage":    {change: func(h *fakeHost) { h.python = "new\nsm_90\n" }, says: "unexpected CUDA version"},
 	}
-	for name, breakHost := range cases {
+	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			h := newFakeHost(t)
-			breakHost(h)
+			c.change(h)
 			_, err := h.collect(context.Background())
-			assert.Error(t, err)
+			assert.ErrorContains(t, err, c.says)
+			if c.is != nil {
+				assert.ErrorIs(t, err, c.is)
+			}
 		})
 	}
+}
+
+func TestCollectDeadlineDuringPython(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	h := newFakeHost(t)
+	run := func(c context.Context, args ...string) ([]byte, error) {
+		if args[0] == "python" {
+			<-c.Done()
+			return nil, errors.New("signal: killed")
+		}
+		return h.run(c, args...)
+	}
+	_, err := Collect(ctx, run, strings.NewReader(testCPU))
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestCollectCancelledDuringPython(t *testing.T) {
@@ -173,8 +237,10 @@ func TestCollectCPUInfoErrors(t *testing.T) {
 	_, err := Collect(context.Background(), newFakeHost(t).run, iotest.ErrReader(boom))
 	assert.ErrorIs(t, err, boom)
 
-	_, err = Collect(context.Background(), newFakeHost(t).run, strings.NewReader("processor\t: 0\n"))
-	assert.Error(t, err)
+	for _, cpuinfo := range []string{"processor\t: 0\n", "flags\t\t:\n", "flags\t\t: \n"} {
+		_, err = Collect(context.Background(), newFakeHost(t).run, strings.NewReader(cpuinfo))
+		assert.ErrorContains(t, err, "no CPU flags", "%q", cpuinfo)
+	}
 }
 
 func TestCovers(t *testing.T) {
@@ -189,7 +255,26 @@ func TestCovers(t *testing.T) {
 	assert.False(t, Covers([]string{"sm_86"}, 800), "older minor than the arch")
 	assert.True(t, Covers([]string{"sm_100"}, 1000))
 	assert.False(t, Covers([]string{"sm_100"}, 100))
-	assert.False(t, Covers([]string{"compute_90", "sm_", "sm_9", "sm_90a"}, 900))
+	assert.False(t, Covers([]string{"compute_90", "sm_", "sm_9", "sm_a", "sm_90x"}, 900))
+}
+
+func TestCoversArchitectureSpecificVariants(t *testing.T) {
+	for _, arch := range []string{"sm_90a", "sm_90f"} {
+		assert.True(t, Covers([]string{arch}, 900), arch)
+		assert.False(t, Covers([]string{arch}, 890), arch)
+		assert.False(t, Covers([]string{arch}, 910), arch)
+	}
+	assert.True(t, Covers([]string{"sm_90a", "sm_90"}, 910))
+
+	lo, hi := CapRange([]string{"sm_80", "sm_90a"})
+	assert.Equal(t, 800, lo)
+	assert.Equal(t, 900, hi)
+
+	lo, hi = CapRange([]string{"sm_90a", "sm_90"})
+	assert.Equal(t, 900, lo)
+	assert.Equal(t, 999, hi)
+
+	assert.NoError(t, CheckGPU(Facts{TorchArchs: []string{"sm_90a"}}, 900, 0))
 }
 
 func TestCapRange(t *testing.T) {

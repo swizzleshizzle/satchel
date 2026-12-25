@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
@@ -30,26 +31,45 @@ type Facts struct {
 	CPUFlags   []string
 }
 
-// torchProbe prints two lines: torch.version.cuda ("None" without CUDA), then
-// the architectures separated by spaces (empty without CUDA).
+// torchProbe prints two lines: torch.version.cuda ("None" without CUDA or
+// without torch), then the architectures separated by spaces ("-" if none).
 //
-// The private call is preferred because torch.cuda.get_arch_list returns
-// nothing whenever PyTorch cannot reach a GPU.
-const torchProbe = `import torch; v = torch.version.cuda; f = getattr(torch._C, "_cuda_getArchFlags", None); ` +
-	`print(v); print("" if v is None else (f() or "") if f else " ".join(torch.cuda.get_arch_list()))`
+// Only torch itself being absent is caught: any other import failure means a
+// broken install, which must not pass for "no torch". The private call is
+// preferred because torch.cuda.get_arch_list returns nothing whenever PyTorch
+// cannot reach a GPU.
+const torchProbe = `try:
+    import torch
+except ModuleNotFoundError as e:
+    if e.name != "torch":
+        raise
+    print("None")
+    print("-")
+else:
+    v = torch.version.cuda
+    archs = []
+    if v is not None:
+        f = getattr(torch._C, "_cuda_getArchFlags", None)
+        archs = (f() or "").split() if f else torch.cuda.get_arch_list()
+    print(v)
+    print(" ".join(archs) or "-")
+`
 
 // The extensions compiled training code commonly depends on.
 var cpuFeatures = []string{"sse4_2", "avx", "f16c", "fma", "avx2", "bmi2", "avx512f"}
 
 var (
 	// Matched by label, not column: nvidia-smi's header layout varies between versions.
-	driverCUDAPattern = regexp.MustCompile(`CUDA Version:\s*(\d+\.\d+)`)
+	driverCUDAPattern = regexp.MustCompile(`CUDA (?:\w+ )?Version:\s*(\d+\.\d+)`)
 	imageCUDAPattern  = regexp.MustCompile(`^\d+\.\d+`)
 )
 
 // Collect gathers the facts of the machine that run executes commands on.
-// A missing PyTorch is not an error; a GPU that cannot be read is, because
-// guessing could rent the wrong machine.
+// A missing PyTorch is not an error; a GPU or PyTorch that cannot be read is,
+// because guessing could rent the wrong machine.
+//
+// run must return the command's stdout only, and the error for a program that
+// does not exist must wrap exec.ErrNotFound.
 func Collect(ctx context.Context, run func(ctx context.Context, args ...string) ([]byte, error), cpuinfo io.Reader) (Facts, error) {
 	var f Facts
 
@@ -69,25 +89,32 @@ func Collect(ctx context.Context, run func(ctx context.Context, args ...string) 
 		return Facts{}, fmt.Errorf("read driver CUDA version: %w", err)
 	}
 
-	out, err = run(ctx, "python", "-c", torchProbe)
-	switch {
-	case ctx.Err() != nil:
-		// A cancelled probe says nothing about whether torch is installed.
-		return Facts{}, fmt.Errorf("probe PyTorch: %w", ctx.Err())
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		// Likewise when run gave up under a context of its own.
+	if f.ImageCUDA, f.TorchArchs, err = probeTorch(ctx, run); err != nil {
 		return Facts{}, fmt.Errorf("probe PyTorch: %w", err)
-	case err == nil:
-		if f.ImageCUDA, f.TorchArchs, err = parseTorch(string(out)); err != nil {
-			return Facts{}, fmt.Errorf("read PyTorch probe: %w", err)
-		}
 	}
-	// Any other failure means no usable python or torch, so there is nothing to check.
 
 	if f.CPUFlags, err = cpuFlags(cpuinfo); err != nil {
 		return Facts{}, fmt.Errorf("read CPU flags: %w", err)
 	}
 	return f, nil
+}
+
+// probeTorch returns zero values if there is no PyTorch, or none built for CUDA.
+func probeTorch(ctx context.Context, run func(ctx context.Context, args ...string) ([]byte, error)) (float64, []string, error) {
+	out, err := run(ctx, "python", "-c", torchProbe)
+	if errors.Is(err, exec.ErrNotFound) {
+		out, err = run(ctx, "python3", "-c", torchProbe)
+	}
+	switch {
+	case ctx.Err() != nil:
+		// A killed probe's own error rarely says that it was cancelled.
+		return 0, nil, ctx.Err()
+	case errors.Is(err, exec.ErrNotFound):
+		return 0, nil, nil // no Python, so no PyTorch
+	case err != nil:
+		return 0, nil, err
+	}
+	return parseTorch(string(out))
 }
 
 // weakestGPU returns the GPU with the lowest compute capability, since a job
@@ -138,8 +165,7 @@ func driverCUDA(out string) (float64, error) {
 // parseTorch reads the last two lines of torchProbe's output, so that anything
 // printed while importing torch is skipped.
 func parseTorch(out string) (float64, []string, error) {
-	// Only the final newline is trimmed: the architecture line may be empty.
-	lines := strings.Split(strings.TrimSuffix(strings.ReplaceAll(out, "\r\n", "\n"), "\n"), "\n")
+	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if len(lines) < 2 {
 		return 0, nil, fmt.Errorf("unexpected output %q", out)
 	}
@@ -152,9 +178,9 @@ func parseTorch(out string) (float64, []string, error) {
 		return 0, nil, fmt.Errorf("unexpected CUDA version %q", version)
 	}
 	archs := strings.Fields(lines[len(lines)-1])
-	if len(archs) == 0 {
+	if lo, _ := CapRange(archs); lo == 0 {
 		// Skipping the GPU check could rent a GPU the session cannot use.
-		return 0, nil, fmt.Errorf("PyTorch built for CUDA %s reports no GPU architectures", version)
+		return 0, nil, fmt.Errorf("PyTorch built for CUDA %s reports no usable GPU architecture: %q", version, archs)
 	}
 	return cuda, archs, nil
 }
@@ -164,51 +190,65 @@ func cpuFlags(cpuinfo io.Reader) ([]string, error) {
 	for s.Scan() {
 		key, value, _ := strings.Cut(s.Text(), ":")
 		if strings.TrimSpace(key) == "flags" {
-			return strings.Fields(value), nil
+			if flags := strings.Fields(value); len(flags) > 0 {
+				return flags, nil
+			}
+			break
 		}
 	}
 	if err := s.Err(); err != nil {
 		return nil, err
 	}
-	return nil, errors.New("no flags line in cpuinfo")
+	return nil, errors.New("no CPU flags in cpuinfo")
 }
 
 // archCap converts an arch such as sm_86 to a compute capability (860). The
-// last digit is the minor version, so sm_120 is 12.0.
-func archCap(arch string) (int, bool) {
+// last digit is the minor version, so sm_120 is 12.0. A suffixed variant such
+// as sm_90a is exact: its code is not promised to run on any other capability.
+func archCap(arch string) (computeCap int, exact, ok bool) {
 	digits, ok := strings.CutPrefix(arch, "sm_")
 	if !ok {
-		return 0, false
+		return 0, false, false
+	}
+	if base := strings.TrimRight(digits, "af"); len(digits)-len(base) == 1 {
+		digits, exact = base, true
 	}
 	n, err := strconv.ParseUint(digits, 10, 16)
 	if err != nil || n < 10 {
-		return 0, false
+		return 0, false, false
 	}
-	return int(n/10)*100 + int(n%10)*10, true
+	return int(n/10)*100 + int(n%10)*10, exact, true
 }
 
 // Covers reports whether code built for archs runs on a GPU of capability cap:
-// an arch serves its own major version from its minor version upwards.
+// an arch serves its own major version from its minor version upwards, and an
+// exact variant only its own capability.
 func Covers(archs []string, cap int) bool {
 	return slices.ContainsFunc(archs, func(arch string) bool {
-		c, ok := archCap(arch)
+		c, exact, ok := archCap(arch)
+		if exact {
+			return c == cap
+		}
 		return ok && c/100 == cap/100 && c <= cap
 	})
 }
 
 // CapRange returns the capability range worth searching for archs, from the
-// lowest arch to the end of the highest major version. It returns 0, 0 if no
-// arch is usable.
+// lowest arch to the end of the highest major version, or to an exact variant
+// itself. It returns 0, 0 if no arch is usable.
 func CapRange(archs []string) (lo, hi int) {
 	for _, arch := range archs {
-		c, ok := archCap(arch)
+		c, exact, ok := archCap(arch)
 		if !ok {
 			continue
 		}
 		if lo == 0 || c < lo {
 			lo = c
 		}
-		hi = max(hi, c/100*100+99)
+		if !exact {
+			c = c/100*100 + 99
+		}
+		hi = max(hi, c)
 	}
 	return lo, hi
 }
