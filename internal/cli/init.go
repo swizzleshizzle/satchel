@@ -43,30 +43,29 @@ func newInitCmd() *cobra.Command {
 	return cmd
 }
 
+// saveConfig is a variable so that a test can make the last step of init fail.
+var saveConfig = config.Save
+
 // initDir sets up satchel's folder and returns its path. It refuses to touch an
 // existing installation, and on failure removes only what it created.
 func initDir(logins []string) (dir string, err error) {
-	if slices.ContainsFunc(logins, func(l string) bool { return strings.TrimSpace(l) == "" }) {
-		return "", errors.New("--login must not be empty")
+	trimmed := make([]string, len(logins))
+	for i, l := range logins {
+		if trimmed[i] = strings.TrimSpace(l); trimmed[i] == "" {
+			return "", errors.New("--login must not be empty")
+		}
 	}
 	dir = config.Dir()
 	if dir == "" {
-		return "", errors.New("no config folder: set SATCHEL_HOME or HOME")
+		return "", config.ErrNoDir
 	}
 	// The replica path is stored, so it must not depend on the working directory.
 	if dir, err = filepath.Abs(dir); err != nil {
 		return "", fmt.Errorf("resolve config folder: %w", err)
 	}
 
-	// config.toml comes to hold the user's keys, so it is as precious as root.key.
-	for _, name := range []string{rootKeyName, "config.toml"} {
-		path := filepath.Join(dir, name)
-		switch _, err := os.Lstat(path); {
-		case err == nil:
-			return "", fmt.Errorf("%s already exists, not overwriting it", path)
-		case !errors.Is(err, fs.ErrNotExist):
-			return "", fmt.Errorf("check for existing files: %w", err)
-		}
+	if err := checkNotInitialised(dir); err != nil {
+		return "", err
 	}
 
 	pol, err := chunker.RandomPolynomial()
@@ -106,13 +105,48 @@ func initDir(logins []string) (dir string, err error) {
 
 	c := config.Default()
 	c.Replicas = []config.ReplicaConfig{{Name: "local", Kind: "local", Path: replica}}
-	c.AllowedLogins = logins
+	c.AllowedLogins = trimmed
 	c.ChunkerPol = uint64(pol)
 	// Last, because Save is all or nothing and so needs no clean-up of its own.
-	if err := config.Save(dir, c); err != nil {
+	if err := saveConfig(dir, c); err != nil {
 		return "", err
 	}
 	return dir, nil
+}
+
+// checkNotInitialised reports an error if dir holds a root key or a config.
+// config.toml comes to hold the user's keys, so it is as precious as root.key.
+func checkNotInitialised(dir string) error {
+	exists := func(path string) (bool, error) {
+		switch _, err := os.Lstat(path); {
+		case err == nil:
+			return true, nil
+		case errors.Is(err, fs.ErrNotExist):
+			return false, nil
+		default:
+			return false, fmt.Errorf("check for existing files: %w", err)
+		}
+	}
+	keyPath, configPath := filepath.Join(dir, rootKeyName), config.Path(dir)
+	hasKey, err := exists(keyPath)
+	if err != nil {
+		return err
+	}
+	hasConfig, err := exists(configPath)
+	if err != nil {
+		return err
+	}
+	switch {
+	case hasKey && !hasConfig:
+		return fmt.Errorf("%s already exists but %s does not, so it may be left over from an interrupted init. "+
+			"The key may still protect stored data: if you are unsure, move it away rather than delete it",
+			keyPath, configPath)
+	case hasKey:
+		return fmt.Errorf("%s already exists, not overwriting it", keyPath)
+	case hasConfig:
+		return fmt.Errorf("%s already exists, not overwriting it", configPath)
+	}
+	return nil
 }
 
 // writeRootKey creates path holding a new random key. It never replaces a file,

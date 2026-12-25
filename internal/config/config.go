@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,9 +16,9 @@ import (
 
 const fileName = "config.toml"
 
-// Config is the content of config.toml. The lists use omitzero so that an
-// absent list loads as nil and an empty one as empty; without it a nil list is
-// written as [] and comes back non-nil.
+// Config is the content of config.toml. The lists use omitzero so that a nil
+// list is not written and loads as its default, while an empty one stays empty;
+// without it a nil list is written as [] and loads as empty.
 type Config struct {
 	Replicas      []ReplicaConfig `toml:"replicas,omitzero"`
 	Vast          VastConfig      `toml:"vast"`
@@ -94,18 +95,23 @@ func Dir() string {
 	return filepath.Join(home, ".satchel")
 }
 
-var errNoDir = errors.New("no config folder: set SATCHEL_HOME or HOME")
+// ErrNoDir reports that Dir could not name a folder.
+var ErrNoDir = errors.New("no config folder: set SATCHEL_HOME or HOME")
+
+// Path is where the config file of dir lives.
+func Path(dir string) string { return filepath.Join(dir, fileName) }
 
 // Load reads dir/config.toml over Default(): a missing key keeps its default and
 // an empty list stays empty. The user edits the file by hand, so an unknown key
-// is an error; a mistyped limit_gb must not go unnoticed. Errors never show a
-// value from the file, which holds keys.
+// is an error; a mistyped limit_gb must not go unnoticed. The file holds keys,
+// so one that other users can read or write is refused, and errors never show a
+// value from it.
 func Load(dir string) (Config, error) {
 	if dir == "" {
-		return Config{}, errNoDir
+		return Config{}, ErrNoDir
 	}
-	path := filepath.Join(dir, fileName)
-	data, err := os.ReadFile(path)
+	path := Path(dir)
+	data, err := readPrivate(path)
 	if err != nil {
 		return Config{}, fmt.Errorf("read config: %w", err)
 	}
@@ -115,6 +121,25 @@ func Load(dir string) (Config, error) {
 		return Config{}, fmt.Errorf("parse %s: %w", path, redact(err))
 	}
 	return c, nil
+}
+
+// readPrivate reads path unless other users can read or write it. It leaves the
+// mode alone: the user should learn that the keys may have been seen.
+func readPrivate(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	// Checked on the open file, so it cannot be swapped between check and read.
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("%s is open to other users: run chmod 600 %s", path, path)
+	}
+	return io.ReadAll(f)
 }
 
 // redact replaces a decode error with one built only from key names and
@@ -146,7 +171,7 @@ func redact(err error) error {
 // in one step so that a crash cannot leave the keys half written.
 func Save(dir string, c Config) (err error) {
 	if dir == "" {
-		return errNoDir
+		return ErrNoDir
 	}
 	data, err := toml.Marshal(c)
 	if err != nil {
@@ -175,7 +200,7 @@ func Save(dir string, c Config) (err error) {
 	if err = errors.Join(err, f.Close()); err != nil {
 		return fmt.Errorf("write config: %w", err)
 	}
-	if err := os.Rename(f.Name(), filepath.Join(dir, fileName)); err != nil {
+	if err := os.Rename(f.Name(), Path(dir)); err != nil {
 		return fmt.Errorf("write config: %w", err)
 	}
 	return nil

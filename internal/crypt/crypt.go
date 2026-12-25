@@ -19,7 +19,9 @@ import (
 // Key is 32 bytes of secret key material.
 type Key [32]byte
 
-// Format keeps key bytes out of logs and error messages, whatever the verb.
+// Format keeps key bytes out of logs and error messages, whatever the verb. It
+// does not cover a Key in another struct's unexported field, where fmt cannot
+// call it, or encoding/json: both write out the bytes.
 func (Key) Format(f fmt.State, _ rune) { io.WriteString(f, "crypt.Key(redacted)") }
 
 // ID names a chunk.
@@ -27,6 +29,19 @@ type ID [32]byte
 
 // String returns the ID as lowercase hex.
 func (id ID) String() string { return hex.EncodeToString(id[:]) }
+
+// MarshalText encodes the ID as String does, so that JSON holds it as a string.
+func (id ID) MarshalText() ([]byte, error) { return []byte(id.String()), nil }
+
+// UnmarshalText accepts what ParseID accepts, and leaves id alone otherwise.
+func (id *ID) UnmarshalText(text []byte) error {
+	parsed, err := ParseID(string(text))
+	if err != nil {
+		return err
+	}
+	*id = parsed
+	return nil
+}
 
 // ParseID accepts only what String produces. IDs become object names, so one
 // ID must not have two spellings.
@@ -46,13 +61,16 @@ func ParseID(s string) (ID, error) {
 // Domain holds the keys for one session.
 type Domain struct{ Enc, IDKey Key }
 
-// Format keeps key bytes out of logs and error messages, whatever the verb.
+// Format keeps key bytes out of logs and error messages, whatever the verb. It
+// does not cover a Domain in another struct's unexported field, where fmt cannot
+// call it, or encoding/json: both write out the bytes.
 func (Domain) Format(f fmt.State, _ rune) { io.WriteString(f, "crypt.Domain(redacted)") }
 
 // ErrDecrypt reports data that is damaged or was sealed with another key.
 var ErrDecrypt = errors.New("decryption failed")
 
-// LoadRoot reads the root key that init wrote.
+// LoadRoot reads the root key that init wrote. It refuses a file that other
+// users can read or write.
 func LoadRoot(path string) (Key, error) {
 	var root Key
 	f, err := os.Open(path)
@@ -60,6 +78,14 @@ func LoadRoot(path string) (Key, error) {
 		return Key{}, fmt.Errorf("load root key: %w", err)
 	}
 	defer f.Close()
+	// Checked on the open file, so it cannot be swapped between check and read.
+	fi, err := f.Stat()
+	if err != nil {
+		return Key{}, fmt.Errorf("load root key: %w", err)
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		return Key{}, fmt.Errorf("load root key: %s is open to other users: run chmod 600 %s", path, path)
+	}
 	// One byte past the key size is enough to detect an oversized file.
 	data, err := io.ReadAll(io.LimitReader(f, int64(len(root))+1))
 	if err != nil {

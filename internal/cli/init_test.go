@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -37,7 +38,7 @@ func requireMode(t *testing.T, path string, mode os.FileMode) {
 
 func TestInitRequiresLogin(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "home")
-	for _, args := range [][]string{{"init"}, {"init", "--login", ""}} {
+	for _, args := range [][]string{{"init"}, {"init", "--login", ""}, {"init", "--login", " \t "}} {
 		_, err := run(t, home, args...)
 		require.ErrorContains(t, err, "login", "%q", args)
 		require.NoDirExists(t, home)
@@ -67,6 +68,42 @@ func TestInitCreatesConfigKeyAndReplica(t *testing.T) {
 	require.Equal(t, []string{"you@example.com", "other@example.com"}, c.AllowedLogins)
 	require.Equal(t, []config.ReplicaConfig{{Name: "local", Kind: "local", Path: replica}}, c.Replicas)
 	require.True(t, chunker.Pol(c.ChunkerPol).Irreducible())
+}
+
+// Logins are matched exactly later, so a stray space would lock the user out.
+func TestInitTrimsLogins(t *testing.T) {
+	home := t.TempDir()
+	_, err := run(t, home, "init", "--login", " you@example.com ", "--login", "\tother@example.com\n")
+	require.NoError(t, err)
+	c, err := config.Load(home)
+	require.NoError(t, err)
+	require.Equal(t, []string{"you@example.com", "other@example.com"}, c.AllowedLogins)
+}
+
+func TestInitWithoutConfigFolder(t *testing.T) {
+	t.Setenv("HOME", "")
+	_, err := run(t, "", "init", "--login", "you@example.com")
+	require.ErrorIs(t, err, config.ErrNoDir)
+}
+
+// A key on its own is most likely what a killed init left, but it may also be
+// the only key to stored data.
+func TestInitExplainsLoneRootKey(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "root.key")
+	require.NoError(t, os.WriteFile(path, []byte("mine"), 0o600))
+
+	_, err := run(t, home, "init", "--login", "you@example.com")
+	for _, want := range []string{path, "interrupted init", "may still protect stored data",
+		"move it away rather than delete it"} {
+		require.ErrorContains(t, err, want)
+	}
+
+	// With a config beside it, it is a finished installation and no leftover.
+	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), nil, 0o600))
+	_, err = run(t, home, "init", "--login", "you@example.com")
+	require.ErrorContains(t, err, path)
+	require.NotContains(t, err.Error(), "interrupted")
 }
 
 func TestInitMakesDistinctKeys(t *testing.T) {
@@ -141,6 +178,35 @@ func TestInitPartialFailureRemovesOnlyWhatItCreated(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(home, "root.key"))
 	require.NoFileExists(t, filepath.Join(home, "config.toml"))
 	require.FileExists(t, blocker)
+}
+
+func TestInitFailedSaveRemovesOnlyWhatItCreated(t *testing.T) {
+	failed := errors.New("disk full")
+	t.Cleanup(cli.FailSave(failed))
+
+	t.Run("new replica", func(t *testing.T) {
+		home := t.TempDir()
+		other := filepath.Join(home, "notes")
+		require.NoError(t, os.WriteFile(other, []byte("mine"), 0o600))
+
+		_, err := run(t, home, "init", "--login", "you@example.com")
+		require.ErrorIs(t, err, failed)
+		require.NoFileExists(t, filepath.Join(home, "root.key"))
+		require.NoDirExists(t, filepath.Join(home, "replica"))
+		require.FileExists(t, other)
+	})
+
+	t.Run("existing replica", func(t *testing.T) {
+		home := t.TempDir()
+		kept := filepath.Join(home, "replica", "chunk")
+		require.NoError(t, os.MkdirAll(filepath.Dir(kept), 0o700))
+		require.NoError(t, os.WriteFile(kept, []byte("data"), 0o600))
+
+		_, err := run(t, home, "init", "--login", "you@example.com")
+		require.ErrorIs(t, err, failed)
+		require.NoFileExists(t, filepath.Join(home, "root.key"))
+		require.FileExists(t, kept)
+	})
 }
 
 func TestInitKeepsExistingReplicaFolder(t *testing.T) {

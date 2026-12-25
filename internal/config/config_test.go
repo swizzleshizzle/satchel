@@ -40,7 +40,8 @@ func TestDefaults(t *testing.T) {
 }
 
 // Later code compares and re-saves loaded configs, so a save and load must not
-// turn an empty list into an absent one, or put a default back over it.
+// turn an empty list into an absent one, or put a default back over it. A nil
+// list is absent from the file, so that one does load as its default.
 func TestSaveLoadKeepsEmptyAndNilSlices(t *testing.T) {
 	cases := map[string]config.Config{
 		"zero":    {},
@@ -202,6 +203,36 @@ func requireNoSecret(t *testing.T, err error) {
 			require.NotContains(t, err.Error(), secret)
 		}
 	}
+}
+
+// The file holds cloud keys, so one that others can get at is refused, and left
+// as it is for the user to look at.
+func TestLoadRefusesFileOpenToOthers(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, config.Save(dir, config.Default()))
+	path := config.Path(dir)
+	for _, mode := range []os.FileMode{0o640, 0o620, 0o610, 0o604, 0o602, 0o601, 0o666} {
+		// Chmod, unlike WriteFile, is not narrowed by the umask.
+		require.NoError(t, os.Chmod(path, mode))
+		got, err := config.Load(dir)
+		require.ErrorContains(t, err, "chmod 600 "+path, "mode %o", mode)
+		require.Zero(t, got)
+		fi, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, mode, fi.Mode().Perm(), "Load changed the mode")
+	}
+	for _, mode := range []os.FileMode{0o600, 0o400, 0o700} {
+		require.NoError(t, os.Chmod(path, mode))
+		_, err := config.Load(dir)
+		require.NoError(t, err, "mode %o", mode)
+	}
+}
+
+func TestPathIsWhereSaveWrites(t *testing.T) {
+	dir := t.TempDir()
+	require.Equal(t, filepath.Join(dir, "config.toml"), config.Path(dir))
+	require.NoError(t, config.Save(dir, config.Default()))
+	require.FileExists(t, config.Path(dir))
 }
 
 func TestDir(t *testing.T) {

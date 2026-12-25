@@ -3,6 +3,7 @@ package crypt
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -100,14 +101,24 @@ func TestSealNonceRandom(t *testing.T) {
 	require.NotEqual(t, a[24:], b[24:])
 }
 
-// Stored data depends on these formats. The expected values were computed with
-// Python's hmac and hashlib, not with this package: never update them to match
-// a code change.
+// Stored data depends on these formats. The expected values were computed
+// outside this package, so never update them to match a code change. The keys
+// and the chunk ID come from Python's hmac and hashlib. The sealed blob, with
+// the bytes 0x00..0x17 as its nonce, comes from a from-the-spec Python
+// implementation checked against the published draft-irtf-cfrg-xchacha test
+// vector.
 func TestStoredFormatsNeverChange(t *testing.T) {
 	d := testDomain()
 	assert.Equal(t, "ec6eea3faad56ae35e47e476ee4beaa153146686ed01ff84f7594a12315edcf4", hex.EncodeToString(d.Enc[:]))
 	assert.Equal(t, "b5a905692aa5461e112810be24b6a658d00f48ee558cc4c9a86d661723479a04", hex.EncodeToString(d.IDKey[:]))
 	assert.Equal(t, "ec303009aeeb7da6402e072408705532685559284da88b3f056f0e1492a31838", d.ChunkID([]byte("hello satchel")).String())
+
+	sealed, err := hex.DecodeString("000102030405060708090a0b0c0d0e0f1011121314151617" +
+		"d18ec58019e43238c37c5fdc3cdd6338034093e8506fbe8124723d8fa3")
+	require.NoError(t, err)
+	plain, err := d.Open(sealed)
+	require.NoError(t, err)
+	assert.Equal(t, "hello satchel", string(plain))
 }
 
 func TestParseID(t *testing.T) {
@@ -161,6 +172,45 @@ func TestLoadRoot(t *testing.T) {
 	_, err = LoadRoot(missing)
 	require.ErrorContains(t, err, missing)
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestLoadRootRefusesFileOpenToOthers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "root.key")
+	want := testRoot()
+	require.NoError(t, os.WriteFile(path, want[:], 0o600))
+	for _, mode := range []os.FileMode{0o640, 0o620, 0o610, 0o604, 0o602, 0o601, 0o666} {
+		// Chmod, unlike WriteFile, is not narrowed by the umask.
+		require.NoError(t, os.Chmod(path, mode))
+		got, err := LoadRoot(path)
+		require.ErrorContains(t, err, "chmod 600 "+path, "mode %o", mode)
+		require.Zero(t, got)
+		fi, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, mode, fi.Mode().Perm(), "LoadRoot changed the mode")
+	}
+	for _, mode := range []os.FileMode{0o600, 0o400, 0o700} {
+		require.NoError(t, os.Chmod(path, mode))
+		got, err := LoadRoot(path)
+		require.NoError(t, err, "mode %o", mode)
+		require.Equal(t, want, got)
+	}
+}
+
+func TestIDsEncodeAsStrings(t *testing.T) {
+	ids := []ID{testDomain().ChunkID([]byte("x")), testDomain().ChunkID([]byte("y"))}
+	data, err := json.Marshal(ids)
+	require.NoError(t, err)
+	require.JSONEq(t, `["`+ids[0].String()+`","`+ids[1].String()+`"]`, string(data))
+	var got []ID
+	require.NoError(t, json.Unmarshal(data, &got))
+	require.Equal(t, ids, got)
+
+	lower := strings.Repeat("ab", 32)
+	for _, bad := range []string{"", strings.ToUpper(lower), lower[:63], lower + "ab", "g" + lower[1:]} {
+		var id ID
+		require.Error(t, json.Unmarshal([]byte(`"`+bad+`"`), &id), "%q", bad)
+		require.Zero(t, id)
+	}
 }
 
 func TestKeysAreRedactedWhenPrinted(t *testing.T) {
