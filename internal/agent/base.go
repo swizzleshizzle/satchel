@@ -69,11 +69,10 @@ func (s *Server) rebase(restored snapshot.Index) error {
 	base := maps.Clone(s.base)
 	s.mu.Unlock()
 	for _, e := range restored.Entries {
-		// What the record has is marked, not dropped: if it is removed here, that
-		// has to be saved too, as the image at home may have it.
-		if _, known := base[e.Path]; known || e.Deleted {
-			base[e.Path] = envdiff.Differs
-		}
+		// Marked, also what the record lacks: if it is removed here, that has to be
+		// saved too, as the image at home may have it. Where nothing has it, a
+		// restore finds nothing to delete.
+		base[e.Path] = envdiff.Differs
 	}
 	return s.writeBase(base)
 }

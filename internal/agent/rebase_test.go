@@ -119,6 +119,30 @@ func TestAFolderNamedLikeACopyOfASecretStaysDeleted(t *testing.T) {
 	}
 }
 
+// A rented machine's launcher can remove what the image has before the record is
+// made. The image at home still has it.
+func TestRemovingWhatOnlyTheRestoreBroughtIsSaved(t *testing.T) {
+	files := map[string]string{"etc/conf": "image"}
+	s := newSettings(t)
+	h, c := image(t, files)
+	configure(t, c, s)
+	h.putOld("etc/conf", "mine")
+	h.putOld("opt/new", "mine")
+	saved(t, h, c)
+
+	h, c = arrive(t, s, nil)
+	assert.Equal(t, "mine", h.read("etc/conf"))
+	require.NoError(t, os.Remove(filepath.Join(h.root, "etc/conf")))
+	require.NoError(t, os.RemoveAll(filepath.Join(h.root, "opt")))
+	saved(t, h, c)
+
+	// The image never had the second: that its removal is saved does no harm.
+	h, c = arrive(t, s, files)
+	assert.NoFileExists(t, filepath.Join(h.root, "etc/conf"))
+	assert.NoDirExists(t, filepath.Join(h.root, "opt"))
+	saved(t, h, c)
+}
+
 func TestARestoreNeedsItsRecordOfTheImage(t *testing.T) {
 	files := map[string]string{"opt/a": "a"}
 	s := newSettings(t)
