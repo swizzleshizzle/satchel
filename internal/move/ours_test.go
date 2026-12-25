@@ -119,3 +119,37 @@ func TestToLocalWithoutAnAnswerAboutTheMachine(t *testing.T) {
 		assert.ErrorContains(t, err, c.want, name)
 	}
 }
+
+// The host that a rollback could not end can write that the session is somewhere
+// else. Its machine is ended all the same.
+func TestAForgedLeaseDoesNotSpareTheMachineOfARollback(t *testing.T) {
+	for _, known := range []bool{true, false} {
+		w, _ := stuckRollback(t)
+		clear(w.on)
+		if !known {
+			w.m.note("demo", Undone{Label: w.requests[0].Label})
+		}
+		w.setHolder("vast:999")
+		w.fail("destroy 7", broken)
+		assert.ErrorContains(t, w.m.Finish(context.Background(), "demo"), "Instance 7 may still be billing")
+		assert.FileExists(t, note(w), "it is forgotten while it bills")
+		clear(w.on)
+		w.events = nil
+		require.NoError(t, w.m.Finish(context.Background(), "demo"))
+		assert.Equal(t, 1, w.count("destroy 7"))
+		assert.NoFileExists(t, note(w))
+		assert.Equal(t, "vast:999", w.holder(), "that is not for the note to say")
+	}
+}
+
+// If only the label was noted, the machine can be the one that the lease names.
+func TestTheMachineThatTheLeaseNamesOutlivesTheNote(t *testing.T) {
+	w, _ := stuckRollback(t)
+	clear(w.on)
+	w.m.note("demo", Undone{Label: w.requests[0].Label})
+	w.setHolder("vast:7")
+	w.events = nil
+	require.NoError(t, w.m.Finish(context.Background(), "demo"))
+	w.hasNot("destroy 7")
+	assert.NoFileExists(t, note(w))
+}

@@ -110,9 +110,13 @@ func (m *Mover) Finish(ctx context.Context, name string) error {
 	l, lease := m.Leases.Get(ctx, name)
 	if lease == nil {
 		if l.Holder != "local" && l.Holder != fmt.Sprintf("vast:%d", u.Instance) {
-			// The session has moved on since.
-			m.unnote(name)
-			return nil
+			// The session has moved on since, or a rented host says so: the machine is
+			// no longer needed either way, unless it is the one that the lease names.
+			err := m.destroyNoted(ctx, u, l.Holder)
+			if err == nil {
+				m.unnote(name)
+			}
+			return m.clearByHand(name, err)
 		}
 		// Written even if it reads local: another replica may not.
 		lease = m.setLease(ctx, name, l.Holder, "local")
@@ -120,7 +124,7 @@ func (m *Mover) Finish(ctx context.Context, name string) error {
 	if lease != nil {
 		lease = fmt.Errorf("write the lease back to this machine: %w", lease)
 	}
-	destroyed := m.destroyNoted(ctx, u)
+	destroyed := m.destroyNoted(ctx, u, "")
 	if lease == nil && destroyed == nil {
 		m.unnote(name)
 		return nil
@@ -143,7 +147,9 @@ func (m *Mover) clearByHand(name string, err error) error {
 		filepath.Join(m.UndoneDir, name))
 }
 
-func (m *Mover) destroyNoted(ctx context.Context, u Undone) error {
+// destroyNoted ends the machine of a note, but for one that is spared, named as a
+// lease would.
+func (m *Mover) destroyNoted(ctx context.Context, u Undone, spared string) error {
 	if m.Provider == nil {
 		return fmt.Errorf("there is no api_key under [vast] in the config, so instance %d (%s) may still be billing: "+
 			"end it in the Vast console", u.Instance, u.Label)
@@ -156,7 +162,7 @@ func (m *Mover) destroyNoted(ctx context.Context, u Undone) error {
 		}
 		ids = nil
 		for _, in := range all {
-			if in.Label == u.Label {
+			if in.Label == u.Label && fmt.Sprintf("vast:%d", in.ID) != spared {
 				ids = append(ids, in.ID)
 			}
 		}
