@@ -47,6 +47,7 @@ type AgentAPI interface {
 	StopJob(ctx context.Context) (wasRunning bool, err error)
 	ResumeJob(ctx context.Context) error
 	PushSecrets(ctx context.Context, files []agent.SecretFile) error
+	FetchSecrets(ctx context.Context) ([]agent.SecretFile, error)
 	Promote(ctx context.Context, hostname string) error
 }
 

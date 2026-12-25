@@ -92,6 +92,8 @@ type world struct {
 	offerIDs   []int64
 	pushed     map[string][]agent.SecretFile
 	noSecret   bool // the container here has no secret file
+	onHost     []agent.SecretFile
+	secret     []byte // what the file here holds, if not secretBytes
 	destroyed  bool
 	restoredAs string // the ID the restoring agent reports, if not the newest
 }
@@ -154,6 +156,8 @@ func (w *world) rented() *world {
 	there := &machine{id: "rental", node: home, hostname: home, holder: "vast:7", job: w.ran, snapshot: "s0"}
 	w.containers, w.devices = map[string]*machine{}, map[string]*machine{home: there}
 	w.instances[rentedID], w.labels[rentedID] = there, "satchel-demo-0badcafe"
+	w.onHost = []agent.SecretFile{{Path: "/root/.claude/.credentials.json", Mode: 0o600, Data: []byte(secretBytes),
+		UID: agent.NoOwner, GID: agent.NoOwner}}
 	require.NoError(w.t, writeSecrets(w.m.secretsPath("demo"),
 		secretFiles{{Path: "/root/.claude/.credentials.json", Mode: 0o600, Data: []byte(secretBytes)}}))
 	return w
@@ -395,6 +399,9 @@ func (d docker) ReadFile(ctx context.Context, name, _ string) ([]byte, bool, err
 	err := d.w.event(ctx, "readFile "+name)
 	if d.w.noSecret {
 		return nil, false, err
+	}
+	if d.w.secret != nil {
+		return d.w.secret, true, err
 	}
 	return []byte(secretBytes), true, err
 }
@@ -716,6 +723,11 @@ func (p *peer) PushSecrets(ctx context.Context, f []agent.SecretFile) error {
 		p.w.pushed[p.name] = f
 	}
 	return err
+}
+
+func (p *peer) FetchSecrets(ctx context.Context) ([]agent.SecretFile, error) {
+	_, err := p.ask(ctx, "fetch")
+	return slices.Clone(p.w.onHost), err
 }
 
 // Promote renames the node. If another still holds the name, this one gets a

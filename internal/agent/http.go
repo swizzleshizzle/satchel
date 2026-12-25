@@ -37,6 +37,7 @@ func (s *Server) guarded(may access) http.Handler {
 	})
 	mux.HandleFunc("GET /v1/facts", s.handleFacts)
 	mux.HandleFunc("POST /v1/configure", s.handleConfigure)
+	mux.HandleFunc("GET /v1/secrets", s.needConfigured(s.handleFetchSecrets))
 	for path, h := range map[string]http.HandlerFunc{
 		"/v1/secrets":    s.handleSecrets,
 		"/v1/restore":    s.accept(s.restore),
@@ -158,6 +159,16 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request) {
 		err = storeSecrets(s.Root, req.Files)
 	}
 	s.done(w, http.StatusOK, err)
+}
+
+// handleFetchSecrets hands over the files that the settings list, and no others.
+func (s *Server) handleFetchSecrets(w http.ResponseWriter, _ *http.Request) {
+	files, err := readSecrets(s.Root, s.ShmDir, s.configured().SecretFiles)
+	if err != nil {
+		s.refuse(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeReply(w, http.StatusOK, secretsRequest{files})
 }
 
 func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {

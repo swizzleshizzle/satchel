@@ -4,11 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 
-	"satchel/internal/agent"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
 	"satchel/internal/runtime"
@@ -95,14 +93,6 @@ func (l *toLocal) prepare(ctx context.Context) error {
 	if err := m.Home.CheckImage(ctx, l.image); err != nil {
 		return err
 	}
-	if l.secrets, err = m.cachedSecrets(l.name); err != nil {
-		return err
-	}
-	for _, path := range m.Cfg.SecretFiles {
-		if !slices.ContainsFunc(l.secrets, func(f agent.SecretFile) bool { return f.Path == path }) {
-			m.say("No copy of %s is kept here, so it does not come home: log in again in the session if it needs it.", path)
-		}
-	}
 	m.say("Asking the rented machine about itself...")
 	if l.remote, err = m.locate(ctx, l.name, l.holder); err != nil {
 		return fmt.Errorf("%w. %s", err, WayOut(number, l.name))
@@ -118,7 +108,9 @@ func (l *toLocal) prepare(ctx context.Context) error {
 	if err := m.retry(ctx, func() error { return l.remote.Configure(ctx, settings) }); err != nil {
 		return err
 	}
-	return nil
+	// They end with the machine, so if they cannot be had it is not touched.
+	_, err = m.fetchSecrets(ctx, l.name, l.remote, false)
+	return err
 }
 
 // trustedImage is the image of the latest snapshot, which a rented host may have
@@ -139,6 +131,11 @@ func (l *toLocal) upToLease(ctx context.Context) error {
 	var err error
 	l.step = "stop the job"
 	if l.wasRunning, err = m.stopJob(ctx, l.name, l.remote); err != nil {
+		return err
+	}
+	// Again: the job may have changed them until now.
+	l.step = "fetch the secret files"
+	if l.secrets, err = m.fetchSecrets(ctx, l.name, l.remote, true); err != nil {
 		return err
 	}
 	l.step = "save the session"

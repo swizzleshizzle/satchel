@@ -111,6 +111,11 @@ func (v *toVast) prepare(ctx context.Context, q vast.Query) error {
 	if v.facts, err = m.facts(ctx, home); err != nil {
 		return err
 	}
+	// Only to see that they can be moved; they are read again once the job has
+	// stopped.
+	if _, err := m.readSecrets(ctx, v.name); err != nil {
+		return err
+	}
 	v.query = q
 	if v.offers, err = m.offers(ctx, q, v.facts); err != nil {
 		return err

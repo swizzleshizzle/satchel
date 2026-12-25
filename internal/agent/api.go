@@ -17,11 +17,14 @@ import (
 
 // What the agent and its client say to each other.
 
+// MaxSecretSize is the most that one secret file may hold.
+const MaxSecretSize = 1 << 20
+
 const (
 	controlPort = "7777"
 
-	maxSecretFiles = 16
-	maxSecretSize  = 1 << 20
+	maxSecretFiles = config.MaxSecretFiles
+	maxSecretSize  = MaxSecretSize
 	// maxSecretsBody holds that many files of that size in base64, with their
 	// paths; maxBody is for every other request.
 	maxSecretsBody = maxSecretFiles*(maxSecretSize/3*4+8<<10) + 1<<10
@@ -113,11 +116,16 @@ type SecretFile struct {
 	Path string      `json:"path"`
 	Mode fs.FileMode `json:"mode"` // not applied: only the owner may read a secret
 	Data []byte      `json:"data"`
-	// UID and GID are who it belongs to. In memory it is the agent's.
+	// UID and GID are who it belongs to. In memory it is the agent's, so of one
+	// that comes from there they are NoOwner.
 	UID int `json:"uid"`
 	GID int `json:"gid"`
 }
 
+// NoOwner is the UID and GID of a file whose owner the agent does not know.
+const NoOwner = -1
+
+// secretsRequest is also the reply to who asks for them.
 type secretsRequest struct {
 	Files []SecretFile `json:"files"`
 }

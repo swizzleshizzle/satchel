@@ -6,22 +6,32 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
+
+	"satchel/internal/config"
 )
 
 // checkSecretPath refuses a path that a secret file cannot have.
 func checkSecretPath(shm, p string) error {
-	switch {
-	case !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" || strings.ContainsRune(p, 0):
-		return fmt.Errorf("secret file %q: not a clean absolute path below the root", p)
-	case p == shm || strings.HasPrefix(p, shm+"/"):
+	if err := config.CheckSecretPath(p); err != nil {
+		return fmt.Errorf("secret file %q: %w", p, err)
+	}
+	if p == shm || strings.HasPrefix(p, shm+"/") {
 		return fmt.Errorf("secret file %q: that is where secrets are kept", p)
 	}
 	return nil
+}
+
+// validOwner says whether a file can be given to who f says. The highest ID means
+// "leave as it is" to chown.
+func validOwner(f SecretFile) bool {
+	return f.UID >= 0 && f.GID >= 0 && uint64(f.UID) < 1<<32-1 && uint64(f.GID) < 1<<32-1
 }
 
 // checkSecrets refuses the whole request if any of its files cannot be written.
@@ -40,8 +50,7 @@ func checkSecrets(root, shm string, configured []string, files []SecretFile) err
 			return fmt.Errorf("secret file %q: the settings do not list it", p)
 		case len(f.Data) > maxSecretSize:
 			return fmt.Errorf("secret file %q: larger than %d bytes", p, maxSecretSize)
-		// The highest ID means "leave as it is" to chown.
-		case f.UID < 0 || f.GID < 0 || uint64(f.UID) >= 1<<32-1 || uint64(f.GID) >= 1<<32-1:
+		case !validOwner(f):
 			return fmt.Errorf("secret file %q: invalid owner %d:%d", p, f.UID, f.GID)
 		}
 		if info, err := os.Lstat(filepath.Join(root, p)); err == nil && info.IsDir() {
@@ -103,9 +112,62 @@ func writeSecrets(root, shm string, files []SecretFile) error {
 	return nil
 }
 
+// keptAt is where in shm the secret file at path p is kept.
+func keptAt(shm, p string) string {
+	sum := sha256.Sum256([]byte(p))
+	return filepath.Join(shm, hex.EncodeToString(sum[:]))
+}
+
+// readSecrets reads those of the secret files at paths that exist below root. One
+// that cannot be handed over whole fails it all: the caller may be about to end
+// the only machine that has it.
+func readSecrets(root, shm string, paths []string) ([]SecretFile, error) {
+	var files []SecretFile
+	for _, p := range paths {
+		f, err := readSecret(root, shm, p)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("secret file %q: %w", p, err)
+		}
+		files = append(files, f)
+	}
+	return files, nil
+}
+
+func readSecret(root, shm, p string) (s SecretFile, err error) {
+	// Links are followed: writeSecrets makes one. Without O_NONBLOCK a pipe would
+	// be waited for.
+	f, err := os.OpenFile(filepath.Join(root, p), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return SecretFile{}, err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	info, err := f.Stat()
+	if err != nil {
+		return SecretFile{}, err
+	}
+	sys, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.Mode().IsRegular() {
+		return SecretFile{}, errors.New("is not a file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSecretSize+1))
+	if err != nil {
+		return SecretFile{}, err
+	}
+	if len(data) > maxSecretSize {
+		return SecretFile{}, fmt.Errorf("larger than %d bytes", maxSecretSize)
+	}
+	s = SecretFile{Path: p, Mode: 0o600, Data: data, UID: int(sys.Uid), GID: int(sys.Gid)}
+	if kept, err := os.Stat(keptAt(shm, p)); err == nil && os.SameFile(info, kept) {
+		s.UID, s.GID = NoOwner, NoOwner
+	}
+	return s, nil
+}
+
 func writeSecret(root, shm string, f SecretFile) error {
-	sum := sha256.Sum256([]byte(f.Path))
-	kept := filepath.Join(shm, hex.EncodeToString(sum[:]))
+	kept := keptAt(shm, f.Path)
 	if err := writeAtomic(kept, f.Data, 0o600); err != nil {
 		return err
 	}

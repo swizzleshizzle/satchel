@@ -73,6 +73,26 @@ func (c *Client) PushSecrets(ctx context.Context, files []SecretFile) error {
 	return c.call(ctx, "push secrets", http.MethodPost, "/v1/secrets", secretsRequest{files}, nil)
 }
 
+// FetchSecrets returns the files that the settings list as secrets and that exist
+// in the session. It fails if one of them cannot be handed over, and names it.
+// Which paths are answered with is for the caller to check.
+func (c *Client) FetchSecrets(ctx context.Context) ([]SecretFile, error) {
+	var reply secretsRequest
+	err := c.callFor(ctx, "fetch secret files", http.MethodGet, "/v1/secrets", nil, &reply, maxSecretsBody)
+	if err != nil {
+		return nil, err
+	}
+	if len(reply.Files) > maxSecretFiles {
+		return nil, fmt.Errorf("fetch secret files: the agent sent %d secret files", len(reply.Files))
+	}
+	for _, f := range reply.Files {
+		if len(f.Data) > maxSecretSize || !validOwner(f) && (f.UID != NoOwner || f.GID != NoOwner) {
+			return nil, fmt.Errorf("fetch secret files: the agent sent secret file %q with an impossible size or owner", clean(f.Path))
+		}
+	}
+	return reply.Files, nil
+}
+
 // Restore begins restoring the latest snapshot; WaitState tells how it ends.
 func (c *Client) Restore(ctx context.Context) error {
 	return c.call(ctx, "restore", http.MethodPost, "/v1/restore", nil, nil)
@@ -305,6 +325,11 @@ func (c *Client) setHostname(hostname string) {
 
 // call sends in as JSON, if not nil, and decodes the reply into out, if not nil.
 func (c *Client) call(ctx context.Context, what, method, path string, in, out any) error {
+	return c.callFor(ctx, what, method, path, in, out, maxReply)
+}
+
+// callFor is call for a reply of at most limit bytes.
+func (c *Client) callFor(ctx context.Context, what, method, path string, in, out any, limit int64) error {
 	var body io.Reader
 	if in != nil {
 		data, err := json.Marshal(in)
@@ -316,7 +341,7 @@ func (c *Client) call(ctx context.Context, what, method, path string, in, out an
 	c.mu.Lock()
 	host := net.JoinHostPort(c.hostname, controlPort)
 	c.mu.Unlock()
-	if err := exchange(ctx, c.http, method, "http://"+host+path, body, out); err != nil {
+	if err := exchange(ctx, c.http, method, "http://"+host+path, body, out, limit); err != nil {
 		return fmt.Errorf("%s: %w", what, err)
 	}
 	return nil
@@ -324,7 +349,7 @@ func (c *Client) call(ctx context.Context, what, method, path string, in, out an
 
 // exchange is one request to an agent. Whatever text the other end puts into an
 // error is cut short and made safe to print.
-func exchange(ctx context.Context, hc *http.Client, method, url string, body io.Reader, out any) error {
+func exchange(ctx context.Context, hc *http.Client, method, url string, body io.Reader, out any, limit int64) error {
 	req, err := http.NewRequestWithContext(ctx, method, url, body)
 	if err != nil {
 		return safe(err)
@@ -334,12 +359,12 @@ func exchange(ctx context.Context, hc *http.Client, method, url string, body io.
 		return safe(err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return safe(fmt.Errorf("read the reply: %w", err))
 	}
-	if len(data) > maxReply {
-		return fmt.Errorf("the reply is larger than %d bytes", maxReply)
+	if int64(len(data)) > limit {
+		return fmt.Errorf("the reply is larger than %d bytes", limit)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		var f Failure

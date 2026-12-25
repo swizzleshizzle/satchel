@@ -243,3 +243,31 @@ func TestDir(t *testing.T) {
 	t.Setenv("SATCHEL_HOME", "/elsewhere")
 	require.Equal(t, "/elsewhere", config.Dir())
 }
+
+// What an agent would refuse must not wait until a move to show.
+func TestLoadChecksSecretFiles(t *testing.T) {
+	many := make([]string, 17)
+	for i := range many {
+		many[i] = "/work/secret" + string(rune('a'+i))
+	}
+	for name, files := range map[string][]string{
+		"too many": many, "relative": {"/a", "work/.env"}, "home": {"~/.netrc"}, "empty": {""}, "the root": {"/"},
+		"a folder's slash": {"/work/keys/"}, "not clean": {"/work/../x"}, "in memory": {"/dev/shm/satchel/x"},
+	} {
+		c := config.Default()
+		c.SecretFiles = files
+		dir := t.TempDir()
+		require.NoError(t, config.Save(dir, c))
+		_, err := config.Load(dir)
+		require.ErrorContains(t, err, "secret_files", name)
+		if name == "relative" {
+			require.ErrorContains(t, err, "entry 2")
+		}
+	}
+	c := config.Default()
+	c.SecretFiles = many[:16]
+	dir := t.TempDir()
+	require.NoError(t, config.Save(dir, c))
+	_, err := config.Load(dir)
+	require.NoError(t, err)
+}

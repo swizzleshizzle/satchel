@@ -27,7 +27,7 @@ func TestToVastHappyPathOrder(t *testing.T) {
 	w := newWorld(t)
 	require.NoError(t, w.toVast())
 	assert.Equal(t, []string{
-		home + " facts", "search", "room",
+		home + " facts", "readFile " + home, "search", "room",
 		home + " configure", home + " stop", home + " snapshot", home + " wait ready",
 		"readFile " + home, "pause " + home,
 		"delete " + arriving, "mint", "binURL", "create 1", "create",
@@ -509,8 +509,8 @@ func TestToLocalHappyPath(t *testing.T) {
 	w := newWorld(t).rented()
 	require.NoError(t, w.toLocal())
 	assert.Equal(t, []string{
-		"checkImage", home + " facts", home + " configure",
-		home + " stop", home + " snapshot", home + " wait ready",
+		"checkImage", home + " facts", home + " configure", home + " fetch",
+		home + " stop", home + " fetch", home + " snapshot", home + " wait ready",
 		"create container " + home + " as " + arriving,
 		arriving + " wait idle", arriving + " configure", arriving + " restore", arriving + " wait ready", arriving + " secrets",
 		"lease local",
@@ -601,13 +601,80 @@ func TestHeldFailsWhenALeaseCannotBeRead(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestKeptSecretsOutliveAContainerWithoutThem(t *testing.T) {
-	w := newWorld(t).rented()
+// Deleted here, it is not to come back by way of the copy.
+func TestASecretDeletedHereIsNotPushed(t *testing.T) {
+	w := newWorld(t)
+	require.NoError(t, writeSecrets(w.m.secretsPath("demo"),
+		secretFiles{{Path: "/root/.claude/.credentials.json", Data: []byte(secretBytes)}}))
 	w.m.Runtime = empty{docker{w}}
-	files, err := w.m.keepSecrets(context.Background(), "demo")
+	require.NoError(t, w.toVast())
+	assert.Empty(t, w.pushed[arriving])
+	assert.Contains(t, w.log.String(), "/root/.claude/.credentials.json is not in the session")
+	kept, err := w.m.cachedSecrets("demo")
 	require.NoError(t, err)
-	require.Len(t, files, 1)
-	assert.Equal(t, secretBytes, string(files[0].Data))
+	assert.Empty(t, kept)
+}
+
+func TestSecretSizesAreCheckedBeforeAnythingIsStopped(t *testing.T) {
+	w := newWorld(t)
+	w.secret = make([]byte, agent.MaxSecretSize+1)
+	err := w.toVast()
+	require.ErrorContains(t, err, "nothing was changed")
+	assert.ErrorContains(t, err, "/root/.claude/.credentials.json")
+	w.hasNot(home+" stop", "search", "create 1")
+}
+
+// The machine is destroyed after the move, and with it whatever is only there.
+func TestSecretsMadeOnTheHostComeHome(t *testing.T) {
+	const login, env, gone = "/root/.claude/.credentials.json", "/work/.env", "/root/.netrc"
+	w := newWorld(t).rented()
+	w.m.Cfg.SecretFiles = []string{login, env, gone, "/root/never"}
+	old := secretFiles{
+		{Path: login, Mode: 0o600, Data: []byte("old"), UID: 1000, GID: 1001},
+		{Path: gone, Mode: 0o600, Data: []byte("kept"), UID: 5, GID: 5},
+	}
+	require.NoError(t, writeSecrets(w.m.secretsPath("demo"), old))
+	w.onHost = append(w.onHost, agent.SecretFile{Path: "/root/.bashrc", Data: []byte("planted")})
+	// The job changes one more until it has stopped.
+	w.on[home+" stop"] = func(context.Context) error {
+		w.onHost = append(w.onHost, agent.SecretFile{Path: env, Mode: 0o600, Data: []byte("made there"), UID: 7, GID: 8})
+		return nil
+	}
+	require.NoError(t, w.toLocal())
+	want := []agent.SecretFile{
+		{Path: login, Mode: 0o600, Data: []byte(secretBytes), UID: 1000, GID: 1001}, // whose it was
+		{Path: env, Mode: 0o600, Data: []byte("made there"), UID: 7, GID: 8},
+		old[1],
+	}
+	assert.Equal(t, want, w.pushed[arriving], "and nothing that is not listed")
+	kept, err := w.m.cachedSecrets("demo")
+	require.NoError(t, err)
+	assert.Equal(t, want, []agent.SecretFile(kept))
+	assert.Equal(t, 1, strings.Count(w.log.String(), gone+" is not on the rented machine"))
+}
+
+func TestASecretThatCannotBeFetchedStopsTheMove(t *testing.T) {
+	refused := errors.New(`secret file "/work/.env": larger than 1048576 bytes`)
+	w := newWorld(t).rented()
+	w.fail(home+" fetch", refused)
+	err := w.toLocal()
+	require.ErrorContains(t, err, "nothing was changed")
+	assert.ErrorContains(t, err, "/work/.env")
+	w.hasNot(home+" stop", home+" snapshot", "destroy 7")
+	w.oneCopy(err, "vast:7")
+
+	// The job may have made it so just before it stopped.
+	w = newWorld(t).rented()
+	w.on[home+" fetch"] = func(context.Context) error {
+		if w.count(home+" stop") > 0 {
+			return refused
+		}
+		return nil
+	}
+	err = w.toLocal()
+	require.ErrorContains(t, err, "/work/.env")
+	w.hasNot(home+" snapshot", "destroy 7")
+	w.oneCopy(err, "vast:7")
 }
 
 type empty struct{ docker }

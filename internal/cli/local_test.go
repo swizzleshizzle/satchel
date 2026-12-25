@@ -210,7 +210,10 @@ func (r *rig) Facts(context.Context) (compat.Facts, error) {
 	return compat.Facts{CPUFlags: []string{"avx"}}, r.event("facts")
 }
 func (r *rig) PushSecrets(context.Context, []agent.SecretFile) error { return r.event("pushSecrets") }
-func (r *rig) Promote(context.Context, string) error                 { return r.event("promote") }
+func (r *rig) FetchSecrets(context.Context) ([]agent.SecretFile, error) {
+	return nil, r.event("fetchSecrets")
+}
+func (r *rig) Promote(context.Context, string) error { return r.event("promote") }
 func (r *rig) StopJob(context.Context) (bool, error) {
 	return r.status.Job.State == "running", r.event("stopJob")
 }

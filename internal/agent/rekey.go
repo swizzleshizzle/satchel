@@ -113,7 +113,7 @@ func Rekey(ctx context.Context, socket, key string) error {
 		},
 	}
 	var reply rekeyReply
-	if err := exchange(ctx, client, http.MethodPost, "http://agent"+rekeyPath, strings.NewReader(key), &reply); err != nil {
+	if err := exchange(ctx, client, http.MethodPost, "http://agent"+rekeyPath, strings.NewReader(key), &reply, maxReply); err != nil {
 		return fmt.Errorf("rekey: %w", err)
 	}
 	if !reply.Joined {

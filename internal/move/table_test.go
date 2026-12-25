@@ -213,7 +213,7 @@ func TestAMissingSecretCopyIsSaid(t *testing.T) {
 	w := newWorld(t).rented()
 	w.m.Cfg.SecretFiles = append(w.m.Cfg.SecretFiles, "/root/.netrc")
 	require.NoError(t, w.toLocal())
-	assert.Contains(t, w.log.String(), "No copy of /root/.netrc is kept here")
+	assert.Contains(t, w.log.String(), "/root/.netrc is neither on the rented machine nor kept here")
 }
 
 func TestOffersAreSearchedAgainAfterALongSave(t *testing.T) {

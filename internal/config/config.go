@@ -120,7 +120,43 @@ func Load(dir string) (Config, error) {
 	if err := dec.Decode(&c); err != nil {
 		return Config{}, fmt.Errorf("parse %s: %w", path, redact(err))
 	}
+	if err := c.checkSecretFiles(); err != nil {
+		return Config{}, fmt.Errorf("%s: %w", path, err)
+	}
 	return c, nil
+}
+
+// MaxSecretFiles is how many secret files a session may have.
+const MaxSecretFiles = 16
+
+// secretsShm is where a rented machine keeps secret files, in memory.
+const secretsShm = "/dev/shm/satchel"
+
+// CheckSecretPath refuses a path that no secret file can have. An entry that
+// names nothing would leave the user's secret unprotected.
+func CheckSecretPath(p string) error {
+	if !strings.HasPrefix(p, "/") || filepath.Clean(p) != p || p == "/" || strings.ContainsRune(p, 0) {
+		return errors.New("not a clean absolute path below the root")
+	}
+	return nil
+}
+
+// checkSecretFiles finds here, and not in the middle of a move, what an agent
+// would refuse. It says which entry is wrong but does not show it.
+func (c Config) checkSecretFiles() error {
+	if n := len(c.SecretFiles); n > MaxSecretFiles {
+		return fmt.Errorf("secret_files has %d entries: at most %d are allowed", n, MaxSecretFiles)
+	}
+	for i, p := range c.SecretFiles {
+		err := CheckSecretPath(p)
+		if err == nil && (p == secretsShm || strings.HasPrefix(p, secretsShm+"/")) {
+			err = errors.New("that is where satchel keeps secrets")
+		}
+		if err != nil {
+			return fmt.Errorf("secret_files, entry %d: %w", i+1, err)
+		}
+	}
+	return nil
 }
 
 // readPrivate reads path unless other users can read or write it. It leaves the

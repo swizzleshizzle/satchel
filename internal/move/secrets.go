@@ -13,8 +13,8 @@ import (
 	"satchel/internal/agent"
 )
 
-// The session's secret files are left out of snapshots. A move reads them here,
-// keeps a copy while the session is away, and hands them to the new agent.
+// The session's secret files are left out of snapshots. A move reads them where
+// the session is, keeps a copy here, and hands them to the new agent.
 
 const secretsFile = "files.json"
 
@@ -45,20 +45,16 @@ func (m *Mover) cachedSecrets(name string) (secretFiles, error) {
 	}), nil
 }
 
-// keepSecrets reads the secret files out of the container here and keeps them.
-// A file the container lacks keeps its old copy: a version that held them in
-// memory here too may have brought the session home, and a restart of the
-// container since then leaves that copy as the only one.
-func (m *Mover) keepSecrets(ctx context.Context, name string) (secretFiles, error) {
-	kept, err := m.cachedSecrets(name)
-	if err != nil {
-		return nil, err
-	}
+// readSecrets reads the secret files out of the container here.
+func (m *Mover) readSecrets(ctx context.Context, name string) (secretFiles, error) {
 	var files secretFiles
 	for _, path := range m.Cfg.SecretFiles {
 		data, found, err := m.Runtime.ReadFile(ctx, containerName(name), path)
 		if err != nil {
 			return nil, err
+		}
+		if len(data) > agent.MaxSecretSize {
+			return nil, fmt.Errorf("secret file %q is larger than %d bytes, so it cannot be moved", path, agent.MaxSecretSize)
 		}
 		var uid, gid int
 		if found {
@@ -68,8 +64,82 @@ func (m *Mover) keepSecrets(ctx context.Context, name string) (secretFiles, erro
 		}
 		if found {
 			files = append(files, agent.SecretFile{Path: path, Mode: 0o600, Data: data, UID: uid, GID: gid})
-		} else if i := slices.IndexFunc(kept, func(f agent.SecretFile) bool { return f.Path == path }); i >= 0 {
-			files = append(files, kept[i])
+		}
+	}
+	return files, nil
+}
+
+// keepSecrets reads the secret files out of the container here and keeps them in
+// place of the copies from before. One that has been deleted here is dropped.
+func (m *Mover) keepSecrets(ctx context.Context, name string) (secretFiles, error) {
+	kept, err := m.cachedSecrets(name)
+	if err != nil {
+		return nil, err
+	}
+	files, err := m.readSecrets(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range kept {
+		if files.find(f.Path) == nil {
+			m.say("%s is not in the session any more, so it does not move, and the copy kept here is dropped.", f.Path)
+		}
+	}
+	if err := writeSecrets(m.secretsPath(name), files); err != nil {
+		return nil, fmt.Errorf("keep the secret files: %w", err)
+	}
+	return files, nil
+}
+
+// find returns the file at path, or nil.
+func (s secretFiles) find(path string) *agent.SecretFile {
+	for i := range s {
+		if s[i].Path == path {
+			return &s[i]
+		}
+	}
+	return nil
+}
+
+// fetchSecrets has the rented machine hand over its secret files, which end with
+// it, and keeps them here. A listed file that it does not have stays as it was
+// kept, which is said if last is set. Only what is listed here is taken, whatever
+// the machine sends.
+func (m *Mover) fetchSecrets(ctx context.Context, name string, a AgentAPI, last bool) (secretFiles, error) {
+	kept, err := m.cachedSecrets(name)
+	if err != nil {
+		return nil, err
+	}
+	var there secretFiles
+	err = m.retry(ctx, func() error {
+		there, err = a.FetchSecrets(ctx)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	var files secretFiles
+	for _, path := range m.Cfg.SecretFiles {
+		had, f := kept.find(path), there.find(path)
+		switch {
+		case f != nil:
+			got := *f
+			got.Mode = 0o600
+			// It came from the copy here, so it is still whose that was.
+			if got.UID == agent.NoOwner {
+				got.UID, got.GID = 0, 0
+				if had != nil {
+					got.UID, got.GID = had.UID, had.GID
+				}
+			}
+			files = append(files, got)
+		case had != nil:
+			files = append(files, *had)
+			if last {
+				m.say("%s is not on the rented machine any more; the copy kept here comes back.", path)
+			}
+		case last:
+			m.say("%s is neither on the rented machine nor kept here: log in again in the session if it needs it.", path)
 		}
 	}
 	if err := writeSecrets(m.secretsPath(name), files); err != nil {
