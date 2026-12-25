@@ -255,6 +255,10 @@ func TestCheckRecordsAnUnreadableSnapshot(t *testing.T) {
 	assert.Equal(t, m.ID, saved(t, f, "demo").Snapshot)
 	line := health(t, f)
 	assert.True(t, strings.HasSuffix(line, "  DAMAGED: the newest snapshot can't be read · verified just now"), line)
+
+	f.save(t, "demo", time.Now().Add(time.Hour), map[string]string{"/a": "three"})
+	line = health(t, f)
+	assert.True(t, strings.HasSuffix(line, "  DAMAGED: an older snapshot can't be read · verified just now"+notChecked), line)
 }
 
 // silent is a replica that does not answer for manifests.

@@ -97,11 +97,7 @@ func runList(ctx context.Context, out, errOut io.Writer, st *store.Store,
 		case err != nil:
 			health = problem(err)
 		default:
-			health = h.String()
-			// A line about an older snapshot says nothing of the newer work.
-			if h.Snapshot == "" || h.Snapshot != newest {
-				health += " · newest snapshot not checked yet"
-			}
+			health = h.Beside(newest)
 		}
 
 		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", name, holder, last, health)

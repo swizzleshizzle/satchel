@@ -134,11 +134,23 @@ type HealthRecord struct {
 	Checked    time.Time
 }
 
-// String is the one line that tells the user whether their work is safe.
-func (h HealthRecord) String() string {
+// String is the one line that tells the user whether their work is safe, for a
+// check of the newest snapshot.
+func (h HealthRecord) String() string { return h.line("the newest snapshot") }
+
+// Beside is String for when newest is the ID of the newest snapshot. A result
+// for an older one says nothing of the newer work.
+func (h HealthRecord) Beside(newest string) string {
+	if h.Snapshot != "" && h.Snapshot == newest {
+		return h.String()
+	}
+	return h.line("an older snapshot") + " · newest snapshot not checked yet"
+}
+
+func (h HealthRecord) line(checked string) string {
 	verified := Ago(time.Now(), h.Checked)
 	if h.Unreadable {
-		return "DAMAGED: the newest snapshot can't be read · verified " + verified
+		return "DAMAGED: " + checked + " can't be read · verified " + verified
 	}
 	if h.Lost > 0 {
 		return fmt.Sprintf("DAMAGED: %d of %d chunks have no valid copy · verified %s", h.Lost, h.Chunks, verified)
