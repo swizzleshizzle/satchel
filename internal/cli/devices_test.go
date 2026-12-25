@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -110,4 +112,16 @@ func TestTheLookForUnknownDevicesFailsQuietly(t *testing.T) {
 		return nil, nil
 	}, nil)
 	assert.LessOrEqual(t, left, straysWait)
+}
+
+func TestADamagedRecordDoesNotEndTheLookForUnknownDevices(t *testing.T) {
+	r, dir := newRig(t), t.TempDir()
+	r.h.starts = starts.New(dir)
+	r.started("a", "local", "n1")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "other"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "other", "b"), []byte("{}"), 0o600))
+	out := r.unknown(tagged("n1 satchel-demo", "n9 satchel-x"), nil)
+	assert.Contains(t, out, "damaged")
+	assert.Contains(t, out, "(n9)")
+	assert.NotContains(t, out, "(n1)")
 }

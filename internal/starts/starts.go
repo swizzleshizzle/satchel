@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strings"
 	"sync"
 
 	"satchel/internal/atomicfile"
@@ -73,11 +72,14 @@ func (s *Store) read(name, id string) (Start, error) {
 	}
 	st := Start{ID: id}
 	// The decoder's own message is left out: it may quote the secret.
-	if json.Unmarshal(data, &st) != nil {
-		return Start{}, fmt.Errorf("the record %s is damaged", path)
+	bad := json.Unmarshal(data, &st) != nil
+	if !bad {
+		_, err = proof.Parse(string(st.Secret))
 	}
-	if _, err := proof.Parse(string(st.Secret)); err != nil {
-		return Start{}, fmt.Errorf("the record %s is damaged: %w", path, err)
+	if bad || err != nil {
+		return Start{}, fmt.Errorf("the record %s is damaged. Delete the file. If it was of the container here, that is "+
+			"all: its secret is read from docker again. If it was of a rented machine, satchel cannot reach that any more: "+
+			"copy your work out over your own ssh, then use `satchel destroy <instance> --force`", path)
 	}
 	return st, nil
 }
@@ -208,8 +210,8 @@ func (s *Store) Of(name string) ([]Start, error) {
 	}
 	var all []Start
 	for _, e := range entries {
-		// One that was being written when satchel was killed.
-		if strings.HasPrefix(e.Name(), ".") {
+		// One that was being written when satchel was killed, or what an editor left.
+		if !validID.MatchString(e.Name()) {
 			continue
 		}
 		st, err := s.read(name, e.Name())
@@ -225,22 +227,27 @@ func (s *Store) Of(name string) ([]Start, error) {
 	return all, nil
 }
 
-// All returns the starts of every session, by its name.
+// All returns the starts of every session, by its name. Beside an error it returns
+// those of the sessions that could be read.
 func (s *Store) All() (map[string][]Start, error) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("read which agents satchel has started: %w", err)
 	}
 	all := map[string][]Start{}
+	var failed []error
 	for _, e := range entries {
 		if session.ValidName(e.Name()) != nil {
 			continue
 		}
-		if all[e.Name()], err = s.Of(e.Name()); err != nil {
-			return nil, err
+		of, err := s.Of(e.Name())
+		if err != nil {
+			failed = append(failed, err)
+			continue
 		}
+		all[e.Name()] = of
 	}
-	return all, nil
+	return all, errors.Join(failed...)
 }
 
 // Known is the session's agents on holder, for a client that is to talk to no

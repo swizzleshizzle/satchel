@@ -147,3 +147,24 @@ func TestNamesStayInTheFolder(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, left)
 }
+
+func TestOneDamagedRecordDoesNotHideOtherSessions(t *testing.T) {
+	s := New(t.TempDir())
+	require.NoError(t, s.Add("demo", Start{ID: "a", Secret: proof.New()}))
+	require.NoError(t, s.Add("other", Start{ID: "b", Secret: proof.New()}))
+	require.NoError(t, os.WriteFile(filepath.Join(s.dir, "demo", "a"), []byte("{}"), 0o600))
+	all, err := s.All()
+	assert.ErrorContains(t, err, "damaged")
+	assert.ErrorContains(t, err, "Delete the file", "the way out")
+	assert.Len(t, all["other"], 1)
+	assert.NotContains(t, all, "demo")
+}
+
+func TestFilesThatAreNoRecordsAreSkipped(t *testing.T) {
+	s := New(t.TempDir())
+	require.NoError(t, s.Add("demo", Start{ID: "a", Secret: proof.New()}))
+	require.NoError(t, os.WriteFile(filepath.Join(s.dir, "demo", "a~"), []byte("{}"), 0o600))
+	all, err := s.Of("demo")
+	require.NoError(t, err)
+	assert.Len(t, all, 1)
+}
