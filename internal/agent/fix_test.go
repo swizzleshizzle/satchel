@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -460,4 +461,46 @@ func TestSecretsRefusedWhileRestoring(t *testing.T) {
 	close(release)
 	waitState(t, c, "ready")
 	require.NoError(t, c.PushSecrets(t.Context(), []SecretFile{secretFile("/root/.netrc", "x")}))
+}
+
+// A handler that returns without writing is read as success.
+func TestRekeyThatGivesUpSaysSo(t *testing.T) {
+	for name, taken := range map[string]bool{"before the key is taken": false, "during the join": true} {
+		h := newHarness(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		if taken {
+			go func() {
+				<-h.s.rekeys
+				cancel()
+			}()
+		} else {
+			cancel()
+		}
+		w := httptest.NewRecorder()
+		h.s.takeKey(w, httptest.NewRequestWithContext(ctx, http.MethodPost, rekeyPath, strings.NewReader("tskey-x")))
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code, name)
+		assert.Contains(t, w.Body.String(), `"error"`, name)
+	}
+}
+
+func TestRefusedStopDoesNotCrowdOutResults(t *testing.T) {
+	h := newHarness(t)
+	c := h.serve(allowAll)
+	configure(t, c, newSettings(t))
+	dir := startJob(t, c, stubbornJob, time.Minute)
+	stop := func(id string) int { return status(t, c, "POST", "/v1/job/stop", `{"id":"`+id+`"}`) }
+
+	require.Equal(t, http.StatusAccepted, stop("kept"))
+	require.Equal(t, http.StatusConflict, stop("refused-once"))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "quit"), nil, 0o600))
+	waitState(t, c, "ready")
+	ids := []string{"refused-once"}
+	for i := range keptStops - 2 {
+		ids = append(ids, "later-"+strconv.Itoa(i))
+	}
+	for _, id := range ids {
+		require.Equal(t, http.StatusAccepted, stop(id), id)
+		waitState(t, c, "ready")
+	}
+	assert.Equal(t, http.StatusOK, stop("kept"), "one of the last %d is still known", keptStops)
 }

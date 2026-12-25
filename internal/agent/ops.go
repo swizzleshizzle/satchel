@@ -259,9 +259,6 @@ func (s *Server) stopJob(id string) (done *Stopped, err error) {
 	defer s.stopGate.Unlock()
 	s.mu.Lock()
 	result, known := s.stops[id]
-	if !known && id != "" {
-		s.remember(id)
-	}
 	s.mu.Unlock()
 	if known {
 		return result, nil // nil while it runs
@@ -283,18 +280,21 @@ func (s *Server) stopJob(id string) (done *Stopped, err error) {
 			s.stops[id] = s.stopped
 		}
 	})
-	if err != nil {
+	if err == nil && id != "" {
 		s.mu.Lock()
-		delete(s.stops, id)
+		s.remember(id)
 		s.mu.Unlock()
 	}
 	return nil, err
 }
 
-// remember notes a stop under way, forgetting the oldest ones. It is called
+// remember notes a stop that has begun, forgetting the oldest ones. It is called
 // with mu held.
 func (s *Server) remember(id string) {
-	s.stops[id] = nil
+	// It may be over already, and its result must stay.
+	if _, over := s.stops[id]; !over {
+		s.stops[id] = nil
+	}
 	s.stopIDs = append(s.stopIDs, id)
 	if len(s.stopIDs) > keptStops {
 		delete(s.stops, s.stopIDs[0])
