@@ -139,7 +139,7 @@ func runMove(ctx context.Context, h home, name string, o moveOptions) (err error
 	m := &move.Mover{
 		Runtime: h.containers, Provider: provider, Mesh: h.tailnet,
 		Agents: func(hostname string) move.AgentAPI { return agents(hostname) },
-		Leases: stored, Cfg: h.config, BinURL: h.binURL(), HomeCPU: homeCPU, Log: log,
+		Leases: stored, Cfg: h.config, Program: h.program(), HomeCPU: homeCPU, Log: log,
 		Data: moveData{stored, h}, Home: moveHome{h},
 		SecretsDir: filepath.Join(h.dir, "secrets"), UndoneDir: h.undoneDir(), Image: o.image,
 	}
@@ -163,15 +163,15 @@ func (h home) moveLog(name string, now time.Time) (*os.File, error) {
 	return f, nil
 }
 
-// binURL gives a rented machine the satchel binary, from an s3 replica.
-func (h home) binURL() func(ctx context.Context) (string, error) {
-	return func(ctx context.Context) (string, error) {
+// program gives a rented machine the satchel binary, from an s3 replica.
+func (h home) program() func(ctx context.Context) (move.Program, error) {
+	return func(ctx context.Context) (move.Program, error) {
 		for _, b := range h.backends {
 			if r, ok := b.(move.Replica); ok {
 				return move.BinLink(h.store, r, h.bin)(ctx)
 			}
 		}
-		return "", errors.New("no replica can hand out a link to the satchel binary: add an s3 replica")
+		return move.Program{}, errors.New("no replica can hand out a link to the satchel binary: add an s3 replica")
 	}
 }
 

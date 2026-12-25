@@ -244,11 +244,11 @@ func (v *toVast) rent(ctx context.Context) error {
 	m.hide(key)
 	v.minted = true
 	m.say("Making satchel available to the rented machine...")
-	url, err := m.BinURL(ctx)
+	program, err := m.Program(ctx)
 	if err != nil {
 		return err
 	}
-	m.hide(url)
+	m.hide(program.URL)
 	size := int64(-1)
 	// Only for the estimate of what the traffic will cost.
 	if saved, err := m.Data.Latest(ctx, v.name); err == nil {
@@ -256,9 +256,9 @@ func (v *toVast) rent(ctx context.Context) error {
 	}
 	// Nothing long-lived: what the host needs besides goes over the tailnet.
 	return m.rentFirst(ctx, v, v.offers, vast.CreateRequest{
-		Image: v.image, DiskGB: v.disk, Label: v.label, Onstart: vast.Onstart(),
+		Image: v.image, DiskGB: v.disk, Label: v.label, Onstart: vast.Onstart(program.Sum),
 		Env: map[string]string{
-			"SATCHEL_BIN_URL": url, "TS_AUTHKEY": key,
+			"SATCHEL_BIN_URL": program.URL, "TS_AUTHKEY": key,
 			"SATCHEL_SESSION": v.name, "SATCHEL_HOSTNAME": containerName(v.name) + incoming,
 		},
 	}, size)

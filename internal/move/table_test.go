@@ -245,7 +245,7 @@ func TestTheCPUWarningOutlivesAFailedHandOver(t *testing.T) {
 
 func TestNoLinkToTheBinaryLeavesOneCopy(t *testing.T) {
 	w := newWorld(t)
-	w.m.BinURL = func(context.Context) (string, error) { return "", errors.New("no link") }
+	w.m.Program = func(context.Context) (Program, error) { return Program{}, errors.New("no link") }
 	err := w.toVast()
 	require.ErrorContains(t, err, "no link")
 	w.oneCopy(err, "local")

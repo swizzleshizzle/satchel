@@ -3,6 +3,9 @@
 package vast
 
 import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +26,10 @@ func machine(t *testing.T, shell string, tools map[string]string, url string, re
 	root := t.TempDir()
 	bin := filepath.Join(root, "bin")
 	require.NoError(t, os.Mkdir(bin, 0o755))
+	// Without it python has to do.
+	if len(real) == 0 {
+		real = []string{"sha256sum"}
+	}
 	for _, name := range append(real, "mkdir", "mv", "chmod", "nohup", "cat") {
 		path, err := exec.LookPath(name)
 		require.NoError(t, err)
@@ -32,13 +39,14 @@ func machine(t *testing.T, shell string, tools map[string]string, url string, re
 	for name, script := range tools {
 		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755))
 	}
-	// A binary left by an earlier start.
+	// Under "home" is the binary that the home machine has, if not program, and
+	// under "present" one left by an earlier start.
 	if old, ok := tools["present"]; ok {
 		require.NoError(t, os.Mkdir(filepath.Join(root, "opt"), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(root, "opt", "satchel"), []byte(old), 0o755))
 	}
 	log := filepath.Join(root, "satchel.log")
-	script := strings.NewReplacer("/opt/satchel", filepath.Join(root, "opt"), "/var/log/satchel.log", log).Replace(Onstart())
+	script := strings.NewReplacer("/opt/satchel", filepath.Join(root, "opt"), "/var/log/satchel.log", log).Replace(Onstart(sumOf(cmp.Or(tools["home"], program))))
 
 	sh, err := exec.LookPath(shell)
 	require.NoError(t, err)
@@ -57,7 +65,15 @@ func machine(t *testing.T, shell string, tools map[string]string, url string, re
 	return string(got)
 }
 
-// download writes a stand-in for the satchel binary to the file in $out.
+// program is a stand-in for the satchel binary.
+const program = "#!/bin/sh\necho \"started: $*\"\n"
+
+func sumOf(content string) string {
+	sum := sha256.Sum256([]byte(content))
+	return hex.EncodeToString(sum[:])
+}
+
+// download writes program to the file in $out.
 const download = `printf '#!/bin/sh\necho "started: $*"\n' > "$out"`
 
 // The base image may have no curl.
@@ -95,9 +111,9 @@ x" ] || { ` + fail + `; }; out=$4; ` + download
 }
 
 func TestOnstartFitsAndParses(t *testing.T) {
-	assert.LessOrEqual(t, len(Onstart()), 4048)
+	assert.LessOrEqual(t, len(Onstart(sumOf(program))), 4048)
 	for _, shell := range []string{"sh", "bash"} {
-		out, err := exec.Command(shell, "-n", "-c", Onstart()).CombinedOutput()
+		out, err := exec.Command(shell, "-n", "-c", Onstart(sumOf(program))).CombinedOutput()
 		assert.NoError(t, err, "%s: %s", shell, out)
 	}
 }
@@ -108,13 +124,33 @@ func TestOnstartDownloadsWithPython(t *testing.T) {
 		t.Skip("no python3")
 	}
 	served := filepath.Join(t.TempDir(), "satchel")
-	require.NoError(t, os.WriteFile(served, []byte("#!/bin/sh\necho \"started: $*\"\n"), 0o600))
+	require.NoError(t, os.WriteFile(served, []byte(program), 0o600))
 	assert.Equal(t, "started: agent serve\n",
 		machine(t, "sh", map[string]string{}, "file://"+served, "python3"))
 }
 
 // A restarted machine starts its agent after the link has expired.
 func TestOnstartKeepsABinaryThatRuns(t *testing.T) {
-	log := machine(t, "sh", map[string]string{"curl": "exit 1", "present": "#!/bin/sh\necho \"kept: $*\"\n"}, onstartURL)
+	const kept = "#!/bin/sh\necho \"kept: $*\"\n"
+	log := machine(t, "sh", map[string]string{"curl": "exit 1", "present": kept, "home": kept}, onstartURL)
 	assert.Equal(t, "kept: agent serve\n", log)
+}
+
+// Whoever has rented a machine for satchel had the key to the bucket, and could
+// have put another program there.
+func TestOnstartRunsOnlyTheHomeMachinesBinary(t *testing.T) {
+	const planted = "#!/bin/sh\necho \"planted: $*\" >> \"${0%/*}/../satchel.log\"\n"
+	plant := `printf '%s' "$PLANTED" > "$out"`
+	for name, real := range map[string][]string{"sha256sum": nil, "python": {"python3"}, "neither": {"sh"}} {
+		t.Run(name, func(t *testing.T) {
+			log := machine(t, "sh", map[string]string{"curl": "out=$4; PLANTED='" + planted + "'; " + plant}, onstartURL, real...)
+			assert.Contains(t, log, "could not download")
+			assert.Equal(t, 1, strings.Count(log, "\n"), log)
+			assert.NotContains(t, log, "planted: ")
+		})
+	}
+	t.Run("already there", func(t *testing.T) {
+		tools := map[string]string{"curl": "out=$4; " + download, "present": planted}
+		assert.Equal(t, "started: agent serve\n", machine(t, "sh", tools, onstartURL))
+	})
 }

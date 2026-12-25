@@ -121,7 +121,9 @@ func newWorld(t *testing.T) *world {
 		Runtime: docker{w}, Provider: provider{w}, Mesh: tailnet{w}, Leases: leases{w}, Data: data{w}, Home: host{w},
 		Agents: func(hostname string) AgentAPI { return &peer{w: w, name: hostname} },
 		Cfg:    c,
-		BinURL: func(context.Context) (string, error) { return binLink, w.event(context.Background(), "binURL") },
+		Program: func(context.Context) (Program, error) {
+			return Program{URL: binLink, Sum: "cafe"}, w.event(context.Background(), "binURL")
+		},
 		HomeCPU: func() (compat.Facts, error) {
 			return compat.Facts{CPUFlags: []string{"avx"}}, nil
 		},

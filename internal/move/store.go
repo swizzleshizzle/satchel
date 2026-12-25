@@ -1,6 +1,7 @@
 package move
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -20,7 +21,6 @@ import (
 
 const (
 	binName = "bin/satchel"
-	sumName = "bin/satchel.sha256"
 	// linkLifetime only has to last until the machine has fetched the binary.
 	linkLifetime = 30 * time.Minute
 )
@@ -80,29 +80,36 @@ type Replica interface {
 	backend.Presigner
 }
 
+// Program is satchel's own binary, as a rented machine gets it.
+type Program struct {
+	URL string // to download it, which is a credential
+	Sum string // its SHA-256 in hex
+}
+
 // BinLink returns a function that gives a link to download the program at path,
 // having put it on the replica first if it is not the one there.
-func BinLink(st *store.Store, r Replica, path string) func(ctx context.Context) (string, error) {
-	return func(ctx context.Context) (string, error) {
+func BinLink(st *store.Store, r Replica, path string) func(ctx context.Context) (Program, error) {
+	return func(ctx context.Context) (Program, error) {
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return "", fmt.Errorf("read the satchel binary: %w", err)
+			return Program{}, fmt.Errorf("read the satchel binary: %w", err)
 		}
-		digest := sha256.Sum256(data)
-		sum := hex.EncodeToString(digest[:])
-		there, err := r.Get(ctx, sumName)
+		// The program itself is looked at: a note beside it would prove nothing,
+		// as every machine rented so far could write both.
+		there, err := r.Get(ctx, binName)
 		if err != nil && !errors.Is(err, backend.ErrNotFound) {
-			return "", err
+			return Program{}, err
 		}
-		if string(there) != sum {
-			// The sum last, so that it never speaks for a program that is not there.
+		if err != nil || !bytes.Equal(there, data) {
 			if err := st.PutBin(ctx, r.Name(), binName, data); err != nil {
-				return "", err
-			}
-			if err := st.PutBin(ctx, r.Name(), sumName, []byte(sum)); err != nil {
-				return "", err
+				return Program{}, err
 			}
 		}
-		return r.PresignGet(ctx, binName, linkLifetime)
+		url, err := r.PresignGet(ctx, binName, linkLifetime)
+		if err != nil {
+			return Program{}, err
+		}
+		sum := sha256.Sum256(data)
+		return Program{URL: url, Sum: hex.EncodeToString(sum[:])}, nil
 	}
 }

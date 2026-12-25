@@ -2,8 +2,12 @@ package move
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -14,7 +18,8 @@ import (
 
 func TestBinLinkUploadsOnlyAChangedProgram(t *testing.T) {
 	ctx := context.Background()
-	r := linked{backend.NewLocal("r2", t.TempDir())}
+	dir := t.TempDir()
+	r := linked{backend.NewLocal("r2", dir)}
 	st := store.New([]backend.Backend{r}, nil, 0x3DA3358B4DC173)
 	path := t.TempDir() + "/satchel"
 	require.NoError(t, os.WriteFile(path, []byte("one"), 0o700))
@@ -25,16 +30,26 @@ func TestBinLinkUploadsOnlyAChangedProgram(t *testing.T) {
 		return string(data)
 	}
 
-	url, err := link(ctx)
+	p, err := link(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, "link to bin/satchel for 30m0s", url)
+	assert.Equal(t, "link to bin/satchel for 30m0s", p.URL)
+	sum := sha256.Sum256([]byte("one"))
+	assert.Equal(t, hex.EncodeToString(sum[:]), p.Sum)
 	assert.Equal(t, "one", stored())
 
 	// Unchanged: what is there is not written again.
-	require.NoError(t, r.Put(ctx, "bin/satchel", []byte("left as it is")))
+	require.NoError(t, os.Chtimes(filepath.Join(dir, "bin/satchel"), time.Unix(1, 0), time.Unix(1, 0)))
 	_, err = link(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, "left as it is", stored())
+	info, err := os.Stat(filepath.Join(dir, "bin/satchel"))
+	require.NoError(t, err)
+	assert.Equal(t, time.Unix(1, 0), info.ModTime())
+
+	// A rented machine could write it, and any note on it.
+	require.NoError(t, r.Put(ctx, "bin/satchel", []byte("bad")))
+	_, err = link(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "one", stored())
 
 	require.NoError(t, os.WriteFile(path, []byte("two"), 0o700))
 	_, err = link(ctx)

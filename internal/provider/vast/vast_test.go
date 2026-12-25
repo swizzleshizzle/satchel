@@ -84,7 +84,7 @@ func createRequest() CreateRequest {
 		Image:   "example/image:1",
 		DiskGB:  30,
 		Label:   testLabel,
-		Onstart: Onstart(),
+		Onstart: Onstart("cafe"),
 		Env: map[string]string{
 			"SATCHEL_BIN_URL":  testBinURL,
 			"TS_AUTHKEY":       testAuthKey,
@@ -343,7 +343,7 @@ func TestCreate(t *testing.T) {
 		"image":          "example/image:1",
 		"disk":           30.0,
 		"label":          testLabel,
-		"onstart":        Onstart(),
+		"onstart":        Onstart("cafe"),
 		"cancel_unavail": true,
 		"env": "-e SATCHEL_BIN_URL='" + testBinURL + "' -e SATCHEL_HOSTNAME='satchel-work'" +
 			" -e SATCHEL_SESSION='work' -e TS_AUTHKEY='" + testAuthKey + "'",

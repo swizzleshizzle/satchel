@@ -111,7 +111,7 @@ type Mover struct {
 	Agents   func(hostname string) AgentAPI
 	Leases   Leases
 	Cfg      config.Config
-	BinURL   func(ctx context.Context) (string, error)
+	Program  func(ctx context.Context) (Program, error)
 	HomeCPU  func() (compat.Facts, error) // CPUFlags only
 	Log      io.Writer
 
