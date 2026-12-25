@@ -467,9 +467,15 @@ func deny(w http.ResponseWriter, r *http.Request) {
 }
 
 // assertFails checks that every method fails, and that none of the failures
-// reads as "no such object".
-func assertFails(t *testing.T, ctx context.Context, b *S3) {
+// reads as "no such object". Each call gets its own limit, so that one retrying
+// to the end of it does not leave the rest an expired context.
+func assertFails(t *testing.T, limit time.Duration, b *S3) {
 	t.Helper()
+	within := func() context.Context {
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		t.Cleanup(cancel)
+		return ctx
+	}
 	check := func(method string, err error) {
 		t.Helper()
 		if assert.Error(t, err, method) {
@@ -478,21 +484,21 @@ func assertFails(t *testing.T, ctx context.Context, b *S3) {
 			assert.NotContains(t, err.Error(), testSecret, method)
 		}
 	}
-	check("Put", b.Put(ctx, "chunks/ab/abcd", []byte("x")))
-	_, err := b.Get(ctx, "chunks/ab/abcd")
+	check("Put", b.Put(within(), "chunks/ab/abcd", []byte("x")))
+	_, err := b.Get(within(), "chunks/ab/abcd")
 	check("Get", err)
-	ok, err := b.Exists(ctx, "chunks/ab/abcd")
+	ok, err := b.Exists(within(), "chunks/ab/abcd")
 	assert.False(t, ok)
 	check("Exists", err)
-	_, err = b.List(ctx, "")
+	_, err = b.List(within(), "")
 	check("List", err)
-	_, err = b.Usage(ctx)
+	_, err = b.Usage(within())
 	check("Usage", err)
 }
 
 func TestS3RefusedIsNotMissing(t *testing.T) {
 	url := newFake(t, func(http.Handler) http.Handler { return http.HandlerFunc(deny) })
-	assertFails(t, context.Background(), newTestS3(t, url))
+	assertFails(t, time.Minute, newTestS3(t, url))
 }
 
 // A mistyped bucket or endpoint must not look like an empty, working replica.
@@ -502,21 +508,19 @@ func TestS3WrongPlaceIsNotMissing(t *testing.T) {
 		rc.Bucket = "mistyped-bucket"
 		b, err := NewS3(rc)
 		require.NoError(t, err)
-		assertFails(t, context.Background(), b)
+		assertFails(t, time.Minute, b)
 	})
 	t.Run("not a storage server", func(t *testing.T) {
 		srv := httptest.NewServer(http.NotFoundHandler())
 		t.Cleanup(srv.Close)
-		assertFails(t, context.Background(), newTestS3(t, srv.URL))
+		assertFails(t, time.Minute, newTestS3(t, srv.URL))
 	})
 }
 
 func TestS3Unreachable(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	assertFails(t, ctx, newTestS3(t, srv.URL))
+	assertFails(t, 500*time.Millisecond, newTestS3(t, srv.URL))
 }
 
 func TestS3TruncatedDownloadIsAnError(t *testing.T) {
