@@ -269,12 +269,48 @@ func (a *API) DeleteDeviceByHostname(ctx context.Context, hostname string) error
 			errs = append(errs, fmt.Errorf("device %q has no ID", d.Name))
 			continue
 		}
-		err := a.call(ctx, http.MethodDelete, []string{"device", id}, nil, nil)
-		var status *statusError
-		// Tailscale may have removed an ephemeral node since it was listed.
-		if err != nil && !(errors.As(err, &status) && status.code == http.StatusNotFound) {
+		if err := a.deleteDevice(ctx, id); err != nil {
 			errs = append(errs, fmt.Errorf("delete tailnet device %q: %w", d.Name, err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// deleteDevice removes the device with this ID, which must be a session's. One
+// that is gone already, as Tailscale removes ephemeral nodes, is not an error.
+func (a *API) deleteDevice(ctx context.Context, id string) error {
+	err := a.call(ctx, http.MethodDelete, []string{"device", id}, nil, nil)
+	if notFound(err) {
+		return nil
+	}
+	return err
+}
+
+func notFound(err error) bool {
+	var status *statusError
+	return errors.As(err, &status) && status.code == http.StatusNotFound
+}
+
+// DeleteDevice removes the session device with this ID, the one that DialSession
+// returned, whatever it calls itself by now. It is not an error if it is gone. One
+// that does not have the session tag any more is left alone, without an error: only
+// the user can have changed that, and it would come back at each command.
+func (a *API) DeleteDevice(ctx context.Context, id string) error {
+	if id == "" {
+		return errors.New("delete tailnet device: no ID")
+	}
+	var d device
+	err := a.call(ctx, http.MethodGet, []string{"device", id}, nil, &d)
+	switch {
+	case notFound(err):
+		return nil
+	case err == nil && !slices.Contains(d.Tags, tagSession):
+		return nil
+	case err == nil:
+		err = a.deleteDevice(ctx, id)
+	}
+	if err != nil {
+		return fmt.Errorf("delete tailnet device %s: %w", id, err)
+	}
+	return nil
 }

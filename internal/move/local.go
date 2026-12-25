@@ -11,6 +11,7 @@ import (
 	"satchel/internal/crypt"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
+	"satchel/internal/starts"
 	"satchel/internal/store"
 )
 
@@ -280,7 +281,7 @@ func (l *toLocal) handOver(ctx context.Context) error {
 		go func() { destroyed <- m.destroy(ctx, l.instance, "") }()
 	} else {
 		m.say("Instance %d is destroyed.", l.instance)
-		m.ended(l.instance, "")
+		m.ended(ctx, l.instance, "")
 		destroyed <- nil
 	}
 	// Through the name that only the container here has: the host may still have
@@ -290,7 +291,7 @@ func (l *toLocal) handOver(ctx context.Context) error {
 			failed = append(failed, fmt.Errorf("start the job again (`satchel run %s` does it): %w", l.name, err))
 		}
 	}
-	deleted := m.forget(ctx, p, name)
+	deleted := errors.Join(m.forget(ctx, p, name), m.unplug(ctx, p, l.name, starts.Rented(l.instance, "")))
 
 	// A rename to a name that the old device holds makes a third one, which
 	// nothing looks for.

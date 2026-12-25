@@ -324,11 +324,11 @@ func (v *toVast) handOver(ctx context.Context) error {
 	}
 	// Only for a warning, so it is not waited for.
 	host, hostErr := m.facts(ctx, v.host)
-	deleted := m.forget(ctx, p, name)
+	deleted := errors.Join(m.forget(ctx, p, name), m.unplug(ctx, p, v.name, starts.Here))
 	if err := m.Runtime.Remove(ctx, name); err != nil {
 		failed = append(failed, fmt.Errorf("remove the old, paused container (do it yourself with `%s rm -f %s`): %w",
 			m.docker(), name, err))
-	} else if err := m.Starts.Retire(v.name, starts.Here); err != nil {
+	} else if err := m.Starts.Retire(ctx, v.name, m.Mesh.DeleteDevice, starts.Here); err != nil {
 		failed = append(failed, err)
 	}
 	// A rename to a name that the old device holds makes a third one, which

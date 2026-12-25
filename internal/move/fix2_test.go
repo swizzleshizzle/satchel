@@ -110,7 +110,13 @@ func TestAMoveDoesNotStartBesideAnUnfinishedRollback(t *testing.T) {
 func TestTheJobStartsBeforeTheHostIsAskedAboutItself(t *testing.T) {
 	w := newWorld(t)
 	w.fail(arriving+" facts", broken)
-	started := w.clock()
+	// From the lease on: before it, the look at the rented machine moves the clock
+	// on for as long as the test itself takes.
+	var started time.Time
+	w.on["lease vast:7"] = func(context.Context) error {
+		started = w.clock()
+		return nil
+	}
 	require.NoError(t, w.toVast())
 	w.inOrder(arriving+" resume", arriving+" facts")
 	assert.Less(t, w.clock().Sub(started), time.Minute)

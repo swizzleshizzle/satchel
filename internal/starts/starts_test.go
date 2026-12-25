@@ -1,6 +1,8 @@
 package starts
 
 import (
+	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -60,6 +62,46 @@ func TestKnownIsForOneHolder(t *testing.T) {
 		_, err := k.Secrets()
 		assert.ErrorIs(t, err, proof.ErrUnknown)
 	}
+}
+
+func TestRetireDeletesTheDevicesFirst(t *testing.T) {
+	s := New(t.TempDir())
+	var deleted []string
+	var broken error
+	del := func(_ context.Context, id string) error {
+		if id == "n2" && broken != nil {
+			return broken
+		}
+		deleted = append(deleted, id)
+		return nil
+	}
+	require.NoError(t, s.Add("demo", Start{ID: "a", Holder: "vast:7", Secret: proof.New(), Devices: []string{"n1", "n2"}}))
+	require.NoError(t, s.Add("demo", Start{ID: "b", Holder: Local, Secret: proof.New(), Devices: []string{"n3"}}))
+	broken = errors.New("offline")
+	require.ErrorIs(t, s.Retire(t.Context(), "demo", del, Rented(7, "")), broken)
+	left, err := s.Of("demo")
+	require.NoError(t, err)
+	require.Len(t, left, 2, "kept for another try")
+	assert.Equal(t, []string{"n2"}, left[0].Devices)
+
+	broken = nil
+	require.NoError(t, s.Unplug(t.Context(), "demo", del, Here))
+	require.NoError(t, s.Retire(t.Context(), "demo", del, Rented(7, "")))
+	left, err = s.Of("demo")
+	require.NoError(t, err)
+	require.Len(t, left, 1)
+	assert.Equal(t, "b", left[0].ID)
+	assert.Empty(t, left[0].Devices)
+	assert.Equal(t, []string{"n1", "n3", "n2"}, deleted)
+}
+
+func TestRentedByNumberOrLabel(t *testing.T) {
+	seven, unclear := Start{ID: "satchel-demo-0a", Holder: "vast:7"}, Start{ID: "satchel-demo-0b"}
+	assert.True(t, Rented(7, "")(seven))
+	assert.False(t, Rented(8, "")(seven))
+	assert.False(t, Rented(0, "")(unclear))
+	assert.True(t, Rented(8, "satchel-demo-0b")(unclear))
+	assert.False(t, Here(unclear))
 }
 
 func TestDamagedRecordIsNotShown(t *testing.T) {

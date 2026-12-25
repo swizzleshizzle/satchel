@@ -69,11 +69,12 @@ type rig struct {
 	jobs      []job.Spec
 	forgot    []string
 	// answers, if not nil, says who answers to which name.
-	answers  map[string]agent.Status
-	promoted []string
-	binds    []runtime.Mount
-	secret   proof.Secret // of the container here
-	inspects int          // how often that was read from docker
+	answers   map[string]agent.Status
+	promoted  []string
+	unplugged []string // devices deleted by ID
+	binds     []runtime.Mount
+	secret    proof.Secret // of the container here
+	inspects  int          // how often that was read from docker
 	// asked is what home would accept as each agent that was asked for, by hostname.
 	asked map[string]proof.Known
 }
@@ -141,10 +142,25 @@ func newRig(t *testing.T) *rig {
 			r.forgot = append(r.forgot, hostname)
 			return r.event("forget")
 		},
+		tailnet:    rigTailnet{r},
 		retryEvery: time.Millisecond, retryFor: time.Second, scanFor: 2 * time.Second, answerFor: 20 * time.Millisecond,
 		out: &r.out, errOut: &r.errOut,
 	}
 	return r
+}
+
+// rigTailnet is what a move that is not made here would use.
+type rigTailnet struct{ r *rig }
+
+func (n rigTailnet) MintKey(ctx context.Context, _ []string, _ time.Duration) (string, error) {
+	return n.r.h.mint(ctx)
+}
+func (n rigTailnet) DeleteDeviceByHostname(ctx context.Context, hostname string) error {
+	return n.r.h.forget(ctx, hostname)
+}
+func (n rigTailnet) DeleteDevice(_ context.Context, id string) error {
+	n.r.unplugged = append(n.r.unplugged, id)
+	return n.r.fail["unplug"]
 }
 
 func (r *rig) event(name string) error {

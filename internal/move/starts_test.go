@@ -109,3 +109,71 @@ func TestStartsAfterAFailedMove(t *testing.T) {
 	require.NoError(t, w.m.DestroyStray(context.Background(), rentedID, nil, false))
 	assert.Equal(t, []string{"local"}, w.holders())
 }
+
+// A host that has copied its Tailscale state can call its device what it likes,
+// and by hostname it would not be found.
+func TestTheDeviceOfAGivenUpMachineIsDeletedByID(t *testing.T) {
+	renamed := func(w *world) *machine {
+		x := w.instances[rentedID]
+		delete(w.devices, x.node)
+		x.node = "innocent"
+		w.devices["innocent"] = x
+		return x
+	}
+	t.Run("after a move home", func(t *testing.T) {
+		w := newWorld(t).rented()
+		var x *machine
+		w.on["destroy 7"] = func(context.Context) error {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			x = renamed(w)
+			return nil
+		}
+		require.NoError(t, w.toLocal())
+		assert.Empty(t, x.node)
+		w.inOrder("destroy 7", "delete ID n-rental", arriving+" promote "+home)
+	})
+	t.Run("in a rollback", func(t *testing.T) {
+		w := newWorld(t)
+		var x *machine
+		w.on[arriving+" restore"] = func(context.Context) error {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			x = renamed(w)
+			return errors.New("boom")
+		}
+		w.oneCopy(w.toVast(), "local")
+		assert.Empty(t, x.node)
+	})
+	t.Run("even if the machine cannot be destroyed", func(t *testing.T) {
+		w := newWorld(t).rented()
+		w.fail("destroy 7", vast.ErrAuth)
+		require.Error(t, w.toLocal())
+		w.has("delete ID n-rental")
+	})
+}
+
+// A kill can come between the end of a machine and that of its device.
+func TestSweepClearsUpAfterMachinesThatAreGone(t *testing.T) {
+	w := newWorld(t).rented()
+	gone := starts.Start{ID: "satchel-demo-01dc0ffe", Holder: "vast:5", Secret: proof.New(), Devices: []string{"n-old"}}
+	unclear := starts.Start{ID: "satchel-demo-02dc0ffe", Secret: proof.New()}
+	w.started(gone)
+	w.started(unclear)
+	w.m.Sweep(context.Background(), "demo")
+	assert.Equal(t, []string{"vast:7"}, w.holders())
+	w.has("delete ID n-old")
+	w.hasNot("delete ID n-rental")
+
+	// What the lease names is kept, whatever the list says: without its secret the
+	// machine could not be reached again.
+	w.instances[rentedID].gone = true
+	w.m.Sweep(context.Background(), "demo")
+	assert.Equal(t, []string{"vast:7"}, w.holders())
+
+	// Nothing is taken for gone if Vast does not answer.
+	w.started(gone)
+	w.fail("list", errors.New("no answer"))
+	w.m.Sweep(context.Background(), "demo")
+	assert.ElementsMatch(t, []string{"vast:7", "vast:5"}, w.holders())
+}

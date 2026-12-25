@@ -33,7 +33,7 @@ func TestToVastHappyPathOrder(t *testing.T) {
 		"delete " + arriving, "mint", "binURL", "create 1", "create",
 		arriving + " wait idle", arriving + " configure", arriving + " restore", arriving + " wait ready", arriving + " secrets",
 		"lease vast:7",
-		arriving + " resume", arriving + " facts", "delete " + home, "remove " + home, arriving + " promote " + home,
+		arriving + " resume", arriving + " facts", "delete " + home, "delete ID n-home", "remove " + home, arriving + " promote " + home,
 	}, w.events)
 	assert.Equal(t, "vast:7", w.holder())
 
@@ -516,7 +516,7 @@ func TestToLocalHappyPath(t *testing.T) {
 		"create container " + home + " as " + arriving,
 		arriving + " wait idle", arriving + " configure", arriving + " restore", arriving + " wait ready", arriving + " secrets",
 		"lease local",
-		"destroy 7", arriving + " resume", "delete " + home, arriving + " promote " + home,
+		"destroy 7", "delete ID n-rental", arriving + " resume", "delete " + home, arriving + " promote " + home,
 	}, w.events)
 	assert.Equal(t, "local", w.holder())
 	assert.Equal(t, secretBytes, string(w.pushed[arriving][0].Data))

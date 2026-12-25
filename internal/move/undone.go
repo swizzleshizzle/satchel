@@ -168,7 +168,7 @@ func (m *Mover) destroyNoted(ctx context.Context, u Undone) error {
 			continue
 		}
 		m.say("Instance %d is destroyed.", id)
-		m.ended(id, u.Label)
+		m.ended(ctx, id, u.Label)
 	}
 	return errors.Join(failed...)
 }
@@ -191,5 +191,6 @@ func (m *Mover) finishEarlier(ctx context.Context, name string) error {
 	if err := m.Finish(ctx, name); err != nil {
 		return m.clean(fmt.Errorf("nothing was moved, as an earlier move is not cleared up: %w", err))
 	}
+	m.Sweep(ctx, name)
 	return nil
 }

@@ -214,7 +214,8 @@ func (h home) recall(ctx context.Context, name string) error {
 	if err := h.starts.Add(name, starts.Start{ID: id, Holder: starts.Local, Secret: secret}); err != nil {
 		return err
 	}
-	return h.starts.Retire(name, func(st starts.Start) bool { return starts.Here(st) && st.ID != id })
+	return h.starts.Retire(ctx, name, h.tailnet.DeleteDevice,
+		func(st starts.Start) bool { return starts.Here(st) && st.ID != id })
 }
 
 // docker is how the user is told to run it: the first one on PATH may be another.
@@ -305,7 +306,7 @@ func (h home) create(ctx context.Context, name, hostname, image string, mounts [
 	}
 	run := hex.EncodeToString(id[:])
 	// There is no container, so what is noted is about ones that are gone.
-	if err := h.starts.Retire(name, starts.Here); err != nil {
+	if err := h.starts.Retire(ctx, name, h.tailnet.DeleteDevice, starts.Here); err != nil {
 		return err
 	}
 	secret := proof.New()
@@ -343,14 +344,14 @@ func (h home) removeCreated(ctx context.Context, name, hostname, run string, cau
 	}
 	made := func(st starts.Start) bool { return st.ID == run }
 	if state.RunID != run {
-		return errors.Join(cause, h.starts.Retire(name, made))
+		return errors.Join(cause, h.starts.Retire(ctx, name, h.tailnet.DeleteDevice, made))
 	}
 	if err := h.containers.Remove(ctx, container); err != nil {
 		return errors.Join(cause, fmt.Errorf("the container %s that was started could not be removed, so %s: %w",
 			container, byHand, err))
 	}
 	cause = fmt.Errorf("%w (the container %s that was started has been removed)", cause, container)
-	if err := h.starts.Retire(name, made); err != nil {
+	if err := h.starts.Retire(ctx, name, h.tailnet.DeleteDevice, made); err != nil {
 		cause = errors.Join(cause, err)
 	}
 	if err := h.forget(ctx, hostname); err != nil {

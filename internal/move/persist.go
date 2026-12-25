@@ -11,6 +11,7 @@ import (
 	"satchel/internal/proof"
 	"satchel/internal/provider/vast"
 	"satchel/internal/session"
+	"satchel/internal/starts"
 )
 
 // What undoes a move, or finishes one whose lease has moved, is tried for as long
@@ -79,6 +80,14 @@ func agentRefused(err error) bool {
 func (m *Mover) forget(ctx context.Context, p *patience, hostname string) error {
 	return m.persist(ctx, p, "delete the tailnet device "+hostname, meshRefused, func(ctx context.Context) error {
 		return m.Mesh.DeleteDeviceByHostname(ctx, hostname)
+	})
+}
+
+// unplug deletes the devices that the agents of the starts picked have proved
+// themselves from. A host can give its device another name, but not another ID.
+func (m *Mover) unplug(ctx context.Context, p *patience, name string, which func(starts.Start) bool) error {
+	return m.persist(ctx, p, "delete the agent's tailnet device", meshRefused, func(ctx context.Context) error {
+		return m.Starts.Unplug(ctx, name, m.Mesh.DeleteDevice, which)
 	})
 }
 

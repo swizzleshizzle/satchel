@@ -80,7 +80,7 @@ func TestCommandsFinishAnUnfinishedRollback(t *testing.T) {
 func TestDestroyEndsTheMachineARollbackLeft(t *testing.T) {
 	r, destroyed := leftover(t)
 	require.NoError(t, runDestroy(context.Background(), &r.out, r.h.config, r.h.dir,
-		move.Stored{Store: r.h.store, Domain: r.h.domain}, r.h.rentals, r, 7, false))
+		move.Stored{Store: r.h.store, Domain: r.h.domain}, r.h.rentals, r, r.h.tailnet, 7, false))
 	assert.Contains(t, *destroyed, int64(7))
 	assert.Equal(t, "local", r.holder())
 }

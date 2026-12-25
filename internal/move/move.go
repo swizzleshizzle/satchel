@@ -65,6 +65,8 @@ type Provider interface {
 type Mesh interface {
 	MintKey(ctx context.Context, tags []string, ttl time.Duration) (string, error)
 	DeleteDeviceByHostname(ctx context.Context, hostname string) error
+	// DeleteDevice removes the device with this ID, if there still is one.
+	DeleteDevice(ctx context.Context, id string) error
 }
 
 // Leases says which machine has each session.

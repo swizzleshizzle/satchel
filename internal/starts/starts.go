@@ -7,6 +7,7 @@
 package starts
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -140,16 +141,46 @@ func (s *Store) Remove(name, id string) error {
 	return nil
 }
 
-// Retire forgets the starts of a session that which picks: what they ran on is
-// gone.
-func (s *Store) Retire(name string, which func(Start) bool) error {
+// Delete removes the device with an ID from the network. It succeeds if there is
+// none.
+type Delete func(ctx context.Context, device string) error
+
+// Unplug deletes the devices of the starts of a session that which picks.
+func (s *Store) Unplug(ctx context.Context, name string, del Delete, which func(Start) bool) error {
+	return s.giveUp(ctx, name, del, which, false)
+}
+
+// Retire forgets the starts of a session that which picks, as what they ran on is
+// gone, having deleted their devices. One with a device that could not be deleted
+// is kept, for another try.
+func (s *Store) Retire(ctx context.Context, name string, del Delete, which func(Start) bool) error {
+	return s.giveUp(ctx, name, del, which, true)
+}
+
+func (s *Store) giveUp(ctx context.Context, name string, del Delete, which func(Start) bool, forget bool) error {
 	all, err := s.Of(name)
 	if err != nil {
 		return err
 	}
 	var failed []error
 	for _, st := range all {
-		if which(st) {
+		if !which(st) {
+			continue
+		}
+		plugged := false
+		for _, device := range st.Devices {
+			err := del(ctx, device)
+			if err == nil {
+				err = s.change(name, st.ID, func(st *Start) {
+					st.Devices = slices.DeleteFunc(st.Devices, func(d string) bool { return d == device })
+				})
+			}
+			if err != nil {
+				plugged = true
+				failed = append(failed, err)
+			}
+		}
+		if forget && !plugged {
 			failed = append(failed, s.Remove(name, st.ID))
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"satchel/internal/config"
+	"satchel/internal/mesh"
 	"satchel/internal/move"
 	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
@@ -41,7 +42,8 @@ func newDestroyCmd() *cobra.Command {
 				}
 				return runDestroy(cmd.Context(), cmd.OutOrStdout(), e.config, config.Dir(),
 					move.Stored{Store: e.store, Domain: e.domain}, vast.New(e.config.Vast, nil),
-					runtime.NewDocker(runtime.Exec(e.config.DockerBin, e.config.DockerHost)), id, force)
+					runtime.NewDocker(runtime.Exec(e.config.DockerBin, e.config.DockerHost)),
+					mesh.NewAPI(cmd.Context(), e.config.Tailscale), id, force)
 			}()
 			if err != nil {
 				return fmt.Errorf("destroy: %w", err)
@@ -117,7 +119,7 @@ func (h home) strays(ctx context.Context) {
 // that the machine of a move still running is left alone: no lease names it yet.
 // dir is satchel's folder.
 func runDestroy(ctx context.Context, out io.Writer, c config.Config, dir string, stored move.Stored,
-	provider move.Provider, here runtime.Runtime, id int64, force bool) error {
+	provider move.Provider, here runtime.Runtime, tailnet move.Mesh, id int64, force bool) error {
 	all, err := provider.List(ctx)
 	if err != nil {
 		return fmt.Errorf("nothing was destroyed: %w", err)
@@ -142,7 +144,7 @@ func runDestroy(ctx context.Context, out io.Writer, c config.Config, dir string,
 		defer unlock()
 	}
 	m := &move.Mover{
-		Runtime: here, Provider: provider, Starts: starts.New(filepath.Join(dir, startsFolder)), Leases: stored,
+		Runtime: here, Provider: provider, Mesh: tailnet, Starts: starts.New(filepath.Join(dir, startsFolder)), Leases: stored,
 		Cfg: c, Log: out, UndoneDir: h.undoneDir(),
 	}
 	// A rollback left this machine: the lease may name it, though the session is

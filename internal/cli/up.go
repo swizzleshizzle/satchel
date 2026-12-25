@@ -20,6 +20,7 @@ import (
 	"satchel/internal/runtime"
 	"satchel/internal/session"
 	"satchel/internal/snapshot"
+	"satchel/internal/starts"
 )
 
 func newUpCmd() *cobra.Command {
@@ -58,6 +59,7 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 	// A move that a reboot cut off may have left one, whatever becomes of this.
 	defer h.strays(ctx)
 	defer unlock()
+	defer h.sweep(ctx, name)
 	// What a rolled back move still owes is done first.
 	noted, err := h.unfinished(ctx, name)
 	if err != nil {
@@ -103,6 +105,13 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 		expect := lost
 		if leased && lost == "" {
 			expect = "local"
+		}
+		if lost != "" {
+			// The machine is given up here. A host can keep its device alive elsewhere.
+			if err := h.starts.Unplug(ctx, name, h.tailnet.DeleteDevice,
+				func(st starts.Start) bool { return st.Holder == lost }); err != nil {
+				return err
+			}
 		}
 		return session.SetLease(ctx, h.store, d,
 			session.Lease{Session: name, Holder: "local", Since: time.Now().UTC()}, expect)
@@ -207,10 +216,8 @@ func (h home) upStopped(ctx context.Context, name string, d crypt.Domain, state 
 		return fmt.Errorf("the container %s is %q now and was %q a moment ago, so it is left alone", container, now.Status, state.Status)
 	}
 	// Before the start: the agent joins by itself if its old key still works.
-	for _, gone := range []string{container, container + "-incoming"} {
-		if err := h.forget(ctx, gone); err != nil {
-			return err
-		}
+	if err := h.unplugHere(ctx, name); err != nil {
+		return err
 	}
 	fmt.Fprintln(h.out, "Starting the container...")
 	if err := h.containers.Start(ctx, container); err != nil {
@@ -413,16 +420,25 @@ func (h home) rejoin(ctx context.Context, agents func(hostname, holder string) s
 	agent.Status, error) {
 	container := containerName(name)
 	// The old device would keep the name.
-	for _, gone := range []string{container, container + "-incoming"} {
-		if err := h.forget(ctx, gone); err != nil {
-			return "", agent.Status{}, err
-		}
+	if err := h.unplugHere(ctx, name); err != nil {
+		return "", agent.Status{}, err
 	}
 	if err := h.rekey(ctx, container); err != nil {
 		return "", agent.Status{}, err
 	}
 	_, hostname, st, err := h.find(ctx, agents, name, "local", 3*h.answerFor)
 	return hostname, st, err
+}
+
+// unplugHere deletes the tailnet devices of the container here, which is about to
+// get a new one.
+func (h home) unplugHere(ctx context.Context, name string) error {
+	for _, gone := range []string{containerName(name), containerName(name) + "-incoming"} {
+		if err := h.forget(ctx, gone); err != nil {
+			return err
+		}
+	}
+	return h.starts.Unplug(ctx, name, h.tailnet.DeleteDevice, starts.Here)
 }
 
 // checkGone lets a lease be taken from a rented machine only when Vast says that

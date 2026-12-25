@@ -192,6 +192,42 @@ func TestDeleteDeviceByHostname(t *testing.T) {
 	})
 }
 
+func TestDeleteDeviceByID(t *testing.T) {
+	for what, c := range map[string]struct {
+		get, del int
+		tags     string
+		want     []string
+		fails    bool
+	}{
+		"a session's":           {200, 200, `"tag:satchel"`, []string{"GET", "DELETE"}, false},
+		"gone":                  {404, 0, ``, []string{"GET"}, false},
+		"gone meanwhile":        {200, 404, `"tag:satchel"`, []string{"GET", "DELETE"}, false},
+		"the CLI's":             {200, 200, `"tag:satchel-cli"`, []string{"GET"}, false},
+		"the user's":            {200, 200, ``, []string{"GET"}, false},
+		"not to be looked at":   {403, 0, ``, []string{"GET"}, true},
+		"not to be deleted":     {200, 403, `"tag:satchel"`, []string{"GET", "DELETE"}, true},
+		"tailscale has trouble": {500, 0, ``, []string{"GET"}, true},
+	} {
+		t.Run(what, func(t *testing.T) {
+			var asked []string
+			a := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				asked = append(asked, r.Method)
+				assert.Equal(t, "/api/v2/device/n1", r.URL.Path)
+				if r.Method == http.MethodDelete {
+					w.WriteHeader(c.del)
+					return
+				}
+				w.WriteHeader(c.get)
+				io.WriteString(w, `{"nodeId":"n1","hostname":"renamed","tags":[`+c.tags+`]}`)
+			})
+			assert.Equal(t, c.fails, a.DeleteDevice(t.Context(), "n1") != nil)
+			assert.Equal(t, c.want, asked)
+		})
+	}
+	a := testAPI(t, func(http.ResponseWriter, *http.Request) { t.Error("request sent") })
+	assert.Error(t, a.DeleteDevice(t.Context(), ""))
+}
+
 func TestDeleteDeviceAlreadyGone(t *testing.T) {
 	a := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {

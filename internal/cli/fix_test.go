@@ -170,7 +170,7 @@ func TestDestroyLeavesTheMachineOfARunningMove(t *testing.T) {
 	defer unlock()
 	p := rented{list: []vast.Instance{{ID: 7, Label: "satchel-demo-0011aabb"}}}
 	err = runDestroy(context.Background(), &r.out, r.h.config, r.h.dir,
-		move.Stored{Store: r.h.store, Domain: r.h.domain}, p, r, 7, false)
+		move.Stored{Store: r.h.store, Domain: r.h.domain}, p, r, r.h.tailnet, 7, false)
 	require.ErrorContains(t, err, "left alone")
 }
 

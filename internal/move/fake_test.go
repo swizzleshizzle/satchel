@@ -181,7 +181,7 @@ func (w *world) rented() *world {
 	w.replicas = [2]string{"vast:7", "vast:7"}
 	there := &machine{id: "rental", node: home, hostname: home, holder: "vast:7", job: w.ran, snapshot: "s0",
 		secret: proof.New()}
-	require.NoError(w.t, w.m.Starts.Retire("demo", starts.Here))
+	require.NoError(w.t, w.m.Starts.Remove("demo", "run-home"))
 	w.started(starts.Start{ID: "satchel-demo-0badcafe", Holder: "vast:7", Secret: there.secret})
 	w.containers, w.devices = map[string]*machine{}, map[string]*machine{home: there}
 	w.instances[rentedID], w.labels[rentedID] = there, "satchel-demo-0badcafe"
@@ -548,6 +548,27 @@ func (n tailnet) DeleteDeviceByHostname(ctx context.Context, hostname string) er
 	return nil
 }
 
+func (n tailnet) DeleteDevice(ctx context.Context, id string) error {
+	if err := n.w.event(ctx, "delete ID "+id); err != nil {
+		return err
+	}
+	if err := n.w.reach(); err != nil {
+		return err
+	}
+	n.w.mu.Lock()
+	defer n.w.mu.Unlock()
+	for name, x := range n.w.devices {
+		if deviceOf(x) == id {
+			x.node = ""
+			delete(n.w.devices, name)
+		}
+	}
+	return nil
+}
+
+// deviceOf is the ID of the device that a machine has.
+func deviceOf(x *machine) string { return "n-" + x.id }
+
 type leases struct{ w *world }
 
 func (l leases) Get(ctx context.Context, name string) (session.Lease, error) {
@@ -625,7 +646,7 @@ func (h host) Create(ctx context.Context, name, hostname, _ string, _ []runtime.
 		ctx := context.WithoutCancel(ctx)
 		removed := docker{h.w}.Remove(ctx, container)
 		if removed == nil {
-			removed = errors.Join((tailnet{h.w}).forget(hostname), h.w.m.Starts.Retire(name, starts.Here))
+			removed = errors.Join((tailnet{h.w}).forget(hostname), h.w.m.Starts.Retire(ctx, name, tailnet{h.w}.DeleteDevice, starts.Here))
 		}
 		return errors.Join(err, removed)
 	}
@@ -670,13 +691,14 @@ func (p *peer) who() (*machine, error) {
 	if x == nil || x.gone || x.paused || p.w.offline() || strings.HasPrefix(x.id, "mute") {
 		return nil, errNoAnswer
 	}
-	secrets, err := p.w.m.Starts.Known("demo", p.holder).Secrets()
+	known := p.w.m.Starts.Known("demo", p.holder)
+	secrets, err := known.Secrets()
 	if err != nil {
 		return nil, err
 	}
-	for _, s := range secrets {
+	for id, s := range secrets {
 		if s == x.secret {
-			return x, nil
+			return x, known.Proven(id, deviceOf(x))
 		}
 	}
 	return nil, errNotProven

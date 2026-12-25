@@ -118,8 +118,8 @@ func TestStraysAreWarnedOfAndDestroyedOnRequest(t *testing.T) {
 	assert.NotContains(t, warned.String(), "rented machine 1 ")
 
 	var out bytes.Buffer
-	require.Error(t, runDestroy(context.Background(), &out, r.h.config, r.h.dir, stored, p, r, 1, false))
-	require.NoError(t, runDestroy(context.Background(), &out, r.h.config, r.h.dir, stored, p, r, 2, false))
+	require.Error(t, runDestroy(context.Background(), &out, r.h.config, r.h.dir, stored, p, r, r.h.tailnet, 1, false))
+	require.NoError(t, runDestroy(context.Background(), &out, r.h.config, r.h.dir, stored, p, r, r.h.tailnet, 2, false))
 	assert.Equal(t, []int64{2}, p.destroyed)
 
 	p.err = errors.New("vast is down")

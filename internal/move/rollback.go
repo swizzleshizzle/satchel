@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
+	"satchel/internal/provider/vast"
 	"satchel/internal/starts"
 )
 
@@ -94,7 +96,7 @@ func (v *toVast) destroyRented(ctx context.Context) error {
 		return v.m.destroyLabelled(ctx, v.label)
 	}
 	// Nothing was rented.
-	return v.m.Starts.Retire(v.name, starts.Rented(0, v.label))
+	return v.m.Starts.Retire(ctx, v.name, v.m.Mesh.DeleteDevice, starts.Rented(0, v.label))
 }
 
 // destroy ends a rented machine, trying again for a long while. label is its
@@ -111,21 +113,57 @@ func (m *Mover) destroy(ctx context.Context, id int64, label string) error {
 		return stillBilling(id, err)
 	}
 	m.say("Instance %d is destroyed.", id)
-	m.ended(id, label)
+	m.ended(ctx, id, label)
 	return nil
 }
 
-// ended forgets the agent of a rented machine that is gone. Its number is no
-// other machine's, so any session's may be looked at.
-func (m *Mover) ended(id int64, label string) {
+// ended forgets the agent of a rented machine that is gone, and deletes its
+// device, which a host can keep alive elsewhere. The number is no other machine's,
+// so any session's may be looked at. What fails is tried again by Sweep.
+func (m *Mover) ended(ctx context.Context, id int64, label string) {
+	ctx, cancel := context.WithTimeout(ctx, cleanupWait)
+	defer cancel()
 	all, err := m.Starts.All()
 	var failed []error
 	for name := range all {
-		failed = append(failed, m.Starts.Retire(name, starts.Rented(id, label)))
+		failed = append(failed, m.Starts.Retire(ctx, name, m.Mesh.DeleteDevice, starts.Rented(id, label)))
 	}
 	if err := errors.Join(append(failed, err)...); err != nil {
-		m.say("WARNING: could not forget the agent of instance %d: %v", id, err)
+		m.say("WARNING: could not clear up after the agent of instance %d, which the next move or `satchel up` "+
+			"tries again: %v", id, err)
 	}
+}
+
+// Sweep does what ended does for machines of the session that are gone without
+// it, as after a kill. The one that the lease names is left alone.
+func (m *Mover) Sweep(ctx context.Context, name string) {
+	if err := m.sweep(ctx, name); err != nil {
+		m.say("WARNING: could not clear up after earlier rented machines of %q: %v", name, err)
+	}
+}
+
+func (m *Mover) sweep(ctx context.Context, name string) error {
+	all, err := m.Starts.Of(name)
+	rented := slices.DeleteFunc(all, starts.Here)
+	if err != nil || m.Provider == nil || len(rented) == 0 {
+		return err
+	}
+	l, err := m.Leases.Get(ctx, name)
+	if err != nil {
+		return err
+	}
+	earlier := func(st starts.Start) bool { return !starts.Here(st) && st.Holder != l.Holder }
+	if !slices.ContainsFunc(rented, earlier) {
+		return nil
+	}
+	there, err := m.Provider.List(ctx)
+	if err != nil {
+		return err
+	}
+	return m.Starts.Retire(ctx, name, m.Mesh.DeleteDevice, func(st starts.Start) bool {
+		return earlier(st) &&
+			!slices.ContainsFunc(there, func(in vast.Instance) bool { return starts.Rented(in.ID, in.Label)(st) })
+	})
 }
 
 // destroyLabelled looks for the machine that a create with an unknown outcome
@@ -182,7 +220,7 @@ func (v *toVast) restoreHome(ctx context.Context) error {
 		}
 		// A container that is still paused cannot answer, nor take a key.
 		if !paused {
-			if err := m.reconnect(ctx, p, name, a); err != nil {
+			if err := m.reconnect(ctx, p, v.name, a); err != nil {
 				failed = append(failed, err)
 			}
 		}
@@ -202,6 +240,9 @@ func (v *toVast) restoreHome(ctx context.Context) error {
 		if err := m.forget(ctx, p, name+incoming); err != nil {
 			failed = append(failed, fmt.Errorf("delete the rented machine's tailnet device: %w", err))
 		}
+		if err := m.unplug(ctx, p, v.name, starts.Rented(v.instance, v.label)); err != nil {
+			failed = append(failed, fmt.Errorf("delete the rented machine's tailnet device: %w", err))
+		}
 	}
 	return errors.Join(failed...)
 }
@@ -209,7 +250,8 @@ func (v *toVast) restoreHome(ctx context.Context) error {
 // reconnect gives the agent here a new key if the pause has cost it its place in
 // the tailnet. It is given a while to answer before each try, so that a network
 // that has just come back does not cost it its device.
-func (m *Mover) reconnect(ctx context.Context, p *patience, name string, a AgentAPI) error {
+func (m *Mover) reconnect(ctx context.Context, p *patience, session string, a AgentAPI) error {
+	name := containerName(session)
 	err := m.persist(ctx, p, "reconnect the agent here", meshRefused, func(ctx context.Context) error {
 		var err error
 		for spent := time.Duration(0); spent < answerFor; spent += answerEvery {
@@ -225,6 +267,9 @@ func (m *Mover) reconnect(ctx context.Context, p *patience, name string, a Agent
 		m.say("The agent here does not answer (%v); giving it a new key...", err)
 		// The old device would keep the name.
 		if err := m.Mesh.DeleteDeviceByHostname(ctx, name); err != nil {
+			return err
+		}
+		if err := m.Starts.Unplug(ctx, session, m.Mesh.DeleteDevice, starts.Here); err != nil {
 			return err
 		}
 		key, err := m.Mesh.MintKey(ctx, []string{"tag:satchel"}, agentKeyLifetime)

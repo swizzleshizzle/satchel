@@ -116,7 +116,7 @@ func TestANoteWithoutAContainerIsDropped(t *testing.T) {
 
 func (r *rig) destroy(id int64, force bool) error {
 	return runDestroy(context.Background(), &r.out, r.h.config, r.h.dir,
-		move.Stored{Store: r.h.store, Domain: r.h.domain}, r.h.rentals, r, id, force)
+		move.Stored{Store: r.h.store, Domain: r.h.domain}, r.h.rentals, r, r.h.tailnet, id, force)
 }
 
 // A machine that bills can always be ended.

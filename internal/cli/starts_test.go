@@ -8,7 +8,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"satchel/internal/job"
+	"satchel/internal/move"
 	"satchel/internal/proof"
+	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/starts"
 )
@@ -91,3 +93,58 @@ func TestPrintableHidesProofSecrets(t *testing.T) {
 	secret := string(proof.New())
 	assert.NotContains(t, newRig(t).h.printable("x "+secret+" y"), secret)
 }
+
+func TestTheDeviceOfAContainerIsDeletedByID(t *testing.T) {
+	r := newRig(t)
+	require.NoError(t, r.newSession())
+	require.NoError(t, r.asked["satchel-demo"].Proven(r.state.RunID, "n1"))
+	r.state.Status = "exited"
+	require.NoError(t, r.up(false))
+	assert.Equal(t, []string{"n1"}, r.unplugged, "it gets a new one")
+
+	require.NoError(t, r.asked["satchel-demo"].Proven(r.state.RunID, "n2"))
+	r.save(r.h.config.BaseImage)
+	r.state = runtime.State{} // removed by hand
+	require.NoError(t, r.up(false))
+	assert.Equal(t, []string{"n1", "n2"}, r.unplugged)
+}
+
+func TestTakeOverDeletesTheDeviceOfTheRentedMachine(t *testing.T) {
+	r := newRig(t)
+	r.lease("vast:7")
+	r.save(r.h.config.BaseImage)
+	r.h.rentals = deadRental{}
+	require.NoError(t, r.h.starts.Add("demo",
+		starts.Start{ID: "satchel-demo-0badcafe", Holder: "vast:7", Secret: proof.New(), Devices: []string{"n7"}}))
+	require.NoError(t, r.up(true))
+	assert.Equal(t, []string{"n7"}, r.unplugged)
+	all, err := r.h.starts.Of("demo")
+	require.NoError(t, err)
+	assert.Len(t, all, 2, "the machine is still there, if dead")
+
+	r.h.rentals = noRentals{}
+	require.NoError(t, r.up(true))
+	all, err = r.h.starts.Of("demo")
+	require.NoError(t, err)
+	require.Len(t, all, 1, "now it is gone, so it is forgotten")
+	assert.Equal(t, starts.Local, all[0].Holder)
+}
+
+// deadRental is Vast with one machine, which will not run again.
+type deadRental struct{ move.Provider }
+
+func (deadRental) Get(context.Context, int64) (vast.Instance, error) {
+	return vast.Instance{ID: 7, Label: "satchel-demo-0badcafe", Status: "exited"}, nil
+}
+func (d deadRental) List(ctx context.Context) ([]vast.Instance, error) {
+	in, err := d.Get(ctx, 7)
+	return []vast.Instance{in}, err
+}
+
+// noRentals is Vast with no machine left.
+type noRentals struct{ move.Provider }
+
+func (noRentals) Get(context.Context, int64) (vast.Instance, error) {
+	return vast.Instance{}, vast.ErrNoInstance
+}
+func (noRentals) List(context.Context) ([]vast.Instance, error) { return nil, nil }

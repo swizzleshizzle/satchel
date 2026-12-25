@@ -130,11 +130,27 @@ func (h home) unfinished(ctx context.Context, name string) (bool, error) {
 // finish does what a rollback still owes; the session's lock must be held. The
 // command that called goes on whether or not it succeeds.
 func (h home) finish(ctx context.Context, name string) {
-	m := &move.Mover{
-		Runtime: h.containers, Provider: h.rentals, Leases: move.Stored{Store: h.store, Domain: h.domain},
-		Starts: h.starts, Cfg: h.config, Log: h.errOut, UndoneDir: h.undoneDir(),
-	}
-	if err := m.Finish(ctx, name); err != nil {
+	if err := h.mover().Finish(ctx, name); err != nil {
 		fmt.Fprintln(h.errOut, "WARNING:", err)
+	}
+}
+
+// sweep clears up after rented machines of the session that are gone. It is beside
+// what the command is for, so it takes a few seconds at most. The session's lock
+// must be held.
+func (h home) sweep(ctx context.Context, name string) {
+	if ctx.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, straysWait)
+	defer cancel()
+	h.mover().Sweep(ctx, name)
+}
+
+// mover is a Mover that can clear up, but not move.
+func (h home) mover() *move.Mover {
+	return &move.Mover{
+		Runtime: h.containers, Provider: h.rentals, Leases: move.Stored{Store: h.store, Domain: h.domain}, Mesh: h.tailnet,
+		Starts: h.starts, Cfg: h.config, Log: h.errOut, UndoneDir: h.undoneDir(),
 	}
 }
