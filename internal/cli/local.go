@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -38,6 +40,7 @@ const (
 	// checkWait is for an agent that has just answered.
 	checkWait   = time.Minute
 	cleanupWait = 2 * time.Minute
+	answerWait  = 20 * time.Second
 )
 
 type containers interface {
@@ -52,6 +55,7 @@ type sessionAgent interface {
 	WaitState(ctx context.Context, want string, timeout time.Duration) (agent.Status, error)
 	StartJob(ctx context.Context, spec job.Spec) error
 	ResumeJob(ctx context.Context) error
+	Status(ctx context.Context) (agent.Status, error)
 	StopJob(ctx context.Context) (wasRunning bool, err error)
 }
 
@@ -65,9 +69,16 @@ type home struct {
 	// join puts the CLI in the tailnet until leave is called.
 	join func(ctx context.Context) (agents func(hostname string) sessionAgent, leave func() error, err error)
 	mint func(ctx context.Context) (string, error) // a key for a session's agent
+	// forget removes the tailnet device of a node that is gone, which would
+	// otherwise keep the name.
+	forget func(ctx context.Context, hostname string) error
 
-	retryEvery, retryFor time.Duration // how a new key is offered to a started agent
-	out, errOut          io.Writer
+	// retryEvery is how often a started container is tried again and looked at.
+	retryEvery  time.Duration
+	retryFor    time.Duration // how long an agent that refuses a key is tried
+	scanFor     time.Duration // how long one that does not listen for it yet is
+	answerFor   time.Duration // how long a command waits to hear from an agent
+	out, errOut io.Writer
 }
 
 func loadHome(cmd *cobra.Command) (home, error) {
@@ -96,8 +107,11 @@ func loadHome(cmd *cobra.Command) (home, error) {
 		mint: func(ctx context.Context) (string, error) {
 			return api.MintKey(ctx, []string{"tag:satchel"}, agentKeyLifetime)
 		},
+		forget:     api.DeleteDeviceByHostname,
 		retryEvery: 2 * time.Second,
 		retryFor:   time.Minute,
+		scanFor:    idleWait,
+		answerFor:  answerWait,
 		out:        cmd.OutOrStdout(),
 		errOut:     cmd.ErrOrStderr(),
 	}, nil
@@ -167,6 +181,12 @@ func (h home) replicas() ([]config.ReplicaConfig, []runtime.Mount, error) {
 	return sent, mounts, nil
 }
 
+// checkImage runs the mount check, which is also what downloads an image.
+func (h home) checkImage(ctx context.Context, image string) error {
+	fmt.Fprintf(h.out, "Checking the image %s (it may be downloaded first)...\n", image)
+	return h.containers.CheckMounts(ctx, h.bin, image)
+}
+
 // checkBinary makes sure that there is a file to mount.
 func (h home) checkBinary() error {
 	info, err := os.Stat(h.bin)
@@ -188,43 +208,60 @@ func (h home) settings(name string, d crypt.Domain, image string, newSession boo
 }
 
 // create runs a container for a session that has none, has setUp make it ready,
-// and removes it again if either fails.
+// and removes it again if either fails. The session must be known to be leased
+// to this machine: the device under its name is deleted.
 func (h home) create(ctx context.Context, name, image string, mounts []runtime.Mount, setUp func() error) error {
+	container := containerName(name)
+	if err := h.forget(ctx, container); err != nil {
+		return err
+	}
 	key, err := h.mint(ctx)
 	if err != nil {
 		return err
 	}
+	var id [8]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return fmt.Errorf("label the container: %w", err)
+	}
+	run := hex.EncodeToString(id[:])
+	fmt.Fprintln(h.out, "Starting the container...")
 	err = h.containers.Run(ctx, runtime.ContainerSpec{
-		Name: containerName(name), Hostname: containerName(name), Image: image,
+		Name: container, Hostname: container, Image: image,
 		Env:     map[string]string{"SATCHEL_SESSION": name, "TS_AUTHKEY": key},
 		BinPath: h.bin, Mounts: mounts, GPUs: true,
-		MemoryGB: h.config.MemoryGB, ShmGB: h.config.ShmGB,
+		MemoryGB: h.config.MemoryGB, ShmGB: h.config.ShmGB, RunID: run,
 	})
-	// Somebody else's: it must stay.
-	if errors.Is(err, runtime.ErrNameTaken) {
-		return err
-	}
 	if err == nil {
 		err = setUp()
 	}
 	if err != nil {
-		return h.removeCreated(ctx, containerName(name), err)
+		return h.removeCreated(ctx, container, run, err)
 	}
 	return nil
 }
 
-// removeCreated removes a container this command made, and says how that went.
-func (h home) removeCreated(ctx context.Context, container string, cause error) error {
+// removeCreated removes the container that the run labelled run made, if it made
+// one, and says how that went. One of the same name that it did not make stays.
+func (h home) removeCreated(ctx context.Context, container, run string, cause error) error {
 	// cause may be that ctx has ended.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupWait)
 	defer cancel()
-	// docker may have failed before it made one.
+	byHand := "remove it yourself with `" + h.docker() + " rm -f " + container + "`"
 	state, err := h.containers.State(ctx, container)
-	if err == nil && state == (runtime.State{}) {
+	if err != nil {
+		return errors.Join(cause, fmt.Errorf("could not look for the container %s; if this command left one, %s: %w",
+			container, byHand, err))
+	}
+	if state.RunID != run {
 		return cause
 	}
 	if err := h.containers.Remove(ctx, container); err != nil {
-		return errors.Join(cause, fmt.Errorf("the container %s that was started could not be removed, so remove it yourself: %w", container, err))
+		return errors.Join(cause, fmt.Errorf("the container %s that was started could not be removed, so %s: %w",
+			container, byHand, err))
 	}
-	return fmt.Errorf("%w (the container %s that was started has been removed)", cause, container)
+	cause = fmt.Errorf("%w (the container %s that was started has been removed)", cause, container)
+	if err := h.forget(ctx, container); err != nil {
+		return errors.Join(cause, err)
+	}
+	return cause
 }

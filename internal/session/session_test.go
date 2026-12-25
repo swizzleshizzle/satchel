@@ -30,7 +30,7 @@ func TestValidName(t *testing.T) {
 	for _, name := range []string{"llm-finetune", "a", "7b", strings.Repeat("a", 31)} {
 		assert.NoError(t, ValidName(name), "%q", name)
 	}
-	for _, name := range []string{"", "Bad_Name", "-x", "a/b", "..", "a b", "a\n", "é", strings.Repeat("a", 32)} {
+	for _, name := range []string{"", "Bad_Name", "-x", "a/b", "..", "a b", "a\n", "é", strings.Repeat("a", 32), "demo-incoming", "cli-1a2b"} {
 		assert.Error(t, ValidName(name), "%q", name)
 	}
 }
@@ -210,4 +210,12 @@ func TestSessionsListed(t *testing.T) {
 	got, err = Sessions(ctx, st)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"alpha", "new-one", "zeta"}, got)
+}
+
+func TestValidNameSaysWhyAHostnameIsTaken(t *testing.T) {
+	assert.ErrorContains(t, ValidName("demo-incoming"), "during a move")
+	assert.ErrorContains(t, ValidName("cli-x"), "satchel's own commands")
+	for _, name := range []string{"incoming", "demo-incoming-2", "client", "my-cli-x"} {
+		assert.NoError(t, ValidName(name), name)
+	}
 }

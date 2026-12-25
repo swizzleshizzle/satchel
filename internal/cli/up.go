@@ -17,21 +17,29 @@ import (
 
 func newUpCmd() *cobra.Command {
 	var takeOver bool
+	var image string
 	cmd := &cobra.Command{
 		Use:   "up <name>",
 		Short: "Start a session here again, from its stopped container or its latest snapshot",
 		Args:  cobra.ExactArgs(1),
 		RunE: onHome("up", func(cmd *cobra.Command, h home, args []string) error {
-			return runUp(cmd.Context(), h, args[0], takeOver)
+			return runUp(cmd.Context(), h, args[0], takeOver, image)
 		}),
 	}
 	cmd.Flags().BoolVar(&takeOver, "take-over", false,
 		"write a new lease for a session that has none; only if no other machine runs it")
+	cmd.Flags().StringVar(&image, "image", "",
+		"the image the session was made from, if it is not the configured base_image")
 	return cmd
 }
 
 // runUp never replaces or removes a container that it did not make.
-func runUp(ctx context.Context, h home, name string, takeOver bool) error {
+func runUp(ctx context.Context, h home, name string, takeOver bool, image string) error {
+	if image != "" {
+		if err := runtime.CheckImage(image); err != nil {
+			return err
+		}
+	}
 	d, err := h.domain(name) // checks the name
 	if err != nil {
 		return err
@@ -62,11 +70,13 @@ func runUp(ctx context.Context, h home, name string, takeOver bool) error {
 	}
 	switch state.Status {
 	case "":
-		return h.upFresh(ctx, name, d, takeLease)
+		return h.upFresh(ctx, name, image, d, takeLease)
 	case "exited", "created":
 		return h.upStopped(ctx, name, d, state, takeLease)
 	case "running":
-		return fmt.Errorf("session %q is already running here", name)
+		return fmt.Errorf("session %q is already running here. If it never became ready, as after a start by hand or "+
+			"an `up` that was interrupted, stop it with `%s stop %s`, then run `satchel up %s` again",
+			name, h.docker(), containerName(name), name)
 	case "paused":
 		// A move pauses it while another copy starts, so resuming it is not
 		// advised.
@@ -77,12 +87,15 @@ func runUp(ctx context.Context, h home, name string, takeOver bool) error {
 }
 
 // upFresh restores the latest snapshot into a new container.
-func (h home) upFresh(ctx context.Context, name string, d crypt.Domain, takeLease func() error) error {
+func (h home) upFresh(ctx context.Context, name, image string, d crypt.Domain, takeLease func() error) error {
 	m, err := snapshot.LatestManifest(ctx, h.store, d, name)
 	if errors.Is(err, snapshot.ErrNoSnapshot) {
 		return fmt.Errorf("%w, and there is no container here: start it with `satchel new %s`", err, name)
 	}
 	if err != nil {
+		return err
+	}
+	if err := runtime.TrustImage(m.BaseImage, h.config.BaseImage, image); err != nil {
 		return err
 	}
 	replicas, mounts, err := h.replicas()
@@ -93,7 +106,7 @@ func (h home) upFresh(ctx context.Context, name string, d crypt.Domain, takeLeas
 		return err
 	}
 	// The snapshot holds only what differs from the image it was made from.
-	if err := h.containers.CheckMounts(ctx, h.bin, m.BaseImage); err != nil {
+	if err := h.checkImage(ctx, m.BaseImage); err != nil {
 		return err
 	}
 	agents, done, err := h.connect(ctx)
@@ -106,16 +119,18 @@ func (h home) upFresh(ctx context.Context, name string, d crypt.Domain, takeLeas
 	}
 	err = h.create(ctx, name, m.BaseImage, mounts, func() error {
 		a := agents(containerName(name))
-		if _, err := a.WaitState(ctx, "idle", idleWait); err != nil {
+		fmt.Fprintln(h.out, "Waiting for the agent...")
+		if _, err := h.waitAgent(ctx, containerName(name), a, "idle", idleWait); err != nil {
 			return err
 		}
 		if err := a.Configure(ctx, h.settings(name, d, m.BaseImage, false, replicas)); err != nil {
 			return err
 		}
+		fmt.Fprintf(h.out, "Restoring snapshot %s...\n", m.ID)
 		if err := a.Restore(ctx); err != nil {
 			return err
 		}
-		_, err := a.WaitState(ctx, "ready", restoreWait)
+		_, err := h.waitAgent(ctx, containerName(name), a, "ready", restoreWait)
 		return err
 	})
 	if err != nil {
@@ -141,6 +156,11 @@ func (h home) upStopped(ctx context.Context, name string, d crypt.Domain, state 
 	if err := takeLease(); err != nil {
 		return err
 	}
+	// Before the start: the agent joins by itself if its old key still works.
+	if err := h.forget(ctx, container); err != nil {
+		return err
+	}
+	fmt.Fprintln(h.out, "Starting the container...")
 	if err := h.containers.Start(ctx, container); err != nil {
 		return err
 	}
@@ -151,11 +171,12 @@ func (h home) upStopped(ctx context.Context, name string, d crypt.Domain, state 
 				"run `%s stop %s`, then `satchel up %s` again", err, h.docker(), container, name)
 		}
 	}()
+	fmt.Fprintln(h.out, "Waiting for the agent...")
 	if err := h.rekey(ctx, container); err != nil {
 		return err
 	}
 	a := agents(container)
-	if _, err := a.WaitState(ctx, "idle", idleWait); err != nil {
+	if _, err := h.waitAgent(ctx, container, a, "idle", idleWait); err != nil {
 		return err
 	}
 
@@ -172,7 +193,7 @@ func (h home) upStopped(ctx context.Context, name string, d crypt.Domain, state 
 		return err
 	}
 	// Only a configured agent knows whether what it holds may be used.
-	st, err := a.WaitState(ctx, "idle", checkWait)
+	st, err := h.waitAgent(ctx, container, a, "idle", checkWait)
 	if err != nil {
 		return err
 	}
@@ -203,18 +224,32 @@ func (e unfinishedRestore) Error() string {
 		container, e.h.docker(), container, e.name)
 }
 
-// rekey gives a started agent a key, as the one it was made with is used up. It
-// takes a moment until the agent listens for it.
+// rekey gives a started agent a key, as the one it was made with is used up. An
+// agent listens for it only once it has read what it keeps, which for one that
+// was stopped during its first start means recording the whole base image.
 func (h home) rekey(ctx context.Context, container string) error {
-	deadline := time.Now().Add(h.retryFor)
+	start := time.Now()
+	var key string
 	for {
-		// A new one each time: a key that was delivered cannot be used again.
-		key, err := h.mint(ctx)
-		if err != nil {
-			return err
+		// A key that may have been delivered cannot be used again.
+		if key == "" {
+			var err error
+			if key, err = h.mint(ctx); err != nil {
+				return err
+			}
 		}
-		err = h.containers.Rekey(ctx, container, key)
-		if err == nil || time.Now().After(deadline) {
+		err := h.containers.Rekey(ctx, container, key)
+		if err == nil {
+			return nil
+		}
+		wait := h.scanFor
+		if !errors.Is(err, runtime.ErrNoSocket) {
+			key, wait = "", h.retryFor
+		}
+		if state, stateErr := h.containers.State(ctx, container); stateErr == nil && gone(state.Status) {
+			return errors.Join(err, h.exitedError(ctx, container))
+		}
+		if time.Since(start) > wait {
 			return err
 		}
 		select {

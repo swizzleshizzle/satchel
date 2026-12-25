@@ -8,6 +8,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"satchel/internal/agent"
+	"satchel/internal/backend"
 	"satchel/internal/job"
 	"satchel/internal/session"
 )
@@ -66,20 +68,62 @@ func newStopCmd() *cobra.Command {
 	}
 }
 
-// reach connects to the agent of a session, wherever it runs.
-func (h home) reach(ctx context.Context, name string) (sessionAgent, func(), error) {
-	if err := session.ValidName(name); err != nil {
-		return nil, nil, err
+// reach connects to the agent of a session, wherever it runs, and hears from it
+// before anything is asked of it: on a session that is gone, the commands
+// themselves would wait for minutes.
+func (h home) reach(ctx context.Context, name string) (sessionAgent, agent.Status, func(), error) {
+	var none agent.Status
+	d, err := h.domain(name) // checks the name
+	if err != nil {
+		return nil, none, nil, err
+	}
+	// Only a lease that is surely missing ends it here: the agent may well be
+	// reachable while the storage is not.
+	lease, leaseErr := session.GetLease(ctx, h.store, d, name)
+	if errors.Is(leaseErr, backend.ErrNotFound) {
+		return nil, none, nil, fmt.Errorf("there is no session %q: it has no lease. `satchel ls` lists the sessions", name)
 	}
 	agents, done, err := h.connect(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, none, nil, err
 	}
-	return agents(containerName(name)), done, nil
+	a := agents(containerName(name))
+	st, err := h.hear(ctx, a)
+	if err == nil {
+		return a, st, done, nil
+	}
+	done()
+	var where string
+	switch {
+	case leaseErr != nil:
+		where = fmt.Sprintf("its lease could not be read (%v)", leaseErr)
+	case lease.Holder == "local":
+		where = fmt.Sprintf("its lease is local, so it should run here: `satchel up %s` starts it", name)
+	default:
+		where = fmt.Sprintf("its lease is held by %s, a rented machine: see in Vast whether that still runs", lease.Holder)
+	}
+	return nil, none, nil, fmt.Errorf("session %q doesn't answer; %s: %w", name, where, err)
+}
+
+// hear asks for the agent's status until it gets one, for a short while.
+func (h home) hear(ctx context.Context, a sessionAgent) (agent.Status, error) {
+	ctx, cancel := context.WithTimeout(ctx, h.answerFor)
+	defer cancel()
+	for {
+		st, err := a.Status(ctx)
+		if err == nil {
+			return st, nil
+		}
+		select {
+		case <-ctx.Done():
+			return agent.Status{}, err
+		case <-time.After(h.retryEvery):
+		}
+	}
 }
 
 func runJob(ctx context.Context, h home, name string, spec job.Spec) error {
-	a, done, err := h.reach(ctx, name)
+	a, _, done, err := h.reach(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -97,7 +141,7 @@ func runJob(ctx context.Context, h home, name string, spec job.Spec) error {
 }
 
 func runStop(ctx context.Context, h home, name string) error {
-	a, done, err := h.reach(ctx, name)
+	a, _, done, err := h.reach(ctx, name)
 	if err != nil {
 		return err
 	}

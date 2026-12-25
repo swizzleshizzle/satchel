@@ -24,7 +24,7 @@ func newSnapshotCmd() *cobra.Command {
 }
 
 func runSnapshot(ctx context.Context, h home, name string) error {
-	a, done, err := h.reach(ctx, name)
+	a, before, done, err := h.reach(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -43,8 +43,8 @@ func runSnapshot(ctx context.Context, h home, name string) error {
 		return err
 	}
 	fmt.Fprintln(h.out, st.Snapshot)
-	if st.Job.State == "running" {
-		fmt.Fprintln(h.errOut, "WARNING: a job is running, so the newest checkpoint in this snapshot may be incomplete.")
+	if before.Job.State == "running" || st.Job.State == "running" {
+		fmt.Fprintln(h.errOut, "WARNING: a job was running, so the newest checkpoint in this snapshot may be incomplete.")
 	}
 	return nil
 }

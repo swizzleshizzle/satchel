@@ -35,6 +35,9 @@ func runNew(ctx context.Context, h home, name, image string) error {
 	if image == "" {
 		image = h.config.BaseImage
 	}
+	if err := runtime.CheckImage(image); err != nil {
+		return err
+	}
 	replicas, mounts, err := h.replicas()
 	if err != nil {
 		return err
@@ -42,7 +45,7 @@ func runNew(ctx context.Context, h home, name, image string) error {
 	if err := h.checkBinary(); err != nil {
 		return err
 	}
-	if err := h.containers.CheckMounts(ctx, h.bin, image); err != nil {
+	if err := h.checkImage(ctx, image); err != nil {
 		return err
 	}
 
@@ -84,7 +87,8 @@ func runNew(ctx context.Context, h home, name, image string) error {
 	}
 	err = h.create(ctx, name, image, mounts, func() error {
 		a := agents(containerName(name))
-		if _, err := a.WaitState(ctx, "idle", idleWait); err != nil {
+		fmt.Fprintln(h.out, "Waiting for the agent...")
+		if _, err := h.waitAgent(ctx, containerName(name), a, "idle", idleWait); err != nil {
 			return err
 		}
 		return a.Configure(ctx, h.settings(name, d, image, true, replicas))

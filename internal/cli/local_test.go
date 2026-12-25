@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -56,10 +57,13 @@ type rig struct {
 	specs    []runtime.ContainerSpec
 	fail     map[string]error // by event
 	rekeys   int              // how many Rekeys fail first
+	rekeyErr error            // how they fail
 	keys     []string
 	settings []agent.Settings
-	status   agent.Status
+	status   agent.Status // what a wait ends with
+	now      agent.Status // what the agent says when just asked
 	jobs     []job.Spec
+	forgot   []string
 }
 
 func newRig(t *testing.T) *rig {
@@ -89,8 +93,12 @@ func newRig(t *testing.T) *rig {
 				return r
 			}, func() error { return r.event("leave") }, nil
 		},
-		mint:       func(context.Context) (string, error) { return mintedKey, r.event("mint") },
-		retryEvery: time.Millisecond, retryFor: time.Second,
+		mint: func(context.Context) (string, error) { return mintedKey, r.event("mint") },
+		forget: func(_ context.Context, hostname string) error {
+			r.forgot = append(r.forgot, hostname)
+			return r.event("forget")
+		},
+		retryEvery: time.Millisecond, retryFor: time.Second, scanFor: 2 * time.Second, answerFor: 20 * time.Millisecond,
 		out: &r.out, errOut: &r.errOut,
 	}
 	return r
@@ -105,11 +113,17 @@ func (r *rig) Run(_ context.Context, s runtime.ContainerSpec) error {
 	r.specs = append(r.specs, s)
 	err := r.event("run")
 	if err == nil {
-		r.state = runtime.State{Status: "running", Image: s.Image}
+		r.state = runtime.State{Status: "running", Image: s.Image, RunID: s.RunID}
 	}
 	return err
 }
-func (r *rig) Start(context.Context, string) error                  { return r.event("start") }
+func (r *rig) Start(context.Context, string) error {
+	err := r.event("start")
+	if err == nil {
+		r.state.Status = "running"
+	}
+	return err
+}
 func (r *rig) State(context.Context, string) (runtime.State, error) { return r.state, r.fail["state"] }
 func (r *rig) Pause(context.Context, string) error                  { return r.event("pause") }
 func (r *rig) Unpause(context.Context, string) error                { return r.event("unpause") }
@@ -123,11 +137,15 @@ func (r *rig) Rekey(_ context.Context, _, key string) error {
 	r.keys = append(r.keys, key)
 	r.events = append(r.events, "rekey")
 	if len(r.keys) <= r.rekeys {
-		return errors.New("no socket yet")
+		return cmp.Or(r.rekeyErr, errors.New("not joined"))
 	}
 	return r.fail["rekey"]
 }
 func (r *rig) CheckMounts(context.Context, string, string) error { return r.event("checkMounts") }
+func (r *rig) Logs(context.Context, string) (string, error) {
+	return "starting\nbase scan failed " + mintedKey + " " + s3Secret + " tskey-auth-OTHER \x1b[31m\n", r.fail["logs"]
+}
+func (r *rig) Status(context.Context) (agent.Status, error) { return r.now, r.fail["status"] }
 
 func (r *rig) Configure(_ context.Context, s agent.Settings) error {
 	r.settings = append(r.settings, s)
@@ -176,7 +194,7 @@ func (r *rig) save(image string) string {
 
 func (r *rig) newSession() error { return runNew(context.Background(), r.h, "demo", "") }
 func (r *rig) up(takeOver bool) error {
-	return runUp(context.Background(), r.h, "demo", takeOver)
+	return runUp(context.Background(), r.h, "demo", takeOver, "")
 }
 
 // noSecrets checks everything that was shown for the keys.
@@ -189,7 +207,7 @@ func (r *rig) noSecrets(err error) {
 func TestNew(t *testing.T) {
 	r := newRig(t)
 	require.NoError(t, r.newSession())
-	assert.Equal(t, []string{"checkMounts", "join", "mint", "run", "wait idle", "configure", "leave"}, r.events)
+	assert.Equal(t, []string{"checkMounts", "join", "forget", "mint", "run", "wait idle", "configure", "leave"}, r.events)
 	assert.Equal(t, "local", r.holder())
 	assert.Contains(t, r.out.String(), "Ready: ssh root@satchel-demo")
 
@@ -262,6 +280,7 @@ func TestNewCleansUpAndCanBeRunAgain(t *testing.T) {
 			err := r.newSession()
 			assert.ErrorContains(t, err, "boom")
 			assert.Contains(t, r.events, "remove")
+			assert.Equal(t, []string{"satchel-demo", "satchel-demo"}, r.forgot)
 			r.noSecrets(err)
 
 			r.fail, r.events, r.h.containers = map[string]error{}, nil, r
@@ -274,7 +293,7 @@ type createsAndFails struct{ *rig }
 
 func (c createsAndFails) Run(ctx context.Context, s runtime.ContainerSpec) error {
 	err := c.rig.Run(ctx, s)
-	c.rig.state.Status = "created"
+	c.rig.state = runtime.State{Status: "created", RunID: s.RunID}
 	return err
 }
 
@@ -308,23 +327,15 @@ func TestNewCleansUpAfterCtrlC(t *testing.T) {
 	}
 	// The rig's Remove fails the test if it is given the cancelled context.
 	assert.ErrorIs(t, runNew(ctx, r.h, "demo", ""), context.Canceled)
-	assert.Equal(t, []string{"checkMounts", "join", "mint", "run", "remove", "leave"}, r.events)
-}
-
-// Another `new` got there between the look and the run: its container stays.
-func TestNewLeavesAContainerItDidNotMake(t *testing.T) {
-	r := newRig(t)
-	r.fail["run"] = runtime.ErrNameTaken
-	assert.ErrorIs(t, r.newSession(), runtime.ErrNameTaken)
-	assert.NotContains(t, r.events, "remove")
+	assert.Equal(t, []string{"checkMounts", "join", "forget", "mint", "run", "remove", "forget", "leave"}, r.events)
 }
 
 func TestUpRestoresIntoAFreshContainer(t *testing.T) {
 	r := newRig(t)
 	r.lease("local")
 	id := r.save("img:made-with")
-	require.NoError(t, r.up(false))
-	assert.Equal(t, []string{"checkMounts", "join", "mint", "run", "wait idle", "configure", "restore", "wait ready", "leave"}, r.events)
+	require.NoError(t, runUp(context.Background(), r.h, "demo", false, "img:made-with"))
+	assert.Equal(t, []string{"checkMounts", "join", "forget", "mint", "run", "wait idle", "configure", "restore", "wait ready", "leave"}, r.events)
 	assert.Equal(t, "img:made-with", r.specs[0].Image)
 	assert.Equal(t, "img:made-with", r.settings[0].BaseImage)
 	assert.False(t, r.settings[0].NewSession)
@@ -335,12 +346,13 @@ func TestUpRemovesItsContainerIfTheRestoreFails(t *testing.T) {
 	for _, step := range []string{"restore", "wait ready"} {
 		r := newRig(t)
 		r.lease("local")
-		r.save("img")
+		r.save(r.h.config.BaseImage)
 		r.fail[step] = errors.New("boom")
 		err := r.up(false)
 		assert.ErrorContains(t, err, "boom")
 		assert.ErrorContains(t, err, "removed")
 		assert.Contains(t, r.events, "remove")
+		assert.Equal(t, []string{"satchel-demo", "satchel-demo"}, r.forgot, "before the node, and after its removal")
 		r.noSecrets(err)
 	}
 }
@@ -348,13 +360,13 @@ func TestUpRemovesItsContainerIfTheRestoreFails(t *testing.T) {
 func TestUpLease(t *testing.T) {
 	r := newRig(t)
 	r.lease("vast:7")
-	r.save("img")
+	r.save(r.h.config.BaseImage)
 	assert.ErrorContains(t, r.up(false), "vast:7")
 	assert.ErrorContains(t, r.up(true), "vast:7", "--take-over only fills a missing lease")
 	assert.Empty(t, r.events)
 
 	r = newRig(t)
-	r.save("img")
+	r.save(r.h.config.BaseImage)
 	assert.ErrorContains(t, r.up(false), "--take-over")
 	assert.Empty(t, r.events)
 	assert.Empty(t, r.holder())
@@ -370,12 +382,15 @@ func TestUpWithNothingToUse(t *testing.T) {
 }
 
 func TestUpRefusesALiveContainer(t *testing.T) {
-	for status, says := range map[string]string{"running": "already running", "paused": "a move", "restarting": "restarting"} {
+	for status, says := range map[string]string{"running": "satchel up demo", "paused": "a move", "restarting": "restarting"} {
 		r := newRig(t)
 		r.lease("local")
-		r.save("img")
+		r.save(r.h.config.BaseImage)
 		r.state = runtime.State{Status: status, Image: "img"}
 		assert.ErrorContains(t, r.up(false), says)
+		if status == "running" {
+			assert.ErrorContains(t, r.up(false), r.h.docker()+" stop satchel-demo")
+		}
 		assert.Empty(t, r.events)
 		assert.NotContains(t, r.up(false).Error(), "docker unpause", "that could make a second live copy")
 	}
@@ -393,7 +408,7 @@ func TestUpStartsAStoppedContainer(t *testing.T) {
 	r.save("img:snapshot")
 	r.rekeys = 2
 	require.NoError(t, r.up(false))
-	assert.Equal(t, []string{"join", "start", "mint", "rekey", "mint", "rekey", "mint", "rekey",
+	assert.Equal(t, []string{"join", "forget", "start", "mint", "rekey", "mint", "rekey", "mint", "rekey",
 		"wait idle", "configure", "wait idle", "leave"}, r.events)
 	assert.Equal(t, []string{mintedKey, mintedKey, mintedKey}, r.keys)
 	// What the container was made from, whatever was saved or is configured.
@@ -425,7 +440,7 @@ func TestUpNewSessionOnlyWhenThereSurelyIsNoSnapshot(t *testing.T) {
 
 func TestUpSaysThatARestoreWasUnfinished(t *testing.T) {
 	r := stopped(t)
-	r.save("img")
+	r.save(r.h.config.BaseImage)
 	r.status.NeedsRestore = true
 	err := r.up(false)
 	assert.ErrorContains(t, err, "unfinished")
@@ -436,7 +451,7 @@ func TestUpSaysThatARestoreWasUnfinished(t *testing.T) {
 }
 
 func TestUpNeverRemovesAStoppedContainer(t *testing.T) {
-	for _, step := range []string{"start", "rekey", "wait idle", "configure"} {
+	for _, step := range []string{"forget", "start", "rekey", "wait idle", "configure"} {
 		r := stopped(t)
 		r.h.retryFor = 5 * time.Millisecond
 		r.fail[step] = errors.New("boom")
@@ -445,7 +460,7 @@ func TestUpNeverRemovesAStoppedContainer(t *testing.T) {
 		assert.NotContains(t, r.events, "remove", step)
 		r.noSecrets(err)
 		// It is running now, which `up` would refuse.
-		if step != "start" {
+		if step != "start" && step != "forget" {
 			assert.ErrorContains(t, err, "DOCKER_HOST="+r.h.config.DockerHost+" "+r.h.config.DockerBin+" stop satchel-demo", step)
 		}
 	}
@@ -453,6 +468,7 @@ func TestUpNeverRemovesAStoppedContainer(t *testing.T) {
 
 func TestSnapshot(t *testing.T) {
 	r := newRig(t)
+	r.lease("local")
 	r.status = agent.Status{Snapshot: "the-id", Job: job.Status{State: "exited"}}
 	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
 	assert.Equal(t, []string{"join", "snapshot", "wait ready", "leave"}, r.events)
@@ -462,6 +478,7 @@ func TestSnapshot(t *testing.T) {
 
 func TestSnapshotWarnsWhileAJobRuns(t *testing.T) {
 	r := newRig(t)
+	r.lease("local")
 	r.status = agent.Status{Snapshot: "the-id", Job: job.Status{State: "running"}}
 	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
 	assert.Contains(t, r.errOut.String(), "checkpoint")
@@ -471,6 +488,7 @@ func TestSnapshotWarnsWhileAJobRuns(t *testing.T) {
 func TestSnapshotWarnsOfFullStorage(t *testing.T) {
 	for _, fail := range []error{nil, store.ErrStorageLimit} {
 		r := newRig(t)
+		r.lease("local")
 		replica := r.h.config.Replicas[0].Path
 		r.h.store = store.New([]backend.Backend{backend.NewLocal("local", replica)},
 			map[string]int64{"local": 100}, chunker.Pol(r.h.config.ChunkerPol))
@@ -485,6 +503,7 @@ func TestSnapshotWarnsOfFullStorage(t *testing.T) {
 func TestRunAndStop(t *testing.T) {
 	ctx := context.Background()
 	r := newRig(t)
+	r.lease("local")
 	spec := job.Spec{Command: []string{"python", "train.py"}, Dir: "/work", StopTimeout: time.Minute}
 	require.NoError(t, runJob(ctx, r.h, "demo", spec))
 	require.NoError(t, runJob(ctx, r.h, "demo", job.Spec{}))
@@ -493,6 +512,7 @@ func TestRunAndStop(t *testing.T) {
 	assert.Equal(t, 2, strings.Count(r.out.String(), "Follow it with: ssh root@satchel-demo tail -f /work/.satchel/job.log\n"))
 
 	r = newRig(t)
+	r.lease("local")
 	r.status.Job.State = "running"
 	require.NoError(t, runStop(ctx, r.h, "demo"))
 	assert.Contains(t, r.out.String(), "Stopped the job")
@@ -552,4 +572,179 @@ func TestCommandsAreRegistered(t *testing.T) {
 		names = append(names, c.Name())
 	}
 	assert.Subset(t, names, []string{"new", "run", "stop", "snapshot", "up"})
+}
+
+// Run fails while a container that this run did not make has the name.
+func TestNewRemovesOnlyItsOwnContainer(t *testing.T) {
+	for _, cancelled := range []bool{false, true} {
+		r := newRig(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		r.h.containers = somebodyElses{r, func() {
+			if cancelled {
+				cancel()
+			}
+		}}
+		assert.ErrorContains(t, runNew(ctx, r.h, "demo", ""), "daemon hiccup")
+		assert.NotContains(t, r.events, "remove")
+		assert.Equal(t, "running", r.state.Status)
+		assert.Len(t, r.forgot, 1, "the other one's node is not touched")
+	}
+}
+
+type somebodyElses struct {
+	*rig
+	then func()
+}
+
+func (c somebodyElses) Run(context.Context, runtime.ContainerSpec) error {
+	c.rig.state = runtime.State{Status: "running", Image: "img", RunID: "theirs"}
+	c.then()
+	return errors.New("daemon hiccup")
+}
+
+func TestEveryRunIsLabelledAnew(t *testing.T) {
+	a, b := newRig(t), newRig(t)
+	require.NoError(t, a.newSession())
+	require.NoError(t, b.newSession())
+	assert.NotEmpty(t, a.specs[0].RunID)
+	assert.NotEqual(t, a.specs[0].RunID, b.specs[0].RunID)
+}
+
+func TestNewSaysHowToRemoveByHand(t *testing.T) {
+	r := newRig(t)
+	r.fail["configure"], r.fail["remove"] = errors.New("boom"), errors.New("stuck")
+	assert.ErrorContains(t, r.newSession(), r.h.docker()+" rm -f satchel-demo")
+}
+
+func TestImagesAreChecked(t *testing.T) {
+	r := newRig(t)
+	for _, image := range []string{"--privileged", "a b", "\x1b[2J"} {
+		err := runNew(context.Background(), r.h, "demo", image)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "\x1b")
+	}
+	assert.Empty(t, r.events)
+
+	r.lease("local")
+	r.save("evil.example.com/img")
+	err := r.up(false)
+	assert.ErrorContains(t, err, "evil.example.com/img")
+	assert.ErrorContains(t, err, r.h.config.BaseImage)
+	assert.ErrorContains(t, err, "--image")
+	assert.Error(t, runUp(context.Background(), r.h, "demo", false, "other"))
+	assert.Empty(t, r.events)
+
+	r = newRig(t)
+	r.lease("local")
+	r.save("--privileged")
+	assert.Error(t, r.up(false))
+	assert.Empty(t, r.events)
+}
+
+func TestUpWaitsForASocketThatIsNotThereYet(t *testing.T) {
+	r := stopped(t)
+	r.h.retryFor = time.Millisecond
+	r.rekeys, r.rekeyErr = 20, runtime.ErrNoSocket
+	require.NoError(t, r.up(false))
+	assert.Len(t, r.keys, 21)
+	assert.Equal(t, 1, strings.Count(strings.Join(r.events, ","), "mint"), "an undelivered key is still good")
+}
+
+// diesAtOnce is a rig whose container exits as soon as it is started.
+type diesAtOnce struct{ *rig }
+
+func (d diesAtOnce) Start(context.Context, string) error { return d.event("start") }
+
+func TestUpStopsWaitingWhenTheContainerHasExited(t *testing.T) {
+	r := stopped(t)
+	r.rekeys, r.rekeyErr = 1000000, runtime.ErrNoSocket
+	r.h.scanFor = time.Hour
+	r.h.containers = diesAtOnce{r}
+	err := r.up(false)
+	assert.ErrorContains(t, err, "exited")
+	assert.ErrorContains(t, err, "base scan failed")
+	assert.Len(t, r.keys, 1)
+}
+
+// dies is an agent whose container exits instead of answering.
+type dies struct{ *rig }
+
+func (d dies) WaitState(ctx context.Context, _ string, _ time.Duration) (agent.Status, error) {
+	<-ctx.Done()
+	return agent.Status{}, ctx.Err()
+}
+
+func TestAnExitedContainerIsNotWaitedFor(t *testing.T) {
+	r := newRig(t)
+	join := r.h.join
+	r.h.join = func(ctx context.Context) (func(string) sessionAgent, func() error, error) {
+		_, leave, err := join(ctx)
+		return func(string) sessionAgent { return dies{r} }, leave, err
+	}
+	r.h.containers = exits{r}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := runNew(ctx, r.h, "demo", "")
+	require.NoError(t, ctx.Err())
+	assert.ErrorContains(t, err, "exited")
+	assert.ErrorContains(t, err, "base scan failed")
+	assert.NotContains(t, err.Error(), "tskey-auth-OTHER")
+	assert.NotContains(t, err.Error(), "\x1b")
+	r.noSecrets(err)
+	assert.Contains(t, r.events, "remove")
+}
+
+type exits struct{ *rig }
+
+func (e exits) Run(ctx context.Context, s runtime.ContainerSpec) error {
+	err := e.rig.Run(ctx, s)
+	e.rig.state.Status = "exited"
+	return err
+}
+
+func TestLongStepsAreAnnounced(t *testing.T) {
+	r := newRig(t)
+	require.NoError(t, r.newSession())
+	for _, says := range []string{"Checking the image", "downloaded", "Starting the container", "Waiting for the agent"} {
+		assert.Contains(t, r.out.String(), says)
+	}
+	r = newRig(t)
+	r.lease("local")
+	r.save(r.h.config.BaseImage)
+	require.NoError(t, r.up(false))
+	assert.Contains(t, r.out.String(), "Restoring")
+}
+
+func TestSnapshotWarnsIfAJobRanBeforeIt(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	r.now.Job.State, r.status.Job.State = "running", "exited"
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	assert.Contains(t, r.errOut.String(), "incomplete")
+}
+
+func TestCommandsFailSoonWhenNobodyAnswers(t *testing.T) {
+	ctx := context.Background()
+	commands := map[string]func(*rig) error{
+		"run":      func(r *rig) error { return runJob(ctx, r.h, "demo", job.Spec{}) },
+		"stop":     func(r *rig) error { return runStop(ctx, r.h, "demo") },
+		"snapshot": func(r *rig) error { return runSnapshot(ctx, r.h, "demo") },
+	}
+	for what, run := range commands {
+		r := newRig(t)
+		assert.ErrorContains(t, run(r), "no lease", what)
+		assert.Empty(t, r.events, what)
+
+		for holder, says := range map[string]string{"local": "satchel up demo", "vast:7": "vast:7"} {
+			r = newRig(t)
+			r.lease(holder)
+			r.fail["status"] = errors.New("context deadline exceeded")
+			err := run(r)
+			assert.ErrorContains(t, err, `session "demo" doesn't answer`, what)
+			assert.ErrorContains(t, err, holder, what)
+			assert.ErrorContains(t, err, says, what)
+			assert.Equal(t, []string{"join", "leave"}, r.events, what)
+		}
+	}
 }

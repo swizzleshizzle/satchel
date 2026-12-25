@@ -250,6 +250,9 @@ func (c *Client) pause(ctx context.Context) error {
 	}
 }
 
+// Status asks once what the agent is doing.
+func (c *Client) Status(ctx context.Context) (Status, error) { return c.status(ctx) }
+
 // status asks what the agent is doing, and refuses an answer it cannot be.
 func (c *Client) status(ctx context.Context) (Status, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.statusTimeout)

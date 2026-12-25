@@ -30,9 +30,18 @@ var syncDir = func(dir string) error {
 	return errors.Join(f.Sync(), f.Close())
 }
 
+// Both are variables so that tests can stand in for root.
+var (
+	geteuid = os.Geteuid
+	chown   = os.Lchown
+)
+
 // Local keeps each object as a file under a folder. The folder must exist, and
 // may be a symlink; inside it there may be only folders and regular files.
 type Local struct{ name, root string }
+
+// What Local makes belongs, when it runs as root, to whoever owns the folder:
+// an agent writes into a replica that the user must still be able to read.
 
 // NewLocal returns a backend over the folder root. It never creates it: a
 // missing folder usually means an unmounted disk.
@@ -64,7 +73,7 @@ func (l *Local) write(ctx context.Context, name, path string, data []byte) error
 	if _, err := l.lookup(name); err != nil {
 		return err
 	}
-	if err := writeAtomic(ctx, path, data); err != nil {
+	if err := writeAtomic(ctx, path, data, l.giveAway); err != nil {
 		return err
 	}
 	// Each folder up to the root is synced, not only those made here, because a
@@ -86,7 +95,14 @@ func (l *Local) makeFolders(name string) ([]string, error) {
 	parts := strings.Split(name, "/")
 	for _, part := range parts[:len(parts)-1] {
 		dir = filepath.Join(dir, part)
-		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		switch err := os.Mkdir(dir, 0o700); {
+		case err == nil:
+			// Removed again if that fails: found there, it would not be tried
+			// a second time.
+			if err := l.giveAway(dir); err != nil {
+				return nil, errors.Join(err, os.Remove(dir))
+			}
+		case !errors.Is(err, fs.ErrExist):
 			return nil, err
 		}
 		info, err := os.Lstat(dir)
@@ -101,7 +117,28 @@ func (l *Local) makeFolders(name string) ([]string, error) {
 	return folders, nil
 }
 
-func writeAtomic(ctx context.Context, path string, data []byte) (err error) {
+// giveAway gives path the owner of the replica's folder, if this is root.
+func (l *Local) giveAway(path string) error {
+	if geteuid() != 0 {
+		return nil
+	}
+	info, err := os.Stat(l.root)
+	if err != nil {
+		return fmt.Errorf("find the folder's owner: %w", err)
+	}
+	uid, gid, ok := ownerOf(info)
+	if !ok {
+		return nil
+	}
+	if err := chown(path, uid, gid); err != nil {
+		return fmt.Errorf("give %s the folder's owner: %w", path, err)
+	}
+	return nil
+}
+
+// writeAtomic writes data to path through a temporary file, which own is run on
+// before it takes the name.
+func writeAtomic(ctx context.Context, path string, data []byte, own func(string) error) (err error) {
 	// CreateTemp gives every writer its own file, with mode 0600.
 	f, err := os.CreateTemp(filepath.Dir(path), "put-*"+tmpSuffix)
 	if err != nil {
@@ -123,6 +160,9 @@ func writeAtomic(ctx context.Context, path string, data []byte) (err error) {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := own(f.Name()); err != nil {
 		return err
 	}
 	return os.Rename(f.Name(), path)

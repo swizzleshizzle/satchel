@@ -27,8 +27,14 @@ var (
 // ValidName reports whether s may name a session. Names become part of object
 // names and key derivations, and are printed, so nothing else may be used.
 func ValidName(s string) error {
-	if !validName.MatchString(s) {
+	switch {
+	case !validName.MatchString(s):
 		return fmt.Errorf("invalid session name %q: use 1 to 31 lowercase letters, digits and hyphens, not starting with a hyphen", s)
+	// A session's hostname is satchel-<name>.
+	case strings.HasSuffix(s, "-incoming"):
+		return fmt.Errorf("invalid session name %q: it must not end in -incoming, which marks a session's second node during a move", s)
+	case strings.HasPrefix(s, "cli-"):
+		return fmt.Errorf("invalid session name %q: it must not start with cli-, which names the nodes of satchel's own commands", s)
 	}
 	return nil
 }

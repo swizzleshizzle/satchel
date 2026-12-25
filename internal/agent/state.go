@@ -19,6 +19,9 @@ type sessionRecord struct {
 	// Own is set once the session was called new here: its tree is then the
 	// session's own, whether or not a save has been noted.
 	Own bool `json:"own"`
+	// Hostname is the name a rename gave the node. The container keeps being
+	// started with its first one.
+	Hostname string `json:"hostname,omitempty"`
 }
 
 var errRestoreNeeded = errors.New("the session has to be restored first")
@@ -44,12 +47,18 @@ func (s *Server) loadSession() error {
 	if err == nil && rec.Snapshot != "" && !snapshot.ValidID(rec.Snapshot) {
 		err = errors.New("it names no snapshot ID")
 	}
+	if err == nil && rec.Hostname != "" && !validHostname.MatchString(rec.Hostname) {
+		err = errors.New("it names no hostname")
+	}
 	if err != nil {
 		return fmt.Errorf("read the session's record %s: %w", s.statePath, err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.snapshot, s.partial, s.own = rec.Snapshot, rec.Partial, rec.Own
+	s.snapshot, s.partial, s.own, s.renamed = rec.Snapshot, rec.Partial, rec.Own, rec.Hostname
+	if rec.Hostname != "" {
+		s.hostname = rec.Hostname
+	}
 	return nil
 }
 
@@ -63,13 +72,18 @@ func (s *Server) recordOwn() error {
 	return s.writeRecord(func(r *sessionRecord) { r.Own = true })
 }
 
+// recordHostname notes the name the node was given.
+func (s *Server) recordHostname(hostname string) error {
+	return s.writeRecord(func(r *sessionRecord) { r.Hostname = hostname })
+}
+
 // writeRecord writes the changed record to disk, and only then takes it as true.
 func (s *Server) writeRecord(change func(*sessionRecord)) error {
 	// Or a configure and an operation could each write the other's change away.
 	s.recordMu.Lock()
 	defer s.recordMu.Unlock()
 	s.mu.Lock()
-	rec := sessionRecord{Snapshot: s.snapshot, Partial: s.partial, Own: s.own}
+	rec := sessionRecord{Snapshot: s.snapshot, Partial: s.partial, Own: s.own, Hostname: s.renamed}
 	s.mu.Unlock()
 	change(&rec)
 	data, err := json.Marshal(rec)
@@ -84,7 +98,7 @@ func (s *Server) writeRecord(change func(*sessionRecord)) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.snapshot, s.partial, s.own = rec.Snapshot, rec.Partial, rec.Own
+	s.snapshot, s.partial, s.own, s.renamed = rec.Snapshot, rec.Partial, rec.Own, rec.Hostname
 	return nil
 }
 

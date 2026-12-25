@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
+	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -102,9 +105,30 @@ func (s *Server) configure(set Settings) error {
 	// Only for a new session: before a restore it would make a folder that the
 	// restore may have to replace by a link.
 	if set.NewSession {
+		if err := s.makeWorkDir(); err != nil {
+			return err
+		}
 		s.keepClaudeHistory()
 	}
 	s.applyAccess()
+	return nil
+}
+
+// makeWorkDir makes the folder jobs run in by default, which the base image may
+// lack. It is made after the base was recorded, so it is part of the session.
+func (s *Server) makeWorkDir() error {
+	dir := filepath.Join(s.Root, "work")
+	err := os.Mkdir(dir, 0o755)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	// The mode asked for is cut by the umask.
+	if err == nil {
+		err = os.Chmod(dir, 0o755)
+	}
+	if err != nil {
+		return fmt.Errorf("make the work folder: %w", err)
+	}
 	return nil
 }
 
@@ -384,7 +408,7 @@ func (s *Server) rename(ctx context.Context, hostname string) error {
 		return err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.hostname = hostname
-	return nil
+	s.mu.Unlock()
+	return s.recordHostname(hostname)
 }

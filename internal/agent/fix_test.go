@@ -714,3 +714,39 @@ func TestShutdownRefusesRestoreAndSnapshot(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "save"), nil, 0o600))
 	<-stopped
 }
+
+func TestConfigureOfANewSessionMakesWork(t *testing.T) {
+	h := newHarness(t)
+	c := h.serve(allowAll)
+	s := settings(t)
+	configure(t, c, s)
+	assert.NoDirExists(t, filepath.Join(h.root, "work"), "a restore brings its own")
+	s.NewSession = true
+	configure(t, c, s)
+	info, err := os.Stat(filepath.Join(h.root, "work"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o755), info.Mode().Perm())
+
+	// What is already there stays as it is.
+	require.NoError(t, os.Chmod(filepath.Join(h.root, "work"), 0o700))
+	h.put("work/a", "a")
+	configure(t, c, s)
+	info, err = os.Stat(filepath.Join(h.root, "work"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+	assert.Equal(t, "a", h.read("work/a"))
+}
+
+func TestARenameOutlastsARestart(t *testing.T) {
+	h := newHarness(t)
+	h.put("etc/base", "x") // a base that lists nothing is refused at the next start
+	h.run()
+	c := h.client()
+	configure(t, c, newSettings(t))
+	require.NoError(t, c.Promote(t.Context(), "satchel-moved"))
+	h.stop()
+
+	next := h.restarted()
+	next.run()
+	assert.Equal(t, "satchel-moved", next.node().hostname, "not the one the container was made with")
+}

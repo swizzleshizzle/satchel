@@ -109,6 +109,7 @@ type Server struct {
 	snapshot  string
 	partial   bool                // a restore has not finished
 	own       bool                // the tree here is the session's own
+	renamed   string              // the hostname a rename gave, if any
 	closing   bool                // no more jobs are started
 	stops     map[string]*Stopped // by request ID; nil while under way
 	stopIDs   []string            // oldest first

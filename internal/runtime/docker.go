@@ -28,13 +28,19 @@ const (
 	// stopSeconds is longer than the job's default stop timeout: on SIGTERM the
 	// agent first lets the job save.
 	stopSeconds = 660
+	// runLabel tells which run made a container.
+	runLabel = "satchel.run"
+	// agentSocket is agent.DefaultSocket, where a running agent takes a key.
+	agentSocket = "/run/satchel.sock"
+	logLines    = "20"
 )
 
 var (
 	// ErrNotOurs refuses a container that is not a session's.
 	ErrNotOurs = errors.New("not a satchel container")
-	// ErrNameTaken reports that Run made nothing, as the name is in use.
-	ErrNameTaken = errors.New("a container of that name already exists")
+	// ErrNoSocket reports that Rekey delivered nothing, as the agent does not
+	// listen yet, or no longer.
+	ErrNoSocket = errors.New("the agent is not listening for a key")
 	// ErrMountsBroken reports that docker mounts paths of this machine as empty.
 	ErrMountsBroken = errors.New("docker mounts files of this machine as empty")
 )
@@ -52,6 +58,8 @@ type Runtime interface {
 	ReadFile(ctx context.Context, name, path string) ([]byte, bool, error)
 	// Rekey gives the agent in the container a new tailnet key.
 	Rekey(ctx context.Context, name, authKey string) error
+	// Logs returns the last lines the container has written.
+	Logs(ctx context.Context, name string) (string, error)
 }
 
 // ContainerSpec is a session's container.
@@ -62,6 +70,7 @@ type ContainerSpec struct {
 	Mounts                []Mount
 	GPUs                  bool
 	MemoryGB, ShmGB       int
+	RunID                 string // random, so that a later look can tell this container from another
 }
 
 // Mount is a folder of this machine that the container can write to.
@@ -71,6 +80,7 @@ type Mount struct{ Source, Target string }
 type State struct {
 	Status string // such as "running", "paused" or "exited"
 	Image  string // what it was made from
+	RunID  string // the ContainerSpec's
 }
 
 // Command is one run of the docker client.
@@ -78,6 +88,8 @@ type Command struct {
 	Args  []string
 	Env   []string // added to the client's environment, for values that may not be in Args
 	Stdin []byte
+	// Combined adds standard error to what is returned.
+	Combined bool
 }
 
 // ExecFunc runs the docker client and returns its standard output. Its error
@@ -116,11 +128,16 @@ func Exec(bin, host string) ExecFunc {
 		cmd.WaitDelay = time.Second
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
-		out, err := cmd.Output()
-		if err != nil {
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		if c.Combined {
+			// One writer for both keeps their order.
+			cmd.Stderr = &out
+		}
+		if err := cmd.Run(); err != nil {
 			return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 		}
-		return out, nil
+		return out.Bytes(), nil
 	}
 }
 
@@ -152,6 +169,9 @@ func (d *Docker) Run(ctx context.Context, spec ContainerSpec) error {
 		return err
 	}
 	args := []string{"run", "-d", "--init", "--name", spec.Name}
+	if spec.RunID != "" {
+		args = append(args, "--label", runLabel+"="+spec.RunID)
+	}
 	if spec.GPUs {
 		args = append(args, "--gpus", "all")
 	}
@@ -179,9 +199,6 @@ func (d *Docker) Run(ctx context.Context, spec ContainerSpec) error {
 	}
 	args = append(args, spec.Image, binTarget, "agent", "serve")
 	if _, err := d.exec(ctx, Command{Args: args, Env: values}); err != nil {
-		if strings.Contains(err.Error(), "is already in use by container") {
-			return fmt.Errorf("docker run %s: %w", spec.Name, ErrNameTaken)
-		}
 		return failed(ctx, "run "+spec.Name, err, secrets...)
 	}
 	return nil
@@ -226,7 +243,8 @@ func (d *Docker) State(ctx context.Context, name string) (State, error) {
 		return State{}, err
 	}
 	out, err := d.exec(ctx, Command{Args: []string{
-		"inspect", "--type", "container", "--format", "{{.State.Status}} {{.Config.Image}}", name}})
+		"inspect", "--type", "container", "--format",
+		`{{.State.Status}}|{{index .Config.Labels "` + runLabel + `"}}|{{.Config.Image}}`, name}})
 	if err != nil {
 		text := strings.ToLower(err.Error())
 		if strings.Contains(text, "no such container") || strings.Contains(text, "no such object") {
@@ -234,11 +252,11 @@ func (d *Docker) State(ctx context.Context, name string) (State, error) {
 		}
 		return State{}, failed(ctx, "inspect "+name, err)
 	}
-	status, image, ok := strings.Cut(strings.TrimSpace(string(out)), " ")
-	if !ok || status == "" || image == "" {
+	fields := strings.SplitN(strings.TrimSpace(string(out)), "|", 3)
+	if len(fields) != 3 || fields[0] == "" || fields[2] == "" {
 		return State{}, fmt.Errorf("docker inspect %s: unexpected answer %q", name, out)
 	}
-	return State{Status: status, Image: image}, nil
+	return State{Status: fields[0], RunID: fields[1], Image: fields[2]}, nil
 }
 
 // ReadFile reads a file out of a running container.
@@ -263,9 +281,24 @@ func (d *Docker) Rekey(ctx context.Context, name, authKey string) error {
 	}
 	c := Command{Args: []string{"exec", "-i", name, binTarget, "agent", "rekey"}, Stdin: []byte(authKey)}
 	if _, err := d.exec(ctx, c); err != nil {
+		if strings.Contains(err.Error(), "dial unix "+agentSocket+": connect: ") {
+			return fmt.Errorf("docker rekey %s: %w", name, ErrNoSocket)
+		}
 		return failed(ctx, "rekey "+name, err, authKey)
 	}
 	return nil
+}
+
+// Logs returns the last lines the container has written, on either output.
+func (d *Docker) Logs(ctx context.Context, name string) (string, error) {
+	if err := ours(name); err != nil {
+		return "", err
+	}
+	out, err := d.exec(ctx, Command{Args: []string{"logs", "--tail", logLines, name}, Combined: true})
+	if err != nil {
+		return "", failed(ctx, "logs "+name, err)
+	}
+	return string(out), nil
 }
 
 // CheckMounts runs a throwaway container that looks for the binary where a

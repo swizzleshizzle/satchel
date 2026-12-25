@@ -34,7 +34,7 @@ func spec() ContainerSpec {
 		Env:     map[string]string{"TS_AUTHKEY": testKey, "SATCHEL_SESSION": "demo"},
 		BinPath: "/home/u/satchel",
 		Mounts:  []Mount{{Source: "/home/u/replica", Target: "/opt/satchel/replica-0"}},
-		GPUs:    true, MemoryGB: 8, ShmGB: 2,
+		GPUs:    true, MemoryGB: 8, ShmGB: 2, RunID: "r1",
 	}
 }
 
@@ -43,7 +43,7 @@ func TestRunArgs(t *testing.T) {
 	require.NoError(t, NewDocker(r.exec).Run(ctx, spec()))
 	require.Len(t, r.calls, 1)
 	assert.Equal(t, []string{
-		"run", "-d", "--init", "--name", "satchel-demo", "--gpus", "all",
+		"run", "-d", "--init", "--name", "satchel-demo", "--label", "satchel.run=r1", "--gpus", "all",
 		"--memory", "8g", "--shm-size", "2g", "--stop-timeout", "660",
 		"-v", "/home/u/satchel:/opt/satchel/satchel:ro",
 		"-v", "/home/u/replica:/opt/satchel/replica-0",
@@ -59,11 +59,6 @@ func TestRunErrorsHoldNoSecret(t *testing.T) {
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), testKey)
 	assert.Contains(t, err.Error(), "bad value")
-}
-
-func TestRunNameTaken(t *testing.T) {
-	r := &recorder{err: errors.New(`exit status 125: Conflict. The container name "/satchel-demo" is already in use by container "abc"`)}
-	assert.ErrorIs(t, NewDocker(r.exec).Run(ctx, spec()), ErrNameTaken)
 }
 
 func TestRekeyPutsKeyOnStdin(t *testing.T) {
@@ -97,13 +92,14 @@ func TestRefusesForeignContainers(t *testing.T) {
 	d := NewDocker(r.exec)
 	_, _, readErr := d.ReadFile(ctx, "postgres", "/etc/passwd")
 	_, stateErr := d.State(ctx, "postgres")
+	_, logsErr := d.Logs(ctx, "postgres")
 	foreign := spec()
 	foreign.Name = "postgres"
 	for what, err := range map[string]error{
 		"pause": d.Pause(ctx, "postgres"), "unpause": d.Unpause(ctx, "postgres"),
 		"remove": d.Remove(ctx, "postgres"), "start": d.Start(ctx, "postgres"),
 		"rekey": d.Rekey(ctx, "postgres", testKey), "run": d.Run(ctx, foreign),
-		"read": readErr, "state": stateErr,
+		"read": readErr, "state": stateErr, "logs": logsErr,
 	} {
 		assert.ErrorIs(t, err, ErrNotOurs, what)
 	}
@@ -133,11 +129,11 @@ func TestReadFileMissing(t *testing.T) {
 }
 
 func TestState(t *testing.T) {
-	r := &recorder{out: "exited img:2\n"}
+	r := &recorder{out: "exited|r1|img:2\n"}
 	s, err := NewDocker(r.exec).State(ctx, "satchel-demo")
 	require.NoError(t, err)
-	assert.Equal(t, State{Status: "exited", Image: "img:2"}, s)
-	assert.Equal(t, []string{"inspect", "--type", "container", "--format", "{{.State.Status}} {{.Config.Image}}", "satchel-demo"}, r.calls[0].Args)
+	assert.Equal(t, State{Status: "exited", Image: "img:2", RunID: "r1"}, s)
+	assert.Equal(t, []string{"inspect", "--type", "container", "--format", `{{.State.Status}}|{{index .Config.Labels "satchel.run"}}|{{.Config.Image}}`, "satchel-demo"}, r.calls[0].Args)
 
 	for _, msg := range []string{"Error: No such container: satchel-demo", "error: no such object: satchel-demo"} {
 		r.err = errors.New("exit status 1: " + msg)
@@ -175,6 +171,7 @@ func TestCheckMountsReportsEmptyMount(t *testing.T) {
 func TestExec(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "docker")
 	script := "#!/bin/sh\nif [ \"$1\" = fail ]; then echo boom >&2; exit 3; fi\n" +
+		"if [ \"$1\" = both ]; then echo out; echo err >&2; exit 0; fi\n" +
 		"echo \"$*|$DOCKER_HOST|${DOCKER_CONTEXT-unset}|$TS_AUTHKEY|$(cat)\"\n"
 	require.NoError(t, os.WriteFile(bin, []byte(script), 0o700))
 	t.Setenv("DOCKER_HOST", "tcp://elsewhere")
@@ -184,6 +181,10 @@ func TestExec(t *testing.T) {
 	out, err := run(ctx, Command{Args: []string{"a", "b"}, Env: []string{"TS_AUTHKEY=k"}, Stdin: []byte("in")})
 	require.NoError(t, err)
 	assert.Equal(t, "a b|unix:///x.sock|unset|k|in\n", string(out))
+
+	out, err = run(ctx, Command{Args: []string{"both"}, Combined: true})
+	require.NoError(t, err)
+	assert.Equal(t, "out\nerr\n", string(out))
 
 	_, err = run(ctx, Command{Args: []string{"fail"}})
 	require.Error(t, err)
@@ -195,4 +196,22 @@ func TestExec(t *testing.T) {
 	assert.ErrorContains(t, err, "docker_bin")
 	_, err = Exec(bin, "")(ctx, Command{})
 	assert.ErrorContains(t, err, "docker_host")
+}
+
+func TestLogs(t *testing.T) {
+	r := &recorder{out: "a\nb\n"}
+	logs, err := NewDocker(r.exec).Logs(ctx, "satchel-demo")
+	require.NoError(t, err)
+	assert.Equal(t, "a\nb\n", logs)
+	assert.Equal(t, []string{"logs", "--tail", "20", "satchel-demo"}, r.calls[0].Args)
+	assert.True(t, r.calls[0].Combined, "a failed start is on standard error")
+}
+
+func TestRekeyTellsThatNobodyListensYet(t *testing.T) {
+	for _, why := range []string{"no such file or directory", "connection refused"} {
+		r := &recorder{err: errors.New(`exit status 1: satchel: rekey: Post "http://agent/rekey": dial unix /run/satchel.sock: connect: ` + why)}
+		assert.ErrorIs(t, NewDocker(r.exec).Rekey(ctx, "satchel-demo", testKey), ErrNoSocket)
+	}
+	r := &recorder{err: errors.New("exit status 1: satchel: rekey: 500: join failed")}
+	assert.NotErrorIs(t, NewDocker(r.exec).Rekey(ctx, "satchel-demo", testKey), ErrNoSocket)
 }
