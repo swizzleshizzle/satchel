@@ -323,7 +323,7 @@ func TestStopSignalsMainProcessOnly(t *testing.T) {
 echo > child-ready
 i=0; while [ ! -e quit ] && [ $i -lt 600 ]; do echo >> ticks; sleep 0.02; i=$((i+1)); done' &
 trap 'exit 0' TERM
-while [ ! -e child-ready ]; do sleep 0.02; done
+i=0; while [ ! -e child-ready ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done
 echo > ready
 `+idle))
 	waitFile(t, filepath.Join(work, "ready"))
