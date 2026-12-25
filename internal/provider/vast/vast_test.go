@@ -386,6 +386,12 @@ func TestCreateUnclear(t *testing.T) {
 		assert.Equal(t, tc.unclear, errors.Is(err, ErrCreateUnclear), "unclear: %d %s: %v", tc.status, tc.body, err)
 		assert.Len(t, f.requests(), 1, "%d %s", tc.status, tc.body)
 	}
+
+	// A dropped connection.
+	c, f := serve(t, func(http.ResponseWriter, *http.Request, int) { panic(http.ErrAbortHandler) })
+	_, err := c.Create(context.Background(), 1, createRequest())
+	assert.ErrorIs(t, err, ErrCreateUnclear)
+	assert.Len(t, f.requests(), 1)
 }
 
 func TestCreateShowsVastMessage(t *testing.T) {
@@ -415,14 +421,6 @@ func TestErrorsHideSecrets(t *testing.T) {
 	_, err := c.Get(context.Background(), 1)
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), testKey)
-}
-
-func TestCreateDroppedConnection(t *testing.T) {
-	c, f := serve(t, func(http.ResponseWriter, *http.Request, int) { panic(http.ErrAbortHandler) })
-
-	_, err := c.Create(context.Background(), 1, createRequest())
-	assert.ErrorIs(t, err, ErrCreateUnclear)
-	assert.Len(t, f.requests(), 1)
 }
 
 func TestCreateContextEnds(t *testing.T) {
@@ -602,4 +600,17 @@ func TestListNeverPartial(t *testing.T) {
 		assert.Nil(t, got, name)
 		assert.Len(t, f.requests(), 2, name)
 	}
+}
+
+func TestNewHTTPClient(t *testing.T) {
+	assert.Equal(t, 30*time.Second, New(config.VastConfig{}, nil).hc.Timeout)
+
+	// A supplied client must not follow redirects for us, nor be changed.
+	def, f := reply(t, 307, "")
+	hc := &http.Client{}
+	c := New(config.VastConfig{APIKey: testKey, BaseURL: def.base}, hc)
+	_, err := c.Create(context.Background(), 1, createRequest())
+	assert.ErrorIs(t, err, ErrCreateUnclear)
+	assert.Len(t, f.requests(), 1)
+	assert.Nil(t, hc.CheckRedirect)
 }
