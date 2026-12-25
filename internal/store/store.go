@@ -13,6 +13,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/restic/chunker"
 
@@ -75,11 +76,11 @@ type Store struct {
 	replicas []backend.Backend
 	pol      chunker.Pol
 
-	// gate is a lock over the counts in quotas. It is held while a replica is
-	// measured, so that no write can start or finish during a reading, and makes
-	// checking and reserving on several replicas one step. It is never held
-	// while data is sent. A channel, so that a caller whose context ends can
-	// stop waiting for it.
+	// gate is a lock over the counts in quotas. It makes checking and reserving
+	// on several replicas one step, and is held while a replica is measured, so
+	// that no write can start during a reading. It is never held while data is
+	// sent, nor needed to finish a write. A channel, so that a caller whose
+	// context ends can stop waiting for it.
 	gate   chan struct{}
 	quotas map[string]*quota // by replica name; only the limited ones
 }
@@ -89,9 +90,11 @@ type Store struct {
 type quota struct {
 	limit     int64
 	used      int64 // the last reading plus everything reserved since
-	inflight  int64 // reserved by writes that have not returned
 	sinceRead int64 // reserved since the last reading
 	read      bool  // whether there has been a reading
+	// inflight is what writes that have not returned have reserved. It grows
+	// only under gate but shrinks without it, so a finished write never waits.
+	inflight atomic.Int64
 }
 
 // New returns a store over replicas. limits caps replicas by name, in bytes;
@@ -131,12 +134,15 @@ func readUsage(ctx context.Context, r backend.Backend) (used int64, err error) {
 
 // refresh replaces a replica's count with a new reading. The caller holds gate.
 func (q *quota) refresh(ctx context.Context, r backend.Backend) error {
+	// Taken before the reading: a write that finishes during it may be missed by
+	// it, so must still be added.
+	inflight := q.inflight.Load()
 	used, err := readUsage(ctx, r)
 	if err != nil {
 		return err
 	}
-	// The reading may or may not include writes still in flight.
-	q.used, q.sinceRead, q.read = used+q.inflight, 0, true
+	// The reading may or may not include writes then in flight.
+	q.used, q.sinceRead, q.read = used+inflight, 0, true
 	return nil
 }
 
@@ -176,15 +182,12 @@ func (s *Store) reserve(ctx context.Context, size int64, targets []backend.Backe
 	}
 	for _, q := range held {
 		q.used += size
-		q.inflight += size
+		q.inflight.Add(size)
 		q.sinceRead += size
 	}
 	return func() {
-		// Not lock(ctx): the count must be settled even after a cancellation.
-		s.gate <- struct{}{}
-		defer s.unlock()
 		for _, q := range held {
-			q.inflight -= size
+			q.inflight.Add(-size)
 		}
 	}, nil
 }
@@ -493,7 +496,9 @@ type Health struct {
 }
 
 // Check verifies every copy of the chunks on every replica and rewrites the bad
-// ones from a good one. It fails, with no counts, if a replica does not answer.
+// ones from a good one. A repair refused by a storage limit leaves its copy
+// counted as bad. Check fails, with no counts, if a replica does not answer or
+// a repair fails for any other reason.
 func (s *Store) Check(ctx context.Context, d crypt.Domain, ids []crypt.ID) (Health, error) {
 	health := Health{Replicas: len(s.replicas)}
 	seen := map[crypt.ID]bool{}
@@ -524,27 +529,36 @@ func (s *Store) Check(ctx context.Context, d crypt.Domain, ids []crypt.ID) (Heal
 		}
 
 		// repair returns how many of the copies are still bad.
-		repair := func(bad []backend.Backend) (left int) {
+		repair := func(bad []backend.Backend) (left int, err error) {
 			for _, r := range bad {
-				// A repair that fails or does not fit shows in the counts.
-				if good == nil || s.write(ctx, name, good, r) != nil {
+				if good == nil {
 					left++
-				} else {
+					continue
+				}
+				switch err := s.write(ctx, name, good, r); {
+				case err == nil:
 					health.Repaired++
+				case errors.Is(err, ErrStorageLimit):
+					left++
+				default:
+					return 0, fmt.Errorf("repair chunk %s: %w", id, err)
 				}
 			}
-			return left
+			return left, nil
 		}
-		stillMissing, stillCorrupt := repair(missing), repair(corrupt)
+		stillMissing, err := repair(missing)
+		if err != nil {
+			return Health{}, err
+		}
+		stillCorrupt, err := repair(corrupt)
+		if err != nil {
+			return Health{}, err
+		}
 		health.Missing += stillMissing
 		health.Corrupt += stillCorrupt
 		if stillMissing+stillCorrupt == 0 {
 			health.FullyReplicated++
 		}
-	}
-	// A cancelled repair would otherwise pass for one that could not be done.
-	if err := ctx.Err(); err != nil {
-		return Health{}, fmt.Errorf("check chunks: %w", err)
 	}
 	return health, nil
 }

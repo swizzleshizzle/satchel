@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/restic/chunker"
 	"github.com/stretchr/testify/assert"
@@ -471,6 +472,16 @@ func TestCheckFailsIfReplicaDoesNotAnswer(t *testing.T) {
 	assert.Zero(t, got)
 }
 
+func TestCheckFailsIfRepairFails(t *testing.T) {
+	s, home, cloud := pair(t, -1)
+	id, err := New([]backend.Backend{home}, nil, testPol).PutChunk(ctx, domain, []byte("chunk"))
+	require.NoError(t, err)
+	cloud.putErr = errNet
+	got, err := s.Check(ctx, domain, []crypt.ID{id})
+	assert.ErrorIs(t, err, errNet)
+	assert.Zero(t, got)
+}
+
 func TestPutChunkFailsIfReplicaFails(t *testing.T) {
 	s, home, cloud := pair(t, -1)
 	cloud.putErr = errNet
@@ -609,6 +620,46 @@ func TestReadingAddsWritesInFlight(t *testing.T) {
 	close(release)
 	require.NoError(t, <-done)
 	assert.EqualValues(t, 600, room(t, s))
+}
+
+// A writer that has finished must not wait for another caller's reading, and
+// that reading must still count the write it may have missed.
+func TestWriteReturnsDuringReading(t *testing.T) {
+	s, _, cloud := pair(t, 1000)
+	writing, finish := make(chan struct{}), make(chan struct{})
+	cloud.beforePut = func(context.Context, string) error {
+		close(writing)
+		<-finish
+		return nil
+	}
+	written := make(chan error)
+	go func() { written <- s.PutBin(ctx, "cloud", "bin/satchel", make([]byte, 400)) }()
+	<-writing
+
+	reading, resume := make(chan struct{}), make(chan struct{})
+	cloud.beforeUsage = func() {
+		close(reading)
+		<-resume
+	}
+	left := make(chan int64)
+	go func() {
+		n, err := s.Room(ctx)
+		assert.NoError(t, err)
+		left <- n
+	}()
+	<-reading
+
+	close(finish)
+	select {
+	case err := <-written:
+		assert.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Error("the write waited for the reading")
+		defer func() { <-written }()
+	}
+	close(resume)
+	// Counted twice, in the reading and on top of it: high, which is allowed.
+	assert.EqualValues(t, 200, <-left)
 }
 
 func TestUsageReadAgainAfter250MB(t *testing.T) {
