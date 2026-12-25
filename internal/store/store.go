@@ -60,6 +60,9 @@ const (
 	// so that what other programs write is noticed.
 	rereadAfter = 100_000_000
 	usageTries  = 3
+	// sharedSlots suits a far away replica. A chunk can be 8 MiB, and is held
+	// twice while it is sealed.
+	sharedSlots = 16
 )
 
 // LimitsFor gives the cap in bytes of each replica that has one: 95% of its
@@ -105,6 +108,12 @@ type Store struct {
 	gate   chan struct{}
 	quotas map[string]*quota // by replica name; only the limited ones
 
+	// slots has an item for each chunk that a blob holds beside the one it is at.
+	// They are bounded for the whole Store because many blobs are worked on at
+	// once. A blob never waits for one: it does without, so none can hold up
+	// another.
+	slots chan struct{}
+
 	// uploading holds the chunks being stored now, each with a channel that is
 	// closed once that attempt is over, however it went.
 	mu        sync.Mutex
@@ -126,7 +135,8 @@ type quota struct {
 // New returns a store over replicas. limits caps replicas by name, in bytes;
 // one that is absent has no cap. pol is the chunker's polynomial.
 func New(replicas []backend.Backend, limits map[string]int64, pol chunker.Pol) *Store {
-	s := &Store{replicas: replicas, pol: pol, reread: rereadAfter, gate: make(chan struct{}, 1), quotas: map[string]*quota{}, uploading: map[crypt.ID]chan struct{}{}}
+	s := &Store{replicas: replicas, pol: pol, reread: rereadAfter, gate: make(chan struct{}, 1), quotas: map[string]*quota{},
+		slots: make(chan struct{}, sharedSlots), uploading: map[crypt.ID]chan struct{}{}}
 	for name, limit := range limits {
 		s.quotas[name] = &quota{limit: limit}
 	}
@@ -506,21 +516,64 @@ func (s *Store) Split(r io.Reader, fn func(plain []byte) error) error {
 	}
 }
 
-// PutBlob splits r into chunks, stores them, and returns their IDs in order and
-// the number of bytes read. It holds one chunk at a time.
+// trySlot takes a slot if one is free; giveSlot gives it back.
+func (s *Store) trySlot() bool {
+	select {
+	case s.slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Store) giveSlot() { <-s.slots }
+
+// PutBlob splits r into chunks, stores them, several at once, and returns their
+// IDs in order and the number of bytes read. It holds the chunk it is at and, in
+// slots, copies of those before it that are still being stored.
 func (s *Store) PutBlob(ctx context.Context, d crypt.Domain, r io.Reader) ([]crypt.ID, int64, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var mu sync.Mutex // guards ids, which grows while earlier ones are filled in
 	var ids []crypt.ID
 	var total int64
-	err := s.Split(r, func(plain []byte) error {
+	put := func(i int, plain []byte) error {
 		id, err := s.PutChunk(ctx, d, plain)
 		if err != nil {
+			cancel(err) // only the first cause is kept
 			return err
 		}
-		ids = append(ids, id)
+		mu.Lock()
+		defer mu.Unlock()
+		ids[i] = id
+		return nil
+	}
+	var storing sync.WaitGroup
+	err := s.Split(r, func(plain []byte) error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		mu.Lock()
+		i := len(ids)
+		ids = append(ids, crypt.ID{})
+		mu.Unlock()
 		total += int64(len(plain))
+		// Only the last chunk is this short: there is nothing to go on to.
+		if len(plain) < chunker.MinSize || !s.trySlot() {
+			return put(i, plain)
+		}
+		own := bytes.Clone(plain) // Split reuses it
+		storing.Go(func() {
+			defer s.giveSlot()
+			_ = put(i, own) // the cause has its error
+		})
 		return nil
 	})
 	if err != nil {
+		cancel(err)
+	}
+	storing.Wait()
+	if err := context.Cause(ctx); err != nil {
 		return nil, 0, fmt.Errorf("store blob: %w", err)
 	}
 	return ids, total, nil
@@ -558,15 +611,57 @@ func (s *Store) Stored(ctx context.Context) (map[crypt.ID]bool, error) {
 	return stored, nil
 }
 
-// GetBlob writes the chunks' plaintext to w. On error w holds only a part.
+// GetBlob writes the chunks' plaintext to w, in order, reading several at once.
+// It holds the chunk that is to be written next and, in slots, those read ahead.
+// On error w holds only a part.
 func (s *Store) GetBlob(ctx context.Context, d crypt.Domain, ids []crypt.ID, w io.Writer) error {
-	for _, id := range ids {
+	ctx, cancel := context.WithCancelCause(ctx)
+	var ahead []chan []byte // the chunks after the one that is next, each with a slot
+	var reading sync.WaitGroup
+	defer func() {
+		cancel(nil)
+		reading.Wait()
+		for range ahead {
+			s.giveSlot()
+		}
+	}()
+	// get returns nothing if it fails, and the cause then has the error.
+	get := func(id crypt.ID) []byte {
 		plain, err := s.GetChunk(ctx, d, id)
 		if err != nil {
-			return fmt.Errorf("read blob: %w", err)
+			cancel(err) // only the first cause is kept
+		}
+		return plain
+	}
+	started := 0 // how many of ids have been read or are being read
+	for i, id := range ids {
+		// The next one is read here, without a slot, unless that has begun: were
+		// it to wait for one, those ahead of it could hold them all.
+		here := started == i
+		if here {
+			started++
+		}
+		for started < len(ids) && s.trySlot() {
+			id, result := ids[started], make(chan []byte, 1)
+			ahead = append(ahead, result)
+			reading.Go(func() { result <- get(id) })
+			started++
+		}
+		var plain []byte
+		if here {
+			plain = get(id)
+		} else {
+			plain = <-ahead[0]
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("read blob: %w", context.Cause(ctx))
 		}
 		if _, err := w.Write(plain); err != nil {
 			return fmt.Errorf("read blob: write: %w", err)
+		}
+		if !here {
+			ahead = ahead[1:]
+			s.giveSlot()
 		}
 	}
 	return nil

@@ -475,6 +475,224 @@ func TestBlobErrors(t *testing.T) {
 	assert.ErrorIs(t, s.GetBlob(ctx, domain, []crypt.ID{{9}}, io.Discard), ErrCorrupt)
 }
 
+// together returns a function that waits until it has been called n times.
+func together(t *testing.T, n int32) func() {
+	var calls atomic.Int32
+	all := make(chan struct{})
+	return func() {
+		if calls.Add(1) == n {
+			close(all)
+		}
+		select {
+		case <-all:
+		case <-time.After(10 * time.Second):
+			t.Error("a chunk waits for another to finish")
+		}
+	}
+}
+
+// blob is random content of several chunks, and what a store calls them.
+func blob(t *testing.T, n int) (data []byte, ids []crypt.ID) {
+	t.Helper()
+	data = make([]byte, n)
+	rand.Read(data)
+	s := New(nil, nil, testPol)
+	require.NoError(t, s.Split(bytes.NewReader(data), func(plain []byte) error {
+		ids = append(ids, domain.ChunkID(plain))
+		return nil
+	}))
+	require.Greater(t, len(ids), 4)
+	return data, ids
+}
+
+// Every chunk takes round trips to a replica far away.
+func TestBlobStoresAndReadsSeveralChunksAtOnce(t *testing.T) {
+	s, _, cloud := pair(t, -1)
+	data, want := blob(t, 24<<20)
+	meet := together(t, 4)
+	cloud.beforePut = func(context.Context, string) error { meet(); return nil }
+	ids, n, err := s.PutBlob(ctx, domain, bytes.NewReader(data))
+	require.NoError(t, err)
+	assert.EqualValues(t, len(data), n)
+	assert.Equal(t, want, ids)
+	assert.Empty(t, s.slots)
+
+	far := New([]backend.Backend{cloud}, nil, testPol)
+	cloud.afterGet = together(t, 4)
+	var out bytes.Buffer
+	require.NoError(t, far.GetBlob(ctx, domain, ids, &out))
+	assert.True(t, bytes.Equal(data, out.Bytes()))
+	assert.Empty(t, far.slots)
+}
+
+// The IDs and the content are in order whatever finishes first.
+func TestBlobKeepsItsOrder(t *testing.T) {
+	s, _, cloud := pair(t, -1)
+	data, want := blob(t, 24<<20)
+	var calls atomic.Int32
+	earlierIsSlower := func() { time.Sleep(time.Duration(max(0, 10-calls.Add(1))) * 10 * time.Millisecond) }
+	cloud.beforePut = func(context.Context, string) error { earlierIsSlower(); return nil }
+	ids, _, err := s.PutBlob(ctx, domain, bytes.NewReader(data))
+	require.NoError(t, err)
+	assert.Equal(t, want, ids)
+
+	calls.Store(0)
+	cloud.afterGet = earlierIsSlower
+	var out bytes.Buffer
+	require.NoError(t, New([]backend.Backend{cloud}, nil, testPol).GetBlob(ctx, domain, ids, &out))
+	assert.True(t, bytes.Equal(data, out.Bytes()))
+}
+
+// The chunks held are bounded for the whole store, and a blob that finds the
+// others holding all of them still gets on.
+func TestManyBlobsShareTheSlots(t *testing.T) {
+	const blobs, slots = 6, 2
+	s, _, cloud := pair(t, -1)
+	s.slots = make(chan struct{}, slots)
+	var now, most atomic.Int32
+	busy := func() {
+		n := now.Add(1)
+		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+		}
+		time.Sleep(time.Millisecond)
+		now.Add(-1)
+	}
+	cloud.beforePut = func(context.Context, string) error { busy(); return nil }
+	far := New([]backend.Backend{cloud}, nil, testPol)
+	far.slots = make(chan struct{}, slots)
+
+	var running sync.WaitGroup
+	for range blobs {
+		data, _ := blob(t, 12<<20)
+		running.Go(func() {
+			ids, _, err := s.PutBlob(ctx, domain, bytes.NewReader(data))
+			assert.NoError(t, err)
+			var out bytes.Buffer
+			assert.NoError(t, far.GetBlob(ctx, domain, ids, &out))
+			assert.True(t, bytes.Equal(data, out.Bytes()))
+		})
+	}
+	done := make(chan struct{})
+	go func() { running.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Minute):
+		t.Fatal("the blobs wait for each other")
+	}
+	// Each blob also has the chunk it is at, which it held before too.
+	assert.LessOrEqual(t, most.Load(), int32(blobs+slots))
+	assert.Empty(t, s.slots)
+	assert.Empty(t, far.slots)
+}
+
+// A small file is not to wait for the chunks of large ones.
+func TestABlobOfOneChunkNeedsNoSlot(t *testing.T) {
+	s, _, _ := pair(t, -1)
+	s.slots = make(chan struct{}) // never one free
+	for _, n := range []int{4, chunker.MinSize, chunker.MinSize + 1} {
+		ids, _, err := s.PutBlob(ctx, domain, bytes.NewReader(plain(n, 1)))
+		require.NoError(t, err)
+		require.Len(t, ids, 1)
+		require.NoError(t, s.GetBlob(ctx, domain, ids, io.Discard))
+	}
+}
+
+// The error is the one that ended the others, and nothing goes on after it.
+func TestBlobReturnsTheFirstError(t *testing.T) {
+	s, home, _ := pair(t, -1)
+	data, ids := blob(t, 24<<20)
+	var calls, running atomic.Int32
+	wait := func(ctx context.Context) error {
+		if calls.Add(1) == 3 {
+			return errNet
+		}
+		running.Add(1)
+		defer running.Add(-1)
+		select {
+		case <-ctx.Done():
+			time.Sleep(20 * time.Millisecond)
+			return ctx.Err()
+		case <-time.After(10 * time.Second):
+			return errors.New("not told to stop")
+		}
+	}
+	home.beforePut = func(ctx context.Context, _ string) error { return wait(ctx) }
+	got, _, err := s.PutBlob(ctx, domain, bytes.NewReader(data))
+	require.ErrorIs(t, err, errNet)
+	assert.NotErrorIs(t, err, context.Canceled)
+	assert.Nil(t, got)
+	assert.Zero(t, running.Load())
+	assert.Empty(t, s.slots)
+
+	calls.Store(0)
+	far := New([]backend.Backend{waitingGet{home, wait}}, nil, testPol)
+	err = far.GetBlob(ctx, domain, ids, io.Discard)
+	require.ErrorIs(t, err, errNet)
+	assert.NotErrorIs(t, err, context.Canceled)
+	assert.Zero(t, running.Load())
+	assert.Empty(t, far.slots)
+}
+
+// waitingGet is a replica whose reads take as long as wait does.
+type waitingGet struct {
+	backend.Backend
+	wait func(context.Context) error
+}
+
+func (w waitingGet) Get(ctx context.Context, name string) ([]byte, error) {
+	if err := w.wait(ctx); err != nil {
+		return nil, err
+	}
+	return w.Backend.Get(ctx, name)
+}
+
+func TestBlobStopsWithTheContext(t *testing.T) {
+	s, home, _ := pair(t, -1)
+	data, ids := blob(t, 24<<20)
+	var running atomic.Int32
+	var cancel context.CancelFunc
+	wait := func(ctx context.Context) error {
+		if running.Add(1) == 4 {
+			cancel()
+		}
+		defer running.Add(-1)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Second):
+			return errors.New("not told to stop")
+		}
+	}
+	home.beforePut = func(ctx context.Context, _ string) error { return wait(ctx) }
+	var ending context.Context
+	ending, cancel = context.WithCancel(ctx)
+	defer cancel()
+	_, _, err := s.PutBlob(ending, domain, bytes.NewReader(data))
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, running.Load())
+	assert.Empty(t, s.slots)
+
+	far := New([]backend.Backend{waitingGet{home, wait}}, nil, testPol)
+	ending, cancel = context.WithCancel(ctx)
+	defer cancel()
+	require.ErrorIs(t, far.GetBlob(ending, domain, ids, io.Discard), context.Canceled)
+	assert.Zero(t, running.Load())
+	assert.Empty(t, far.slots)
+}
+
+// What was read ahead when the writing fails gives its slots back.
+func TestBlobGivesSlotsBackWhenWritingFails(t *testing.T) {
+	s, _, _ := pair(t, -1)
+	data, _ := blob(t, 12<<20)
+	ids, _, err := s.PutBlob(ctx, domain, bytes.NewReader(data))
+	require.NoError(t, err)
+	require.ErrorIs(t, s.GetBlob(ctx, domain, ids, failingWriter{}), errNet)
+	assert.Empty(t, s.slots)
+	_, _, err = s.PutBlob(ctx, domain, io.MultiReader(bytes.NewReader(data), iotest.ErrReader(errNet)))
+	require.ErrorIs(t, err, errNet)
+	assert.Empty(t, s.slots)
+}
+
 func TestCheckCounts(t *testing.T) {
 	s, home, cloud := pair(t, -1)
 	a, err := s.PutChunk(ctx, domain, []byte("chunk a"))
