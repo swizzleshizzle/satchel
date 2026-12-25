@@ -553,9 +553,11 @@ echo > ready
 	waitFile(t, filepath.Join(work, "ready"))
 
 	began := time.Now()
-	_, _, err := m.Stop(context.Background())
-	require.NoError(t, err)
+	stopped := stopAsync(m, context.Background())
+	// Timed to the signal's arrival: the save that follows would hide an early one.
+	waitFile(t, filepath.Join(work, "terms"))
 	assert.GreaterOrEqual(t, time.Since(began), m.grace, "the trainer was not given the grace")
+	require.NoError(t, (<-stopped).err)
 	assert.True(t, exists(filepath.Join(work, "saved")), "Stop returned before the save")
 	assert.Equal(t, "x\n", read(t, filepath.Join(work, "terms")), "one SIGTERM per Stop")
 }
