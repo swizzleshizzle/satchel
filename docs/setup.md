@@ -263,6 +263,10 @@ satchel up demo --take-over      # starts the last snapshot here
 
 **If satchel keeps saying that a machine may be billing** although you ended it in Vast's console, it can't check that, because the Vast key is missing or refused. The message names the note to delete.
 
+**If `satchel ls` warns of a device that satchel didn't start**, something in your Tailscale network carries satchel's tag without satchel knowing it. Harmless causes are a second satchel installation in the same network, a container you just removed, or a command that was killed. If none of these fits, remove the device in the Tailscale admin console and [replace your storage key](#after-a-rental).
+
+**If satchel says that an agent can't prove who it is**, it sends that machine nothing. A session that an older version of satchel started is refused too: remove its container, and `satchel up demo` makes it again from the last snapshot. Work since that snapshot is lost, so save it with the older version first.
+
 ## After a reboot
 
 A session does not start by itself:
@@ -280,3 +284,9 @@ Your Claude Code login is still there, also after a move home. Only a session th
 ## Back up the first copy
 
 Every session's container can read and write the whole folder `~/.satchel/replica`, not only its own part. A move home also brings the files and the job from the rented machine. A hostile rented host could therefore delete both copies of your data after that: the one in R2, whose key it had, and the one at home. If your work matters, back up `~/.satchel/replica` regularly to a place that containers can't reach, such as another computer or a disk you unplug.
+
+## Keep satchel's own folder
+
+`~/.satchel/agents` holds a secret for each session's current container or machine. With it, satchel tells the machine it started from any other. **If you lose that folder while a session is on a rented machine, satchel can't reach the session any more.** Then only `satchel destroy <id> --force` and `satchel up demo --take-over` are left, and the work since the last snapshot is lost. Sessions running at home aren't affected.
+
+Include all of `~/.satchel` in your backup, and keep that backup as private as the folder: it holds all your keys.

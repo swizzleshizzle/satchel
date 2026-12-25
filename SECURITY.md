@@ -9,6 +9,7 @@ Say what an attacker could do, how to reproduce it, and which commit you used. L
 ## What satchel protects
 
 - **Stored data** is encrypted on your machine or in the session before it is uploaded. Without the keys, the storage provider can't read your files, change them unnoticed, or pass one object off as another.
+- **Your keys go only to the machine that satchel started.** Agents are reached through Tailscale only. Each one gets its own secret when it starts, and has to prove that it knows it before satchel sends it keys, files or orders.
 - **Your root key** never leaves the home machine. A rented machine gets the keys of its own session only.
 
 ## What it doesn't protect
@@ -18,6 +19,7 @@ Say what an attacker could do, how to reproduce it, and which commit you used. L
 - Its owner can read everything in the session while it runs there, including Claude Code's login and your other secret files. "In memory only" keeps those off its disk, not away from its owner. Sign out of those logins, or replace them, after you rent from someone you don't trust.
 - It gets your storage key, and can copy it. With it, a past host can read, overwrite and delete everything in the bucket until you replace the key. What it can decrypt is its own session only.
 - It gets the session's keys, which never change. A past host that also still has a working storage key can read later snapshots of that session and add forged ones. Starting such a snapshot with `satchel up` runs its files and its job on your home machine, in the session's container.
+- It can read the secret with which its agent proves itself, like any program that runs as root in a session's container. That secret is no use for another machine or a later start.
 - It can imitate that session's SSH host key, which comes from the same keys.
 - **After every rental, [replace the storage key](docs/setup.md#after-a-rental).** Use a bucket that holds nothing but satchel's data.
 
