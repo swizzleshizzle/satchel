@@ -30,7 +30,13 @@ type Facts struct {
 	CPUFlags   []string
 }
 
-const torchProbe = "import torch; print(torch.version.cuda); print(torch.cuda.get_arch_list())"
+// torchProbe prints two lines: torch.version.cuda ("None" without CUDA), then
+// the architectures separated by spaces (empty without CUDA).
+//
+// The private call is preferred because torch.cuda.get_arch_list returns
+// nothing whenever PyTorch cannot reach a GPU.
+const torchProbe = `import torch; v = torch.version.cuda; f = getattr(torch._C, "_cuda_getArchFlags", None); ` +
+	`print(v); print("" if v is None else (f() or "") if f else " ".join(torch.cuda.get_arch_list()))`
 
 // The extensions compiled training code commonly depends on.
 var cpuFeatures = []string{"sse4_2", "avx", "f16c", "fma", "avx2", "bmi2", "avx512f"}
@@ -39,7 +45,6 @@ var (
 	// Matched by label, not column: nvidia-smi's header layout varies between versions.
 	driverCUDAPattern = regexp.MustCompile(`CUDA Version:\s*(\d+\.\d+)`)
 	imageCUDAPattern  = regexp.MustCompile(`^\d+\.\d+`)
-	archPattern       = regexp.MustCompile(`sm_\w+`)
 )
 
 // Collect gathers the facts of the machine that run executes commands on.
@@ -69,6 +74,9 @@ func Collect(ctx context.Context, run func(ctx context.Context, args ...string) 
 	case ctx.Err() != nil:
 		// A cancelled probe says nothing about whether torch is installed.
 		return Facts{}, fmt.Errorf("probe PyTorch: %w", ctx.Err())
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		// Likewise when run gave up under a context of its own.
+		return Facts{}, fmt.Errorf("probe PyTorch: %w", err)
 	case err == nil:
 		if f.ImageCUDA, f.TorchArchs, err = parseTorch(string(out)); err != nil {
 			return Facts{}, fmt.Errorf("read PyTorch probe: %w", err)
@@ -127,10 +135,11 @@ func driverCUDA(out string) (float64, error) {
 	return strconv.ParseFloat(m[1], 64)
 }
 
-// parseTorch reads the last two lines of the probe, so that anything printed
-// while importing torch is skipped.
+// parseTorch reads the last two lines of torchProbe's output, so that anything
+// printed while importing torch is skipped.
 func parseTorch(out string) (float64, []string, error) {
-	lines := strings.Split(strings.TrimSpace(out), "\n")
+	// Only the final newline is trimmed: the architecture line may be empty.
+	lines := strings.Split(strings.TrimSuffix(strings.ReplaceAll(out, "\r\n", "\n"), "\n"), "\n")
 	if len(lines) < 2 {
 		return 0, nil, fmt.Errorf("unexpected output %q", out)
 	}
@@ -142,7 +151,12 @@ func parseTorch(out string) (float64, []string, error) {
 	if err != nil {
 		return 0, nil, fmt.Errorf("unexpected CUDA version %q", version)
 	}
-	return cuda, archPattern.FindAllString(lines[len(lines)-1], -1), nil
+	archs := strings.Fields(lines[len(lines)-1])
+	if len(archs) == 0 {
+		// Skipping the GPU check could rent a GPU the session cannot use.
+		return 0, nil, fmt.Errorf("PyTorch built for CUDA %s reports no GPU architectures", version)
+	}
+	return cuda, archs, nil
 }
 
 func cpuFlags(cpuinfo io.Reader) ([]string, error) {

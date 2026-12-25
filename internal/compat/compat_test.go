@@ -3,6 +3,7 @@ package compat
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -16,7 +17,7 @@ var testArchs = []string{"sm_50", "sm_60", "sm_70", "sm_75", "sm_80", "sm_86", "
 
 const (
 	testGPU    = "NVIDIA GeForce GTX 1080, 6.1\n"
-	testPython = "12.4\n['sm_50', 'sm_60', 'sm_70', 'sm_75', 'sm_80', 'sm_86', 'sm_90']\n"
+	testPython = "12.4\nsm_50 sm_60 sm_70 sm_75 sm_80 sm_86 sm_90\n"
 	testCPU    = "processor\t: 0\nflags\t\t: fpu sse4_2 avx avx2\nvmx flags\t: vnmi\n\nprocessor\t: 1\nflags\t\t: fpu sse4_2 avx avx2\n"
 )
 
@@ -39,7 +40,8 @@ func (h *fakeHost) run(_ context.Context, args ...string) ([]byte, error) {
 	case strings.Join(args, " ") == "nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader":
 		return []byte(h.query), h.queryErr
 	case len(args) == 3 && args[0] == "python" && args[1] == "-c" &&
-		strings.Contains(args[2], "torch.version.cuda") && strings.Contains(args[2], "torch.cuda.get_arch_list()"):
+		strings.Contains(args[2], "torch.version.cuda") &&
+		strings.Contains(args[2], "_cuda_getArchFlags") && strings.Contains(args[2], "torch.cuda.get_arch_list()"):
 		return []byte(h.python), h.pythonErr
 	}
 	return nil, errors.New("unexpected command: " + strings.Join(args, " "))
@@ -101,11 +103,32 @@ func TestCollectWithoutTorch(t *testing.T) {
 
 func TestCollectTorchWithoutCUDA(t *testing.T) {
 	h := newFakeHost(t)
-	h.python = "None\n[]\n"
-	got, err := h.collect(context.Background())
-	require.NoError(t, err)
-	assert.Empty(t, got.TorchArchs)
-	assert.Zero(t, got.ImageCUDA)
+	// The architecture line is empty, which must not be read as a missing line.
+	for _, out := range []string{"None\n\n", "None\r\n\r\n", "a warning\nNone\n\n"} {
+		h.python = out
+		got, err := h.collect(context.Background())
+		require.NoError(t, err, "%q", out)
+		assert.Empty(t, got.TorchArchs)
+		assert.Zero(t, got.ImageCUDA)
+	}
+}
+
+func TestCollectCUDABuildWithoutArchs(t *testing.T) {
+	h := newFakeHost(t)
+	h.python = "12.4\n\n"
+	_, err := h.collect(context.Background())
+	assert.ErrorContains(t, err, "12.4")
+	assert.ErrorContains(t, err, "no GPU architectures")
+}
+
+func TestCollectPythonContextErrors(t *testing.T) {
+	// run may bound a command with its own context, leaving Collect's ctx alive.
+	for _, cause := range []error{context.DeadlineExceeded, context.Canceled} {
+		h := newFakeHost(t)
+		h.pythonErr = fmt.Errorf("run python: %w", cause)
+		_, err := h.collect(context.Background())
+		assert.ErrorIs(t, err, cause)
+	}
 }
 
 func TestCollectErrors(t *testing.T) {
