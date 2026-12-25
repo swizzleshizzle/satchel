@@ -42,6 +42,7 @@ func TestCommandsWarnOfAPlainEndpoint(t *testing.T) {
 	for _, args := range [][]string{
 		{"ls"}, {"check", "demo"}, {"debug", "index", "demo"}, {"destroy", "5"},
 		{"new", "Bad"}, {"run", "Bad", "--", "x"}, {"stop", "Bad"}, {"snapshot", "Bad"}, {"up", "Bad"},
+		{"move", "Bad", "--to", "vast"}, {"move", "Bad", "--to", "local"},
 	} {
 		out, errOut := run("http://storage.example.com", args...)
 		assert.Equal(t, 1, strings.Count(errOut, warning), "%q: %s", args, errOut)
