@@ -394,8 +394,9 @@ func differences(t tree, root string, base envdiff.BaseIndex, ex envdiff.Exclude
 		if err != nil {
 			return nil, credentials{}, fmt.Errorf("%s: %w", c.Path, gone(err))
 		}
-		// A hard link to a credential, or what was one before it was moved.
-		if e.Mode.IsRegular() && (secrets.files[file] || seen[version{file, e.MTime, e.Size}]) {
+		// A hard link to a credential, or what was one before it was moved. The
+		// inode alone does not say so: a new work file may have been given it.
+		if e.Mode.IsRegular() && seen[version{file, e.MTime, e.Size}] {
 			continue
 		}
 		entries = append(entries, e)

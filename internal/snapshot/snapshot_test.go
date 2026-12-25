@@ -1183,6 +1183,28 @@ func TestTypeChangeAfterDiff(t *testing.T) {
 	assert.Equal(t, map[string]string{"/work/out/inner": "inside"}, contents(t, st, idx))
 }
 
+// A login that is refreshed frees its inode, which a new work file may get. Here
+// the file itself is moved and written anew, which comes to the same.
+func TestWorkInTheInodeOfAnOldCredential(t *testing.T) {
+	st, _ := newStore(t)
+	root := newRoot(t)
+	base := scan(t, root)
+	put(t, root, "root/.netrc", "hush")
+	put(t, root, "work/out", "old")
+	var once sync.Once
+	afterDiff = func() {
+		once.Do(func() {
+			require.NoError(t, os.Rename(filepath.Join(root, "root/.netrc"), filepath.Join(root, "work/out")))
+			put(t, root, "work/out", "new work")
+			put(t, root, "root/.netrc", "refreshed")
+		})
+	}
+	t.Cleanup(func() { afterDiff = nil })
+
+	idx := capture(t, st, root, base)
+	assert.Equal(t, map[string]string{"/work/out": "new work"}, contents(t, st, idx))
+}
+
 func TestCaptureStopsAtTheSizeAtOpening(t *testing.T) {
 	st, r := newStore(t)
 	root := newRoot(t)
