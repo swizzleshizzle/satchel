@@ -18,6 +18,7 @@ import (
 
 	"satchel/internal/agent"
 	"satchel/internal/backend"
+	"satchel/internal/compat"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
 	"satchel/internal/job"
@@ -81,7 +82,7 @@ func newRig(t *testing.T) *rig {
 	st := store.New([]backend.Backend{unlistable{backend.NewLocal("local", replica), &r.listErr}},
 		nil, chunker.Pol(c.ChunkerPol))
 	r.h = home{
-		config: c, store: st, containers: r, bin: bin,
+		config: c, store: st, containers: r, bin: bin, dir: t.TempDir(),
 		domain: func(name string) (crypt.Domain, error) {
 			return crypt.SessionDomain(crypt.Key{1}, name), session.ValidName(name)
 		},
@@ -165,6 +166,11 @@ func (r *rig) StartJob(_ context.Context, s job.Spec) error {
 	return r.event("startJob")
 }
 func (r *rig) ResumeJob(context.Context) error { return r.event("resumeJob") }
+func (r *rig) Facts(context.Context) (compat.Facts, error) {
+	return compat.Facts{CPUFlags: []string{"avx"}}, r.event("facts")
+}
+func (r *rig) PushSecrets(context.Context, []agent.SecretFile) error { return r.event("pushSecrets") }
+func (r *rig) Promote(context.Context, string) error                 { return r.event("promote") }
 func (r *rig) StopJob(context.Context) (bool, error) {
 	return r.status.Job.State == "running", r.event("stopJob")
 }
@@ -576,7 +582,7 @@ func TestCommandsAreRegistered(t *testing.T) {
 	for _, c := range NewRootCmd().Commands() {
 		names = append(names, c.Name())
 	}
-	assert.Subset(t, names, []string{"new", "run", "stop", "snapshot", "up"})
+	assert.Subset(t, names, []string{"new", "run", "stop", "snapshot", "up", "move", "destroy"})
 }
 
 // Run fails while a container that this run did not make has the name.

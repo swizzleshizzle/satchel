@@ -44,6 +44,11 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 	if err != nil {
 		return err
 	}
+	unlock, err := h.lock(name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	leased := true
 	switch l, err := session.GetLease(ctx, h.store, d, name); {
 	case errors.Is(err, backend.ErrNotFound):
@@ -117,7 +122,7 @@ func (h home) upFresh(ctx context.Context, name, image string, d crypt.Domain, t
 	if err := takeLease(); err != nil {
 		return err
 	}
-	err = h.create(ctx, name, m.BaseImage, mounts, func() error {
+	err = h.create(ctx, name, containerName(name), m.BaseImage, mounts, func() error {
 		a := agents(containerName(name))
 		fmt.Fprintln(h.out, "Waiting for the agent...")
 		if _, err := h.waitAgent(ctx, containerName(name), a, "idle", idleWait); err != nil {

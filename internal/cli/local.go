@@ -17,10 +17,13 @@ import (
 	"github.com/spf13/cobra"
 
 	"satchel/internal/agent"
+	"satchel/internal/backend"
+	"satchel/internal/compat"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
 	"satchel/internal/job"
 	"satchel/internal/mesh"
+	"satchel/internal/move"
 	"satchel/internal/runtime"
 	"satchel/internal/store"
 )
@@ -57,11 +60,17 @@ type sessionAgent interface {
 	ResumeJob(ctx context.Context) error
 	Status(ctx context.Context) (agent.Status, error)
 	StopJob(ctx context.Context) (wasRunning bool, err error)
+	Facts(ctx context.Context) (compat.Facts, error)
+	PushSecrets(ctx context.Context, files []agent.SecretFile) error
+	Promote(ctx context.Context, hostname string) error
 }
 
 // home is this machine as the commands use it.
 type home struct {
 	config     config.Config
+	dir        string // satchel's own folder: locks, logs and kept secrets
+	backends   []backend.Backend
+	tailnet    move.Mesh
 	store      *store.Store
 	domain     func(name string) (crypt.Domain, error)
 	containers containers
@@ -93,6 +102,9 @@ func loadHome(cmd *cobra.Command) (home, error) {
 	api := mesh.NewAPI(cmd.Context(), e.config.Tailscale)
 	return home{
 		config:     e.config,
+		dir:        config.Dir(),
+		backends:   e.replicas,
+		tailnet:    api,
 		store:      e.store,
 		domain:     e.domain,
 		containers: runtime.NewDocker(runtime.Exec(e.config.DockerBin, e.config.DockerHost)),
@@ -208,9 +220,10 @@ func (h home) settings(name string, d crypt.Domain, image string, newSession boo
 }
 
 // create runs a container for a session that has none, has setUp make it ready,
-// and removes it again if either fails. The session must be known to be leased
-// to this machine: the device under its name is deleted.
-func (h home) create(ctx context.Context, name, image string, mounts []runtime.Mount, setUp func() error) error {
+// and removes it again if either fails. The device called hostname is deleted,
+// so the session must be known to be leased to this machine, unless hostname is
+// one that only a move uses.
+func (h home) create(ctx context.Context, name, hostname, image string, mounts []runtime.Mount, setUp func() error) error {
 	container := containerName(name)
 	// The last look was before the image check and joining the tailnet. Another
 	// command may have started one since, whose node must not be deleted.
@@ -220,7 +233,7 @@ func (h home) create(ctx context.Context, name, image string, mounts []runtime.M
 	case state != (runtime.State{}):
 		return fmt.Errorf("the container %s has appeared meanwhile (%s), so nothing is done to it", container, state.Status)
 	}
-	if err := h.forget(ctx, container); err != nil {
+	if err := h.forget(ctx, hostname); err != nil {
 		return err
 	}
 	key, err := h.mint(ctx)
@@ -234,7 +247,7 @@ func (h home) create(ctx context.Context, name, image string, mounts []runtime.M
 	run := hex.EncodeToString(id[:])
 	fmt.Fprintln(h.out, "Starting the container...")
 	err = h.containers.Run(ctx, runtime.ContainerSpec{
-		Name: container, Hostname: container, Image: image,
+		Name: container, Hostname: hostname, Image: image,
 		Env:     map[string]string{"SATCHEL_SESSION": name, "TS_AUTHKEY": key},
 		BinPath: h.bin, Mounts: mounts, GPUs: true,
 		MemoryGB: h.config.MemoryGB, ShmGB: h.config.ShmGB, RunID: run,
@@ -243,14 +256,14 @@ func (h home) create(ctx context.Context, name, image string, mounts []runtime.M
 		err = setUp()
 	}
 	if err != nil {
-		return h.removeCreated(ctx, container, run, err)
+		return h.removeCreated(ctx, container, hostname, run, err)
 	}
 	return nil
 }
 
 // removeCreated removes the container that the run labelled run made, if it made
 // one, and says how that went. One of the same name that it did not make stays.
-func (h home) removeCreated(ctx context.Context, container, run string, cause error) error {
+func (h home) removeCreated(ctx context.Context, container, hostname, run string, cause error) error {
 	// cause may be that ctx has ended.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupWait)
 	defer cancel()
@@ -268,7 +281,7 @@ func (h home) removeCreated(ctx context.Context, container, run string, cause er
 			container, byHand, err))
 	}
 	cause = fmt.Errorf("%w (the container %s that was started has been removed)", cause, container)
-	if err := h.forget(ctx, container); err != nil {
+	if err := h.forget(ctx, hostname); err != nil {
 		return errors.Join(cause, err)
 	}
 	return cause

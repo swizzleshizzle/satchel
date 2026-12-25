@@ -278,3 +278,12 @@ func MissingCPU(from, to Facts) []string {
 	}
 	return missing
 }
+
+// CPUFacts reads only the CPU's features, of the machine whose cpuinfo it is.
+func CPUFacts(cpuinfo io.Reader) (Facts, error) {
+	flags, err := cpuFlags(cpuinfo)
+	if err != nil {
+		return Facts{}, fmt.Errorf("read CPU flags: %w", err)
+	}
+	return Facts{CPUFlags: flags}, nil
+}

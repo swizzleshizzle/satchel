@@ -32,6 +32,11 @@ func runNew(ctx context.Context, h home, name, image string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := h.lock(name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if image == "" {
 		image = h.config.BaseImage
 	}
@@ -85,7 +90,7 @@ func runNew(ctx context.Context, h home, name, image string) error {
 	if err := session.SetLease(ctx, h.store, d, session.Lease{Session: name, Holder: "local"}, expect); err != nil {
 		return err
 	}
-	err = h.create(ctx, name, image, mounts, func() error {
+	err = h.create(ctx, name, containerName(name), image, mounts, func() error {
 		a := agents(containerName(name))
 		fmt.Fprintln(h.out, "Waiting for the agent...")
 		if _, err := h.waitAgent(ctx, containerName(name), a, "idle", idleWait); err != nil {

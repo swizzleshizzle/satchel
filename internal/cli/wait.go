@@ -29,7 +29,9 @@ func gone(status string) bool {
 
 // waitAgent is WaitState for an agent here: it gives up as soon as the container
 // has stopped.
-func (h home) waitAgent(ctx context.Context, container string, a sessionAgent, want string, timeout time.Duration) (agent.Status, error) {
+func (h home) waitAgent(ctx context.Context, container string, a interface {
+	WaitState(ctx context.Context, want string, timeout time.Duration) (agent.Status, error)
+}, want string, timeout time.Duration) (agent.Status, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	exited := errors.New("exited")

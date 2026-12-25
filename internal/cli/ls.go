@@ -12,6 +12,8 @@ import (
 
 	"satchel/internal/backend"
 	"satchel/internal/crypt"
+	"satchel/internal/move"
+	"satchel/internal/provider/vast"
 	"satchel/internal/session"
 	"satchel/internal/snapshot"
 	"satchel/internal/store"
@@ -28,6 +30,11 @@ func newListCmd() *cobra.Command {
 			e, err := loadEnv()
 			if err == nil {
 				err = runList(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), e.store, e.domain, time.Now())
+				// Without a key nothing can have been rented.
+				if e.config.Vast.APIKey != "" {
+					warnStrays(cmd.Context(), cmd.ErrOrStderr(), move.Stored{Store: e.store, Domain: e.domain},
+						vast.New(e.config.Vast, nil))
+				}
 			}
 			if err != nil {
 				return fmt.Errorf("ls: %w", err)
