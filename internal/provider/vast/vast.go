@@ -30,6 +30,8 @@ var (
 	ErrCreateUnclear = errors.New("vast: a machine may or may not have been rented")
 	// ErrNoInstance means the instance no longer exists.
 	ErrNoInstance = errors.New("vast: no such instance")
+	// ErrAuth means Vast did not accept the API key.
+	ErrAuth = errors.New("vast: the API key was not accepted")
 )
 
 const (
@@ -43,6 +45,8 @@ const (
 	labelPrefix     = "satchel-"
 	maxBody         = 8 << 20
 	maxMessage      = 200
+	// At 25 instances a page, far more than an account here would hold.
+	maxPages = 100
 
 	envBinURL  = "SATCHEL_BIN_URL"
 	envAuthKey = "TS_AUTHKEY"
@@ -72,6 +76,9 @@ type Offer struct {
 	Datacenter bool
 	CUDAMax    float64
 	ComputeCap int
+	// DownPerGB and UpPerGB are dollars per GB moved, -1 if unknown. They are not
+	// part of DPH.
+	DownPerGB, UpPerGB float64
 }
 
 // CreateRequest describes the instance to rent.
@@ -195,29 +202,50 @@ func (c *Client) read(ctx context.Context, method, path string, body []byte) (in
 	}
 }
 
-// statusError describes a refused request, with Vast's own message unless that
-// repeats the API key or one of the other secrets.
-func (c *Client) statusError(status int, data []byte, secrets ...string) error {
-	var answer struct {
-		Msg   string `json:"msg"`
-		Error string `json:"error"`
-	}
+// refusal is what Vast says about a request it did not carry out.
+type refusal struct {
+	Msg   string `json:"msg"`
+	Error string `json:"error"`
+}
+
+func parseRefusal(data []byte) refusal {
+	var r refusal
 	// An answer that is not this JSON simply has no message to show.
-	_ = json.Unmarshal(data, &answer)
+	_ = json.Unmarshal(data, &r)
+	return r
+}
+
+// authRefused reports that Vast did not accept the key. The status does not say:
+// a revoked key gets a 404 everywhere.
+func authRefused(data []byte) bool { return parseRefusal(data).Error == "auth_error" }
+
+// statusError describes a refused request, with Vast's own message unless that
+// repeats the API key or one of the other secrets. It matches ErrAuth if the key
+// was not accepted.
+func (c *Client) statusError(status int, data []byte, secrets ...string) error {
+	answer := parseRefusal(data)
 	msg := cmp.Or(answer.Msg, answer.Error)
+	// A shortened or re-encoded secret would not match as a whole.
+	if lower := strings.ToLower(msg); strings.Contains(lower, "x-amz-") || strings.Contains(lower, "tskey-") {
+		msg = ""
+	}
 	// Checked before shortening, which could leave half a secret behind.
 	for _, s := range append(secrets, c.key) {
 		if s != "" && (strings.Contains(msg, s) || bytes.Contains(data, []byte(s))) {
 			msg = ""
 		}
 	}
-	if msg == "" {
-		return fmt.Errorf("status %d", status)
-	}
 	if r := []rune(msg); len(r) > maxMessage {
 		msg = string(r[:maxMessage]) + "..."
 	}
-	return fmt.Errorf("status %d: %q", status, msg)
+	err := fmt.Errorf("status %d", status)
+	if msg != "" {
+		err = fmt.Errorf("status %d: %q", status, msg)
+	}
+	if authRefused(data) {
+		err = fmt.Errorf("%w: %w", ErrAuth, err)
+	}
+	return err
 }
 
 type filter map[string]any
@@ -230,6 +258,8 @@ func (c *Client) Search(ctx context.Context, q Query) ([]Offer, error) {
 	q.NumGPUs = cmp.Or(q.NumGPUs, 1)
 	q.GPUName = strings.ReplaceAll(q.GPUName, "_", " ")
 
+	// type is the one filter match cannot check again: no field of an offer
+	// reflects it.
 	query := map[string]any{
 		"datacenter":        filter{"eq": true},
 		"verified":          filter{"eq": true},
@@ -302,21 +332,32 @@ type wireOffer struct {
 	CUDAMax      *float64 `json:"cuda_max_good"`
 	ComputeCap   *int     `json:"compute_cap"`
 	Rentable     *bool    `json:"rentable"`
+	InetDown     *float64 `json:"inet_down"` // Mbps
+	DiskSpace    *float64 `json:"disk_space"`
+	DownCost     *float64 `json:"inet_down_cost"`
+	UpCost       *float64 `json:"inet_up_cost"`
 }
 
 // match applies every filter again, so that a filter Vast renames or ignores
-// cannot rent a machine that is unsuitable or too expensive. inet_down is the
-// exception: only Vast checks it.
+// cannot rent a machine that is unsuitable or too expensive.
 func (w wireOffer) match(q Query) (Offer, bool) {
 	// Without a price an offer would look free.
-	if w.ID == nil || *w.ID <= 0 || w.DPH == nil ||
+	if w.ID == nil || *w.ID <= 0 || w.DPH == nil || *w.DPH <= 0 ||
+		w.InetDown == nil || *w.InetDown < minInetDownMbps ||
+		w.DiskSpace == nil || *w.DiskSpace < float64(q.DiskGB) ||
 		w.HostingType == nil || *w.HostingType != hostingDatacenter ||
 		w.Verification == nil || *w.Verification != verified ||
 		w.Rentable == nil || !*w.Rentable ||
 		w.NumGPUs == nil || *w.NumGPUs != q.NumGPUs {
 		return Offer{}, false
 	}
-	o := Offer{ID: *w.ID, NumGPUs: *w.NumGPUs, DPH: *w.DPH, Datacenter: true}
+	o := Offer{ID: *w.ID, NumGPUs: *w.NumGPUs, DPH: *w.DPH, Datacenter: true, DownPerGB: -1, UpPerGB: -1}
+	if w.DownCost != nil {
+		o.DownPerGB = *w.DownCost
+	}
+	if w.UpCost != nil {
+		o.UpPerGB = *w.UpCost
+	}
 	if w.GPUName != nil {
 		o.GPUName = *w.GPUName
 	}
@@ -380,8 +421,11 @@ func (c *Client) Create(ctx context.Context, offerID int64, r CreateRequest) (in
 	req.GetBody = nil
 
 	status, data, err := c.send(req)
+	// Any other 404 says nothing about the offer: a revoked key gets one too.
+	noSuchAsk := status == http.StatusNotFound && !authRefused(data) &&
+		strings.Contains(parseRefusal(data).Msg, "no_such_ask")
 	switch {
-	case status == http.StatusNotFound || status == http.StatusGone:
+	case status == http.StatusGone || noSuchAsk:
 		return fail(ErrOfferGone)
 	case status >= 400 && status < 500 && status != http.StatusRequestTimeout:
 		return fail(c.statusError(status, data, r.Env[envAuthKey], r.Env[envBinURL]))
@@ -415,13 +459,10 @@ func (c *Client) Get(ctx context.Context, id int64) (Instance, error) {
 		return Instance{}, fmt.Errorf("get instance %d: %w", id, err)
 	}
 	status, data, err := c.read(ctx, http.MethodGet, instancePath(id), nil)
-	if status == http.StatusNotFound {
-		return fail(ErrNoInstance)
-	}
 	if err != nil {
 		return fail(err)
 	}
-	if status != http.StatusOK {
+	if status != http.StatusOK || authRefused(data) {
 		return fail(c.statusError(status, data))
 	}
 	// Raw, to tell an explicit null (gone) from an answer without the field.
@@ -450,12 +491,12 @@ func (c *Client) List(ctx context.Context) ([]Instance, error) {
 	var all []Instance
 	path := "/api/v1/instances/"
 	seen := map[string]bool{}
-	for {
+	for pages := 1; ; pages++ {
 		status, data, err := c.read(ctx, http.MethodGet, path, nil)
 		if err != nil {
 			return nil, fmt.Errorf("list instances: %w", err)
 		}
-		if status != http.StatusOK {
+		if status != http.StatusOK || authRefused(data) {
 			return nil, fmt.Errorf("list instances: %w", c.statusError(status, data))
 		}
 		var page struct {
@@ -480,34 +521,52 @@ func (c *Client) List(ctx context.Context) ([]Instance, error) {
 		if seen[token] {
 			return nil, errors.New("list instances: the same next_token came back twice")
 		}
+		if pages == maxPages {
+			return nil, fmt.Errorf("list instances: more than %d pages", maxPages)
+		}
 		seen[token] = true
 		path = "/api/v1/instances/?" + url.Values{"after_token": {token}}.Encode()
 	}
 }
 
-// Destroy ends an instance and its billing. One that is already gone is not an
-// error. It tries once; retrying is up to the caller.
+// Destroy ends an instance and its billing. It returns nil only once Get has
+// confirmed that the instance is gone, because until then it may still bill; one
+// that was already gone is not an error. It deletes once; retrying is up to the
+// caller.
 func (c *Client) Destroy(ctx context.Context, id int64) error {
-	req, err := c.request(ctx, http.MethodDelete, instancePath(id), nil)
-	if err != nil {
+	fail := func(err error) error {
 		return fmt.Errorf("destroy instance %d: %w", id, err)
 	}
-	status, data, err := c.send(req)
-	if status == http.StatusNotFound {
-		return nil
+	req, err := c.request(ctx, http.MethodDelete, instancePath(id), nil)
+	if err != nil {
+		return fail(err)
 	}
+	status, data, err := c.send(req)
 	if err == nil {
 		var answer struct {
 			Success bool `json:"success"`
 		}
-		if status == http.StatusOK && json.Unmarshal(data, &answer) == nil && answer.Success {
-			return nil
+		if status != http.StatusOK || json.Unmarshal(data, &answer) != nil || !answer.Success || authRefused(data) {
+			err = c.statusError(status, data)
 		}
-		err = c.statusError(status, data)
 	}
-	// How Vast refuses to delete a gone instance is not documented, so ask.
-	if _, getErr := c.Get(ctx, id); errors.Is(getErr, ErrNoInstance) {
+	// A key that may not delete the instance may not see it either, and Get
+	// would then call it gone.
+	if status == http.StatusUnauthorized || status == http.StatusForbidden || authRefused(data) {
+		return fail(err)
+	}
+
+	_, getErr := c.Get(ctx, id)
+	switch {
+	case errors.Is(getErr, ErrNoInstance):
 		return nil
+	case getErr == nil:
+		getErr = errors.New("the instance still exists")
+	default:
+		getErr = fmt.Errorf("could not confirm that it is gone: %w", getErr)
 	}
-	return fmt.Errorf("destroy instance %d: %w", id, err)
+	if err != nil {
+		return fail(fmt.Errorf("%w; %w", err, getErr))
+	}
+	return fail(getErr)
 }

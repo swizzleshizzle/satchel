@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -98,7 +99,8 @@ func offer() map[string]any {
 	return map[string]any{
 		"id": 1, "gpu_name": "RTX 4090", "num_gpus": 1, "dph_total": 0.5,
 		"hosting_type": 1, "verification": "verified", "cuda_max_good": 12.6,
-		"compute_cap": 890, "rentable": true,
+		"compute_cap": 890, "rentable": true, "inet_down": 900.0, "disk_space": 100.0,
+		"inet_down_cost": 0.01, "inet_up_cost": 0.02,
 	}
 }
 
@@ -155,7 +157,7 @@ func TestSearchAppliesEveryFilterItself(t *testing.T) {
 	change := map[string]any{
 		"id": 0, "gpu_name": "RTX 3090", "num_gpus": 2, "dph_total": 0.61,
 		"hosting_type": 0, "verification": "unverified", "cuda_max_good": 12.1,
-		"compute_cap": 1000, "rentable": false,
+		"compute_cap": 1000, "rentable": false, "inet_down": 199.9, "disk_space": 29.9,
 	}
 	bad := []map[string]any{}
 	for field, value := range change {
@@ -167,13 +169,15 @@ func TestSearchAppliesEveryFilterItself(t *testing.T) {
 	}
 	low := offer()
 	low["compute_cap"] = 499
+	free, negative := offer(), offer()
+	free["dph_total"], negative["dph_total"] = 0, -1
 	good := offer()
 	good["id"] = 7
-	c, _ := reply(t, 200, offersJSON(t, append(bad, low, good)...))
+	c, _ := reply(t, 200, offersJSON(t, append(bad, low, free, negative, good)...))
 
 	got, err := c.Search(context.Background(), fullQuery())
 	require.NoError(t, err)
-	assert.Equal(t, []Offer{{ID: 7, GPUName: "RTX 4090", NumGPUs: 1, DPH: 0.5, Datacenter: true, CUDAMax: 12.6, ComputeCap: 890}}, got)
+	assert.Equal(t, []Offer{{ID: 7, GPUName: "RTX 4090", NumGPUs: 1, DPH: 0.5, Datacenter: true, CUDAMax: 12.6, ComputeCap: 890, DownPerGB: 0.01, UpPerGB: 0.02}}, got)
 }
 
 func TestSearchSortsByPrice(t *testing.T) {
@@ -185,6 +189,20 @@ func TestSearchSortsByPrice(t *testing.T) {
 	got, err := c.Search(context.Background(), fullQuery())
 	require.NoError(t, err)
 	assert.Equal(t, []int64{2, 1}, ids(got))
+}
+
+// The transfer prices are not filtered on, so an offer without them stays.
+func TestSearchUnknownTransferPrices(t *testing.T) {
+	o := offer()
+	delete(o, "inet_down_cost")
+	o["inet_up_cost"] = nil
+	c, _ := reply(t, 200, offersJSON(t, o))
+
+	got, err := c.Search(context.Background(), fullQuery())
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, -1.0, got[0].DownPerGB)
+	assert.Equal(t, -1.0, got[0].UpPerGB)
 }
 
 func TestSearchGPUNameUsesSpaces(t *testing.T) {
@@ -227,7 +245,7 @@ func TestSearchParsesRecordedResponse(t *testing.T) {
 	got, err := c.Search(context.Background(), Query{GPUName: "RTX_3090", DiskGB: 30})
 	require.NoError(t, err)
 	require.Equal(t, []int64{1004, 1005, 1006}, ids(got))
-	assert.Equal(t, Offer{ID: 1004, GPUName: "RTX 3090", NumGPUs: 1, DPH: 0.2710370370370371, Datacenter: true, CUDAMax: 13.3, ComputeCap: 860}, got[0])
+	assert.Equal(t, Offer{ID: 1004, GPUName: "RTX 3090", NumGPUs: 1, DPH: 0.28122222222222226, Datacenter: true, CUDAMax: 13.3, ComputeCap: 860, DownPerGB: 0.01171875, UpPerGB: 0.01171875}, got[0])
 }
 
 func TestSearchRejectsAnswerWithoutOffers(t *testing.T) {
@@ -283,7 +301,14 @@ func TestRetryWaitIsCancellable(t *testing.T) {
 }
 
 func TestBearerAuth(t *testing.T) {
-	c, f := reply(t, 200, `{"success": true, "new_contract": 5, "offers": [], "instances": {"id": 5}}`)
+	c, f := serve(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+		// The fourth request is the delete; the one after it confirms it.
+		if n == 5 {
+			_, _ = io.WriteString(w, `{"instances": null}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"success": true, "new_contract": 5, "offers": [], "instances": {"id": 5}}`)
+	})
 	ctx := context.Background()
 
 	_, err := c.Search(ctx, Query{DiskGB: 1})
@@ -297,7 +322,7 @@ func TestBearerAuth(t *testing.T) {
 	require.Error(t, err)
 
 	reqs := f.requests()
-	require.Len(t, reqs, 5)
+	require.Len(t, reqs, 6)
 	for _, r := range reqs {
 		assert.Equal(t, "Bearer "+testKey, r.auth, r.path)
 	}
@@ -356,9 +381,15 @@ func TestCreateUnclear(t *testing.T) {
 		status        int
 		body          string
 		gone, unclear bool
+		auth          bool
 	}{
-		{status: 404, gone: true},
 		{status: 410, gone: true},
+		{status: 404, body: `{"success": false, "msg": "error 404: no_such_ask"}`, gone: true},
+		{status: 404, body: revoked, auth: true},
+		{status: 404, body: `{"success": false, "error": "auth_error", "msg": "no_such_ask"}`, auth: true},
+		{status: 403, body: noLogin, auth: true},
+		{status: 404},
+		{status: 404, body: `{"success": false, "msg": "not found"}`},
 		{status: 400, body: `{"success": false, "msg": "no credit"}`},
 		{status: 401},
 		{status: 429},
@@ -382,6 +413,7 @@ func TestCreateUnclear(t *testing.T) {
 		id, err := c.Create(context.Background(), 1, createRequest())
 		require.Error(t, err, "%d %s", tc.status, tc.body)
 		assert.Zero(t, id)
+		assert.Equal(t, tc.auth, errors.Is(err, ErrAuth), "auth: %d %s: %v", tc.status, tc.body, err)
 		assert.Equal(t, tc.gone, errors.Is(err, ErrOfferGone), "gone: %d %s: %v", tc.status, tc.body, err)
 		assert.Equal(t, tc.unclear, errors.Is(err, ErrCreateUnclear), "unclear: %d %s: %v", tc.status, tc.body, err)
 		assert.Len(t, f.requests(), 1, "%d %s", tc.status, tc.body)
@@ -423,13 +455,28 @@ func TestErrorsHideSecrets(t *testing.T) {
 	assert.NotContains(t, err.Error(), testKey)
 }
 
+// Encoded or cut short, a secret no longer matches as a whole.
+func TestErrorsHidePartsOfSecrets(t *testing.T) {
+	for _, msg := range []string{
+		"bad env: https://storage.example.com/satchel?X-Amz-Date=2026",
+		"bad env: x-amz-signature%3Dab",
+		"bad key tskey-auth-place",
+	} {
+		c, _ := reply(t, 400, `{"success": false, "msg": "`+msg+`"}`)
+		_, err := c.Create(context.Background(), 1, createRequest())
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "bad ", msg)
+	}
+}
+
 func TestCreateContextEnds(t *testing.T) {
 	for _, want := range []error{context.DeadlineExceeded, context.Canceled} {
 		release := make(chan struct{})
-		ctx, cancel := context.WithCancel(context.Background())
+		timeout := time.Minute
 		if want == context.DeadlineExceeded {
-			ctx, cancel = context.WithTimeout(context.Background(), 200*time.Millisecond)
+			timeout = 200 * time.Millisecond
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		c, _ := serve(t, func(http.ResponseWriter, *http.Request, int) {
 			if want == context.Canceled {
 				cancel()
@@ -494,16 +541,20 @@ func TestGet(t *testing.T) {
 }
 
 func TestGetGone(t *testing.T) {
-	for status, body := range map[int]string{200: `{"instances": null}`, 404: ``} {
-		c, _ := reply(t, status, body)
-		_, err := c.Get(context.Background(), 5)
-		assert.ErrorIs(t, err, ErrNoInstance, "%d", status)
-	}
+	c, _ := reply(t, 200, `{"instances": null}`)
+	_, err := c.Get(context.Background(), 5)
+	assert.ErrorIs(t, err, ErrNoInstance)
 }
 
 // Anything unreadable must not look like "gone": the machine may still bill.
 func TestGetUnreadableIsNotGone(t *testing.T) {
-	for _, body := range []string{``, `{}`, `{"success": false}`, `{"instances": {}}`, `{"instances": {"id": 6}}`, `{"instances": []}`} {
+	for _, status := range []int{404, 410} {
+		c, _ := reply(t, status, ``)
+		_, err := c.Get(context.Background(), 5)
+		require.Error(t, err, "%d", status)
+		assert.NotErrorIs(t, err, ErrNoInstance, "%d", status)
+	}
+	for _, body := range []string{``, `{}`, `{"success": false}`, `{"instances": {}}`, `{"instances": {"id": 6}}`, `{"instances": []}`, `{"error": "auth_error", "instances": null}`} {
 		c, _ := reply(t, 200, body)
 		_, err := c.Get(context.Background(), 5)
 		require.Error(t, err, body)
@@ -511,53 +562,143 @@ func TestGetUnreadableIsNotGone(t *testing.T) {
 	}
 }
 
+// destroyer answers a delete with status and body, and the Get that follows with
+// getStatus and getBody.
+func destroyer(t *testing.T, status int, body string, getStatus int, getBody string) (*Client, *fake) {
+	t.Helper()
+	return serve(t, func(w http.ResponseWriter, r *http.Request, _ int) {
+		if r.Method == "GET" {
+			w.WriteHeader(getStatus)
+			_, _ = io.WriteString(w, getBody)
+			return
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	})
+}
+
+func methods(f *fake) []string {
+	var out []string
+	for _, r := range f.requests() {
+		out = append(out, r.method+" "+r.path)
+	}
+	return out
+}
+
+const (
+	deleted  = `{"success": true}`
+	gone     = `{"instances": null}`
+	existing = `{"instances": {"id": 5}}`
+	// What the live API answers for a revoked key and for none.
+	revoked = `{"success": false, "error": "auth_error", "msg": "Invalid user key"}`
+	noLogin = `{"success": false, "error": "auth_error", "msg": "This action requires login."}`
+)
+
 func TestDestroy(t *testing.T) {
-	c, f := reply(t, 200, `{"success": true}`)
+	c, f := destroyer(t, 200, deleted, 200, gone)
 
 	require.NoError(t, c.Destroy(context.Background(), 5))
-	reqs := f.requests()
-	require.Len(t, reqs, 1)
-	assert.Equal(t, "DELETE", reqs[0].method)
-	assert.Equal(t, "/api/v0/instances/5/", reqs[0].path)
+	assert.Equal(t, []string{"DELETE /api/v0/instances/5/", "GET /api/v0/instances/5/"}, methods(f))
+}
+
+func TestDestroyConfirms(t *testing.T) {
+	c, _ := destroyer(t, 200, deleted, 200, existing)
+	assert.ErrorContains(t, c.Destroy(context.Background(), 5), "still exists")
+
+	for status, body := range map[int]string{404: ``, 500: ``, 200: `{}`} {
+		c, _ = destroyer(t, 200, deleted, status, body)
+		assert.Error(t, c.Destroy(context.Background(), 5), "%d", status)
+	}
+	c, _ = destroyer(t, 200, deleted, 404, revoked)
+	assert.ErrorIs(t, c.Destroy(context.Background(), 5), ErrAuth)
 }
 
 func TestDestroyFailureIsReported(t *testing.T) {
-	for status, body := range map[int]string{200: `{"success": false}`, 401: ``, 429: ``, 500: ``} {
-		c, f := serve(t, func(w http.ResponseWriter, r *http.Request, _ int) {
-			if r.Method == "GET" {
-				_, _ = io.WriteString(w, `{"instances": {"id": 5}}`)
-				return
+	for status, body := range map[int]string{200: `{"success": false}`, 404: ``, 429: ``, 500: ``} {
+		for getStatus, getBody := range map[int]string{200: existing, 500: ``} {
+			c, f := destroyer(t, status, body, getStatus, getBody)
+			assert.Error(t, c.Destroy(context.Background(), 5), "%d, get %d", status, getStatus)
+			deletes := 0
+			for _, r := range f.requests() {
+				if r.method == "DELETE" {
+					deletes++
+				}
 			}
-			w.WriteHeader(status)
-			_, _ = io.WriteString(w, body)
-		})
-		assert.Error(t, c.Destroy(context.Background(), 5), "%d", status)
-		deletes := 0
-		for _, r := range f.requests() {
-			if r.method == "DELETE" {
-				deletes++
-			}
+			assert.Equal(t, 1, deletes, "retries belong to the caller: %d", status)
 		}
-		assert.Equal(t, 1, deletes, "retries belong to the caller: %d", status)
+	}
+}
+
+// A key that may not see the machine would get null from Get too.
+func TestDestroyRefusedDoesNotAsk(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		auth   bool
+	}{
+		{status: 401},
+		{status: 403},
+		{status: 403, body: noLogin, auth: true},
+		{status: 404, body: revoked, auth: true},
+		{status: 200, body: revoked, auth: true},
+	} {
+		c, f := destroyer(t, tc.status, tc.body, 200, gone)
+		err := c.Destroy(context.Background(), 5)
+		require.Error(t, err, "%d %s", tc.status, tc.body)
+		assert.Equal(t, tc.auth, errors.Is(err, ErrAuth), "%d %s: %v", tc.status, tc.body, err)
+		assert.Len(t, f.requests(), 1, "%d %s", tc.status, tc.body)
 	}
 }
 
 func TestDestroyGoneIsFine(t *testing.T) {
-	c, _ := reply(t, 404, ``)
-	assert.NoError(t, c.Destroy(context.Background(), 5))
-
 	// However Vast words the refusal, an instance it no longer has is destroyed.
-	for _, status := range []int{200, 400} {
-		c, _ = serve(t, func(w http.ResponseWriter, r *http.Request, _ int) {
-			if r.Method == "GET" {
-				_, _ = io.WriteString(w, `{"instances": null}`)
-				return
-			}
-			w.WriteHeader(status)
-			_, _ = io.WriteString(w, `{"success": false, "msg": "no such instance"}`)
-		})
+	for _, status := range []int{200, 400, 404, 500} {
+		c, _ := destroyer(t, status, `{"success": false, "msg": "no such instance"}`, 200, gone)
 		assert.NoError(t, c.Destroy(context.Background(), 5), "%d", status)
 	}
+}
+
+func TestRevokedKeyIsNotGone(t *testing.T) {
+	c, _ := reply(t, 404, revoked)
+	ctx := context.Background()
+
+	_, err := c.Get(ctx, 5)
+	assert.ErrorIs(t, err, ErrAuth)
+	assert.NotErrorIs(t, err, ErrNoInstance)
+	assert.ErrorIs(t, c.Destroy(ctx, 5), ErrAuth)
+	_, err = c.Search(ctx, Query{DiskGB: 1})
+	assert.ErrorIs(t, err, ErrAuth)
+	_, err = c.List(ctx)
+	assert.ErrorIs(t, err, ErrAuth)
+
+	c, _ = reply(t, 200, revoked)
+	_, err = c.Search(ctx, Query{DiskGB: 1})
+	assert.ErrorIs(t, err, ErrAuth)
+	_, err = c.List(ctx)
+	assert.ErrorIs(t, err, ErrAuth)
+}
+
+func TestListStopsAfterTooManyPages(t *testing.T) {
+	// A new token every time, so only the page count can end it.
+	list := func(last int) (*Client, *fake) {
+		return serve(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+			next := fmt.Sprintf(`"t%d"`, n)
+			if n >= last {
+				next = "null"
+			}
+			fmt.Fprintf(w, `{"instances": [{"id": %d}], "next_token": %s}`, n, next)
+		})
+	}
+	c, _ := list(maxPages)
+	got, err := c.List(context.Background())
+	require.NoError(t, err)
+	assert.Len(t, got, maxPages)
+
+	c, f := list(maxPages + 1)
+	got, err = c.List(context.Background())
+	assert.ErrorContains(t, err, "pages")
+	assert.Nil(t, got)
+	assert.Len(t, f.requests(), maxPages)
 }
 
 func TestListAllPages(t *testing.T) {
