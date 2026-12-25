@@ -274,15 +274,20 @@ func (l *toLocal) handOver(ctx context.Context) error {
 	// should not wait for them.
 	destroyed := make(chan error, 1)
 	first, cancel := context.WithTimeout(ctx, cleanupWait)
-	err := m.Provider.Destroy(first, l.instance)
+	destroy := func(ctx context.Context) error { return m.destroyLeased(ctx, l.instance, l.name) }
+	err := destroy(first)
 	cancel()
-	if err != nil {
-		m.say("Could not destroy instance %d, trying again: %v", l.instance, err)
-		go func() { destroyed <- m.destroy(ctx, l.instance, "") }()
-	} else {
+	switch {
+	case err == nil:
 		m.say("Instance %d is destroyed.", l.instance)
 		m.ended(ctx, l.instance, "")
 		destroyed <- nil
+	case errors.Is(err, errNotOurs):
+		m.say("WARNING: %v", err)
+		destroyed <- err
+	default:
+		m.say("Could not destroy instance %d, trying again: %v", l.instance, err)
+		go func() { destroyed <- m.destroyBy(ctx, l.instance, "", destroy) }()
 	}
 	// Through the name that only the container here has: the host may still have
 	// the session's own.

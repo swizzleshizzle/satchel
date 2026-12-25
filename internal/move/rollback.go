@@ -102,19 +102,52 @@ func (v *toVast) destroyRented(ctx context.Context) error {
 // destroy ends a rented machine, trying again for a long while. label is its
 // label, or "" if that is not known.
 func (m *Mover) destroy(ctx context.Context, id int64, label string) error {
+	return m.destroyBy(ctx, id, label, func(ctx context.Context) error { return m.Provider.Destroy(ctx, id) })
+}
+
+// destroyBy is destroy with the call that ends the machine.
+func (m *Mover) destroyBy(ctx context.Context, id int64, label string, call func(ctx context.Context) error) error {
 	m.say("Destroying instance %d...", id)
-	err := m.persist(ctx, &patience{}, fmt.Sprintf("destroy instance %d", id), vastRefused,
+	refused := func(err error) bool { return vastRefused(err) || errors.Is(err, errNotOurs) }
+	err := m.persist(ctx, &patience{}, fmt.Sprintf("destroy instance %d", id), refused,
 		func(ctx context.Context) error {
 			ctx, cancel := context.WithTimeout(ctx, cleanupWait)
 			defer cancel()
-			return m.Provider.Destroy(ctx, id)
+			return call(ctx)
 		})
+	if errors.Is(err, errNotOurs) {
+		return err // which says what to do
+	}
 	if err != nil {
 		return stillBilling(id, err)
 	}
 	m.say("Instance %d is destroyed.", id)
 	m.ended(ctx, id, label)
 	return nil
+}
+
+// errNotOurs refuses to end a machine that was not rented for the session.
+var errNotOurs = errors.New("it was not rented for this session")
+
+// destroyLeased makes one try to end the machine that the session's lease names.
+// A rented host can write a lease, and could name any machine on the account, so
+// only one whose label says that it was rented for the session is ended. Not
+// hearing the label is an error like any other, and can be tried again.
+func (m *Mover) destroyLeased(ctx context.Context, id int64, session string) error {
+	in, err := m.Provider.Get(ctx, id)
+	if errors.Is(err, vast.ErrNoInstance) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if name, ok := LabelSession(in.Label); !ok || name != session {
+		return fmt.Errorf("instance %d, which the session's lease names, was not destroyed: %w, as its label in Vast is %q "+
+			"and not %s%s-<8 hex digits>.\nThe machine that the session was on may still be billing: look for it in the "+
+			"Vast console and end it there. `satchel ls` also lists the rented machines of satchel's that no session holds",
+			id, errNotOurs, in.Label, labelPrefix, session)
+	}
+	return m.Provider.Destroy(ctx, id)
 }
 
 // ended forgets the agent of a rented machine that is gone, and deletes its

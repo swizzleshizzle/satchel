@@ -101,6 +101,7 @@ type world struct {
 	onHost     []agent.SecretFile
 	secret     []byte // what the file here holds, if not secretBytes
 	destroyed  bool
+	gets       int    // how often an instance was asked about
 	restoredAs string // the ID the restoring agent reports, if not the newest
 }
 
@@ -481,6 +482,15 @@ func (w *world) boot(r vast.CreateRequest) {
 }
 
 func (p provider) Get(ctx context.Context, id int64) (vast.Instance, error) {
+	p.w.mu.Lock()
+	p.w.gets++
+	hook := p.w.on[fmt.Sprintf("get %d", id)] // no event, as it changes nothing
+	p.w.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return vast.Instance{}, err
+		}
+	}
 	if err := p.w.reach(); err != nil {
 		return vast.Instance{}, err
 	}
