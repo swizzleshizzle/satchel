@@ -176,3 +176,18 @@ func TestTheLossOfARentedMachinesRecordSaysWhatStillWorks(t *testing.T) {
 	_, err = s.Known("demo", Local).Secrets()
 	assert.NotContains(t, err.Error(), "ssh")
 }
+
+// What a kill left half written holds a secret too.
+func TestLeftoversOfAKillAreRemoved(t *testing.T) {
+	s := New(t.TempDir())
+	left := filepath.Join(s.dir, "demo", ".tmp-1")
+	require.NoError(t, os.MkdirAll(filepath.Dir(left), 0o700))
+	for what, f := range map[string]func() error{
+		"add":    func() error { return s.Add("demo", Start{ID: "a", Secret: proof.New()}) },
+		"remove": func() error { return s.Remove("demo", "a") },
+	} {
+		require.NoError(t, os.WriteFile(left, []byte("half"), 0o600))
+		require.NoError(t, f())
+		assert.NoFileExists(t, left, what)
+	}
+}

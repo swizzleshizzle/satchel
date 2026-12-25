@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 
 	"satchel/internal/atomicfile"
@@ -103,7 +104,20 @@ func (s *Store) Add(name string, st Start) error {
 	if err := s.write(name, st); err != nil {
 		return fmt.Errorf("note the start of the agent: %w", err)
 	}
+	s.removeLeftovers(name)
 	return nil
+}
+
+// removeLeftovers removes what a kill left half written, which holds a secret as
+// well. s.mu must be held, and name have been checked. What cannot be removed is tried again the next time.
+func (s *Store) removeLeftovers(name string) {
+	dir := filepath.Join(s.dir, name)
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 }
 
 // change does nothing to a start that has been removed.
@@ -137,6 +151,7 @@ func (s *Store) Remove(name, id string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.removeLeftovers(name)
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("forget the start of the agent: %w", err)
 	}
