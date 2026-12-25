@@ -33,3 +33,16 @@ func (h home) lock(name string) (unlock func(), err error) {
 	// Closing is what unlocks, and there is nothing to do if it fails.
 	return func() { _ = f.Close() }, nil
 }
+
+// locked reports whether a command holds the session's lock right now. It does
+// not wait for it, and gives it back at once.
+func (h home) locked(name string) bool {
+	f, err := os.Open(filepath.Join(h.dir, "locks", name))
+	if err != nil {
+		return false // without a file nobody has ever held it
+	}
+	// Closing is what unlocks, and there is nothing to do if it fails.
+	defer func() { _ = f.Close() }()
+	// Shared, so that two of these do not take each other for a command.
+	return errors.Is(syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB), syscall.EWOULDBLOCK)
+}

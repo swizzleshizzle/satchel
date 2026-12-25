@@ -112,7 +112,7 @@ func TestStraysAreWarnedOfAndDestroyedOnRequest(t *testing.T) {
 	p := &rentals{all: []vast.Instance{{ID: 1, Label: "satchel-demo-11111111"}, {ID: 2, Label: "satchel-demo-22222222"}}}
 
 	var warned bytes.Buffer
-	warnStrays(context.Background(), &warned, stored, p)
+	r.h.warnStrays(context.Background(), &warned, "", stored, p)
 	assert.Contains(t, warned.String(), "rented machine 2 ")
 	assert.NotContains(t, warned.String(), "rented machine 1 ")
 
@@ -123,6 +123,32 @@ func TestStraysAreWarnedOfAndDestroyedOnRequest(t *testing.T) {
 
 	p.err = errors.New("vast is down")
 	warned.Reset()
-	warnStrays(context.Background(), &warned, stored, p)
+	r.h.warnStrays(context.Background(), &warned, "", stored, p)
 	assert.Contains(t, warned.String(), "could not look")
+}
+
+// A move that is running has rented its machine before a lease names it.
+func TestTheMachineOfARunningMoveIsNoStray(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	stored := move.Stored{Store: r.h.store, Domain: r.h.domain}
+	p := &rentals{all: []vast.Instance{{ID: 2, Label: "satchel-demo-22222222"}, {ID: 3, Label: "satchel-other-33333333"}}}
+	warned := func(own string) string {
+		var out bytes.Buffer
+		r.h.warnStrays(context.Background(), &out, own, stored, p)
+		return out.String()
+	}
+	unlock, err := r.h.lock("demo")
+	require.NoError(t, err)
+	assert.NotContains(t, warned(""), "rented machine 2 ")
+	assert.Contains(t, warned(""), "rented machine 3 ")
+	// The move itself holds that lock, and an earlier one may have left this.
+	assert.Contains(t, warned("demo"), "rented machine 2 ")
+
+	unlock()
+	assert.Contains(t, warned(""), "rented machine 2 ")
+	assert.NoFileExists(t, r.h.dir+"/locks/other", "a label from Vast makes no file")
+	unlock, err = r.h.lock("demo")
+	require.NoError(t, err, "the look keeps no lock")
+	unlock()
 }

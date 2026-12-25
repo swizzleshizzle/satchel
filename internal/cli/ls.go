@@ -35,8 +35,8 @@ func newListCmd() *cobra.Command {
 				warnSharedAccount(cmd.ErrOrStderr(), e.config.Replicas)
 				// Without a key nothing can have been rented.
 				if e.config.Vast.APIKey != "" {
-					warnStrays(cmd.Context(), cmd.ErrOrStderr(), move.Stored{Store: e.store, Domain: e.domain},
-						vast.New(e.config.Vast, nil))
+					home{dir: config.Dir()}.warnStrays(cmd.Context(), cmd.ErrOrStderr(), "",
+						move.Stored{Store: e.store, Domain: e.domain}, vast.New(e.config.Vast, nil))
 				}
 			}
 			if err != nil {

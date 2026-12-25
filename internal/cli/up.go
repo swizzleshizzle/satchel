@@ -55,9 +55,9 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 	if err != nil {
 		return err
 	}
-	defer unlock()
 	// A move that a reboot cut off may have left one, whatever becomes of this.
 	defer h.strays(ctx)
+	defer unlock()
 	// What a rolled back move still owes is done first.
 	noted, err := h.unfinished(ctx, name)
 	if err != nil {

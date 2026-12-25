@@ -134,7 +134,7 @@ func runMove(ctx context.Context, h home, name string, o moveOptions) (err error
 	defer done()
 	provider := vast.New(h.config.Vast, nil)
 	stored := move.Stored{Store: h.store, Domain: h.domain}
-	warnStrays(ctx, log, stored, provider)
+	h.warnStrays(ctx, log, name, stored, provider)
 
 	m := &move.Mover{
 		Runtime: h.containers, Provider: provider, Mesh: h.tailnet,
