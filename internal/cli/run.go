@@ -107,14 +107,14 @@ func (h home) reach(ctx context.Context, name string) (a sessionAgent, st agent.
 		holder = "local"
 		lease.Holder, leaseErr = holder, nil
 	}
-	agents, done, err := h.connect(ctx)
+	agents, done, err := h.connect(ctx, name)
 	if err != nil {
 		return nil, none, "", nil, err
 	}
 	var hostname string
 	if noted {
 		hostname = containerName(name)
-		a = agents(hostname)
+		a = agents(hostname, "local")
 		st, err = h.hear(ctx, a)
 	} else {
 		a, hostname, st, err = h.find(ctx, agents, name, holder, h.answerFor)
@@ -159,13 +159,13 @@ func (h home) hear(ctx context.Context, a sessionAgent) (agent.Status, error) {
 
 // named returns a client for a session found under the other name, after giving
 // it its own. The command works without.
-func (h home) named(ctx context.Context, agents func(hostname string) sessionAgent, name, holder string) sessionAgent {
+func (h home) named(ctx context.Context, agents func(hostname, holder string) sessionAgent, name, holder string) sessionAgent {
 	if err := h.adopt(ctx, agents, name, holder); err != nil {
 		fmt.Fprintln(h.errOut, "WARNING:", err)
 		// Made anew: a client that was told the new name would ask whoever has it.
-		return agents(containerName(name) + "-incoming")
+		return agents(containerName(name)+"-incoming", holder)
 	}
-	return agents(containerName(name))
+	return agents(containerName(name), holder)
 }
 
 // claim takes the lock of a session whose agent is about to be asked for

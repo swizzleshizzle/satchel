@@ -11,6 +11,7 @@ import (
 
 	"satchel/internal/agent"
 	"satchel/internal/mesh"
+	"satchel/internal/proof"
 )
 
 // cliKeyLifetime only has to last until the node has joined.
@@ -46,9 +47,9 @@ func startCLINode(ctx context.Context,
 	return &cliNode{node: node, dir: dir}, nil
 }
 
-// Agent returns a client of the agent called hostname.
-func (n *cliNode) Agent(hostname string) *agent.Client {
-	return agent.NewClient(n.node.Dial, hostname)
+// Agent returns a client of the agent called hostname, if that is one of known.
+func (n *cliNode) Agent(hostname string, known proof.Known) *agent.Client {
+	return agent.NewClient(n.node, known, hostname)
 }
 
 // Close leaves the tailnet and forgets the node.

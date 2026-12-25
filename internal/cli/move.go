@@ -127,7 +127,7 @@ func runMove(ctx context.Context, h home, name string, o moveOptions) (err error
 	h.out, h.errOut = log, log
 	fmt.Fprintf(h.out, "This move is logged in %s\nJoining the tailnet...\n", file.Name())
 
-	agents, done, err := h.connect(ctx)
+	agents, done, err := h.connect(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -138,8 +138,8 @@ func runMove(ctx context.Context, h home, name string, o moveOptions) (err error
 
 	m := &move.Mover{
 		Runtime: h.containers, Provider: provider, Mesh: h.tailnet,
-		Agents: func(hostname string) move.AgentAPI { return agents(hostname) },
-		Leases: stored, Cfg: h.config, Program: h.program(), HomeCPU: homeCPU, Log: log,
+		Agents: func(hostname, holder string) move.AgentAPI { return agents(hostname, holder) },
+		Starts: h.starts, Leases: stored, Cfg: h.config, Program: h.program(), HomeCPU: homeCPU, Log: log,
 		Data: moveData{stored, h}, Home: moveHome{h},
 		SecretsDir: filepath.Join(h.dir, "secrets"), UndoneDir: h.undoneDir(), Image: o.image,
 	}

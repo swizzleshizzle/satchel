@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"time"
 
 	"satchel/internal/compat"
 	"satchel/internal/job"
+	"satchel/internal/mesh"
 )
 
 // The control API.
@@ -35,6 +37,7 @@ func (s *Server) guarded(may access) http.Handler {
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, _ *http.Request) {
 		writeReply(w, http.StatusOK, s.status())
 	})
+	mux.HandleFunc("POST "+provePath, s.handleProve)
 	mux.HandleFunc("GET /v1/facts", s.handleFacts)
 	mux.HandleFunc("POST /v1/configure", s.handleConfigure)
 	mux.HandleFunc("GET /v1/secrets", s.needConfigured(s.handleFetchSecrets))
@@ -113,6 +116,33 @@ func (s *Server) accept(begin func() error) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		s.done(w, http.StatusAccepted, begin())
 	}
+}
+
+type arrivedKey struct{}
+
+// arrivedAt notes with each connection the address that its other end dialled.
+func arrivedAt(ctx context.Context, conn net.Conn) context.Context {
+	peer, ok := mesh.LocalPeer(conn)
+	if !ok {
+		return ctx
+	}
+	return context.WithValue(ctx, arrivedKey{}, peer)
+}
+
+// handleProve shows home that this is the agent it started. The address the
+// question arrived at is part of the answer, so an impostor cannot use it.
+func (s *Server) handleProve(w http.ResponseWriter, r *http.Request) {
+	var req proofRequest
+	if !s.decode(w, r, maxBody, &req) {
+		return
+	}
+	peer, _ := r.Context().Value(arrivedKey{}).(string)
+	answer, err := s.proof.Answer(req.Nonce, peer)
+	if err != nil {
+		s.refuse(w, http.StatusBadRequest, err)
+		return
+	}
+	writeReply(w, http.StatusOK, proofReply{answer})
 }
 
 func (s *Server) handleConfigure(w http.ResponseWriter, r *http.Request) {

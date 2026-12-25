@@ -82,7 +82,7 @@ func runNew(ctx context.Context, h home, name, image string) error {
 			containerName(name), state.Status, name)
 	}
 
-	agents, done, err := h.connect(ctx)
+	agents, done, err := h.connect(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -91,7 +91,7 @@ func runNew(ctx context.Context, h home, name, image string) error {
 		return err
 	}
 	err = h.create(ctx, name, containerName(name), image, mounts, func() error {
-		a := agents(containerName(name))
+		a := agents(containerName(name), "local")
 		fmt.Fprintln(h.out, "Waiting for the agent...")
 		if _, err := h.waitAgent(ctx, containerName(name), a, "idle", idleWait); err != nil {
 			return err

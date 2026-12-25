@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -24,8 +26,10 @@ import (
 	"satchel/internal/job"
 	"satchel/internal/mesh"
 	"satchel/internal/move"
+	"satchel/internal/proof"
 	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
+	"satchel/internal/starts"
 	"satchel/internal/store"
 )
 
@@ -49,6 +53,7 @@ const (
 
 type containers interface {
 	runtime.Runtime
+	ProofSecret(ctx context.Context, name string) (proof.Secret, error)
 	CheckMounts(ctx context.Context, binPath, image string) error
 }
 
@@ -76,9 +81,10 @@ type home struct {
 	store      *store.Store
 	domain     func(name string) (crypt.Domain, error)
 	containers containers
-	bin        string // the satchel binary the containers run
+	bin        string        // the satchel binary the containers run
+	starts     *starts.Store // the agents that satchel has started, and may talk to
 	// join puts the CLI in the tailnet until leave is called.
-	join func(ctx context.Context) (agents func(hostname string) sessionAgent, leave func() error, err error)
+	join func(ctx context.Context) (agents func(hostname string, known proof.Known) sessionAgent, leave func() error, err error)
 	mint func(ctx context.Context) (string, error) // a key for a session's agent
 	// forget removes the tailnet device of a node that is gone, which would
 	// otherwise keep the name.
@@ -118,12 +124,13 @@ func loadHome(cmd *cobra.Command) (home, error) {
 		domain:     e.domain,
 		containers: runtime.NewDocker(runtime.Exec(e.config.DockerBin, e.config.DockerHost)),
 		bin:        bin,
-		join: func(ctx context.Context) (func(string) sessionAgent, func() error, error) {
+		starts:     starts.New(filepath.Join(config.Dir(), startsFolder)),
+		join: func(ctx context.Context) (func(string, proof.Known) sessionAgent, func() error, error) {
 			n, err := startCLINode(ctx, api.MintKey, mesh.Start)
 			if err != nil {
 				return nil, nil, err
 			}
-			return func(hostname string) sessionAgent { return n.Agent(hostname) }, n.Close, nil
+			return func(hostname string, known proof.Known) sessionAgent { return n.Agent(hostname, known) }, n.Close, nil
 		},
 		mint: func(ctx context.Context) (string, error) {
 			return api.MintKey(ctx, []string{"tag:satchel"}, agentKeyLifetime)
@@ -156,17 +163,58 @@ func onHome(what string, run func(cmd *cobra.Command, h home, args []string) err
 	}
 }
 
-// connect joins the tailnet; done leaves it.
-func (h home) connect(ctx context.Context) (agents func(hostname string) sessionAgent, done func(), err error) {
-	agents, leave, err := h.join(ctx)
+// startsFolder is where satchel's own folder has the starts.
+const startsFolder = "agents"
+
+// connect joins the tailnet; done leaves it. agents makes clients that talk to
+// the session's agent on holder and to no other, whatever answers to the
+// hostname. The session's lock must be held.
+func (h home) connect(ctx context.Context, name string) (
+	agents func(hostname, holder string) sessionAgent, done func(), err error) {
+	if err := h.recall(ctx, name); err != nil {
+		// It is only needed if the session is here, and then there is an error.
+		fmt.Fprintln(h.errOut, "WARNING: satchel cannot tell the agent of the container here from another:", err)
+	}
+	join, leave, err := h.join(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
+	agents = func(hostname, holder string) sessionAgent { return join(hostname, h.starts.Known(name, holder)) }
 	return agents, func() {
 		if err := leave(); err != nil {
 			fmt.Fprintln(h.errOut, "satchel:", err)
 		}
 	}, nil
+}
+
+var validRunID = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// recall reads the secret of the container here out of it if satchel has no
+// record of that very one, as after its folder was lost, or the user has put
+// another container in place.
+func (h home) recall(ctx context.Context, name string) error {
+	state, err := h.containers.State(ctx, containerName(name))
+	if err != nil || state.Status == "" {
+		return nil // whoever needs the container will hear why
+	}
+	all, err := h.starts.Of(name)
+	if err != nil {
+		return err
+	}
+	id := state.RunID
+	if !validRunID.MatchString(id) {
+		id = "unlabelled"
+	} else if slices.ContainsFunc(all, func(st starts.Start) bool { return starts.Here(st) && st.ID == id }) {
+		return nil
+	}
+	secret, err := h.containers.ProofSecret(ctx, containerName(name))
+	if err != nil {
+		return err
+	}
+	if err := h.starts.Add(name, starts.Start{ID: id, Holder: starts.Local, Secret: secret}); err != nil {
+		return err
+	}
+	return h.starts.Retire(name, func(st starts.Start) bool { return starts.Here(st) && st.ID != id })
 }
 
 // docker is how the user is told to run it: the first one on PATH may be another.
@@ -256,10 +304,18 @@ func (h home) create(ctx context.Context, name, hostname, image string, mounts [
 		return fmt.Errorf("label the container: %w", err)
 	}
 	run := hex.EncodeToString(id[:])
+	// There is no container, so what is noted is about ones that are gone.
+	if err := h.starts.Retire(name, starts.Here); err != nil {
+		return err
+	}
+	secret := proof.New()
+	if err := h.starts.Add(name, starts.Start{ID: run, Holder: starts.Local, Secret: secret}); err != nil {
+		return err
+	}
 	fmt.Fprintln(h.out, "Starting the container...")
 	err = h.containers.Run(ctx, runtime.ContainerSpec{
 		Name: container, Hostname: hostname, Image: image,
-		Env:     map[string]string{"SATCHEL_SESSION": name, "TS_AUTHKEY": key},
+		Env:     map[string]string{"SATCHEL_SESSION": name, "TS_AUTHKEY": key, proof.Env: string(secret)},
 		BinPath: h.bin, Mounts: mounts, GPUs: true,
 		MemoryGB: h.config.MemoryGB, ShmGB: h.config.ShmGB, RunID: run,
 	})
@@ -267,14 +323,15 @@ func (h home) create(ctx context.Context, name, hostname, image string, mounts [
 		err = setUp()
 	}
 	if err != nil {
-		return h.removeCreated(ctx, container, hostname, run, err)
+		return h.removeCreated(ctx, name, hostname, run, err)
 	}
 	return nil
 }
 
 // removeCreated removes the container that the run labelled run made, if it made
 // one, and says how that went. One of the same name that it did not make stays.
-func (h home) removeCreated(ctx context.Context, container, hostname, run string, cause error) error {
+func (h home) removeCreated(ctx context.Context, name, hostname, run string, cause error) error {
+	container := containerName(name)
 	// cause may be that ctx has ended.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupWait)
 	defer cancel()
@@ -284,14 +341,18 @@ func (h home) removeCreated(ctx context.Context, container, hostname, run string
 		return errors.Join(cause, fmt.Errorf("could not look for the container %s; if this command left one, %s: %w",
 			container, byHand, err))
 	}
+	made := func(st starts.Start) bool { return st.ID == run }
 	if state.RunID != run {
-		return cause
+		return errors.Join(cause, h.starts.Retire(name, made))
 	}
 	if err := h.containers.Remove(ctx, container); err != nil {
 		return errors.Join(cause, fmt.Errorf("the container %s that was started could not be removed, so %s: %w",
 			container, byHand, err))
 	}
 	cause = fmt.Errorf("%w (the container %s that was started has been removed)", cause, container)
+	if err := h.starts.Retire(name, made); err != nil {
+		cause = errors.Join(cause, err)
+	}
 	if err := h.forget(ctx, hostname); err != nil {
 		return errors.Join(cause, err)
 	}

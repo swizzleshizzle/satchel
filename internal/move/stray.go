@@ -107,7 +107,7 @@ func (m *Mover) DestroyStray(ctx context.Context, id int64, held map[int64]strin
 	if isHeld {
 		m.say("Session %q is on instance %d: its work since its last snapshot is lost.", name, id)
 	}
-	if err := m.destroy(ctx, id); err != nil {
+	if err := m.destroy(ctx, id, all[i].Label); err != nil {
 		return m.clean(err)
 	}
 	if isHeld {

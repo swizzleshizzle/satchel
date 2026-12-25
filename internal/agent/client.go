@@ -15,6 +15,7 @@ import (
 
 	"satchel/internal/compat"
 	"satchel/internal/job"
+	"satchel/internal/proof"
 	"satchel/internal/snapshot"
 )
 
@@ -35,8 +36,9 @@ const (
 // Client controls one agent over the tailnet. Its errors match, with errors.Is,
 // the ones the agent met.
 type Client struct {
-	http *http.Client
-	poll time.Duration // replaced by tests
+	net    Network
+	proven *proof.Verifier
+	poll   time.Duration // replaced by tests
 
 	statusTimeout time.Duration
 
@@ -44,22 +46,25 @@ type Client struct {
 	hostname string
 }
 
-// NewClient returns a client of the agent called hostname, reached with dial.
-func NewClient(dial func(ctx context.Context, network, addr string) (net.Conn, error), hostname string) *Client {
-	return &Client{
-		hostname: hostname,
-		poll:     pollEvery,
+// Network is how a Client reaches agents. It says who it found, but not whether
+// that is the agent sought: a name can be answered by anyone.
+type Network interface {
+	// LookupSession returns the peers that a hostname stands for.
+	LookupSession(ctx context.Context, hostname string) (peers []string, err error)
+	// DialSession connects to one of them and to nobody else, and says which
+	// device it is. The agent knows the connection by the same name for the peer.
+	DialSession(ctx context.Context, peer, port string) (conn net.Conn, device string, err error)
+}
 
+// NewClient returns a client of the agent called hostname. It says nothing to,
+// and believes nothing from, one that has not proved to be known.
+func NewClient(network Network, known proof.Known, hostname string) *Client {
+	return &Client{
+		net:           network,
+		proven:        proof.NewVerifier(known),
+		hostname:      hostname,
+		poll:          pollEvery,
 		statusTimeout: statusTimeout,
-		http: &http.Client{
-			Timeout: requestTimeout,
-			// No proxy: the agent is reached through dial only.
-			// No connection is kept: one to a node that has since rejoined is
-			// dead, and says nothing until the request times out.
-			Transport: &http.Transport{DialContext: dial, DisableKeepAlives: true},
-			// What is sent holds keys, and goes nowhere else.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
 	}
 }
 
@@ -78,7 +83,7 @@ func (c *Client) PushSecrets(ctx context.Context, files []SecretFile) error {
 // Which paths are answered with is for the caller to check.
 func (c *Client) FetchSecrets(ctx context.Context) ([]SecretFile, error) {
 	var reply secretsReply
-	err := c.callFor(ctx, "fetch secret files", http.MethodGet, "/v1/secrets", nil, &reply, maxSecretsBody)
+	err := c.callFor(ctx, "fetch secret files", http.MethodGet, "/v1/secrets", nil, &reply, maxSecretsBody, requestTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -199,8 +204,8 @@ func (c *Client) Promote(ctx context.Context, hostname string) error {
 }
 
 // WaitState polls until the agent is in state want, for at most timeout. It
-// gives up early if the agent reports an error, refuses this machine, or has
-// restarted. Polls that get no usable answer are tried again. The status returned is the last one heard.
+// gives up early if the agent reports an error, refuses this machine, is not
+// known here, or has restarted. Polls that get no usable answer are tried again. The status returned is the last one heard.
 func (c *Client) WaitState(ctx context.Context, want string, timeout time.Duration) (Status, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -225,7 +230,7 @@ func (c *Client) WaitState(ctx context.Context, want string, timeout time.Durati
 			if st.State == stateIdle {
 				return st, fmt.Errorf("wait for the agent to be %s: it has restarted, and what it was doing is lost", want)
 			}
-		case forbidden(err):
+		case forbidden(err) || errors.Is(err, proof.ErrUnknown):
 			return last, fmt.Errorf("wait for the agent to be %s: %w", want, err)
 		case ctx.Err() == nil:
 			failed = err
@@ -286,10 +291,9 @@ func (c *Client) Status(ctx context.Context) (Status, error) { return c.status(c
 
 // status asks what the agent is doing, and refuses an answer it cannot be.
 func (c *Client) status(ctx context.Context) (Status, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.statusTimeout)
-	defer cancel()
 	var st Status
-	if err := c.call(ctx, "status", http.MethodGet, "/v1/status", nil, &st); err != nil {
+	err := c.callFor(ctx, "status", http.MethodGet, "/v1/status", nil, &st, maxReply, c.statusTimeout)
+	if err != nil {
 		return Status{}, err
 	}
 	switch st.State {
@@ -322,11 +326,13 @@ func (c *Client) setHostname(hostname string) {
 
 // call sends in as JSON, if not nil, and decodes the reply into out, if not nil.
 func (c *Client) call(ctx context.Context, what, method, path string, in, out any) error {
-	return c.callFor(ctx, what, method, path, in, out, maxReply)
+	return c.callFor(ctx, what, method, path, in, out, maxReply, requestTimeout)
 }
 
-// callFor is call for a reply of at most limit bytes.
-func (c *Client) callFor(ctx context.Context, what, method, path string, in, out any, limit int64) error {
+// callFor is call for a reply of at most limit bytes. Finding the agent and the
+// request may each take up to timeout.
+func (c *Client) callFor(ctx context.Context, what, method, path string, in, out any, limit int64,
+	timeout time.Duration) error {
 	var body io.Reader
 	if in != nil {
 		data, err := json.Marshal(in)
@@ -336,12 +342,120 @@ func (c *Client) callFor(ctx context.Context, what, method, path string, in, out
 		body = bytes.NewReader(data)
 	}
 	c.mu.Lock()
-	host := net.JoinHostPort(c.hostname, controlPort)
+	hostname := c.hostname
 	c.mu.Unlock()
-	if err := exchange(ctx, c.http, method, "http://"+host+path, body, out, limit); err != nil {
+	conn, err := c.open(ctx, hostname, timeout)
+	if err == nil {
+		err = ask(ctx, conn, timeout, method, path, body, out, limit)
+	}
+	if err != nil {
 		return fmt.Errorf("%s: %w", what, err)
 	}
 	return nil
+}
+
+// open connects to the agent called hostname, once that has proved who it is.
+func (c *Client) open(ctx context.Context, hostname string, timeout time.Duration) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	peers, err := c.net.LookupSession(ctx, hostname)
+	if err != nil {
+		return nil, safe(err)
+	}
+	failed := make([]error, 0, len(peers))
+	for i, peer := range peers {
+		// One that says nothing must leave time for the others.
+		end, _ := ctx.Deadline()
+		attempt, cancel := context.WithTimeout(ctx, time.Until(end)/time.Duration(len(peers)-i))
+		conn, err := c.reach(attempt, hostname, peer)
+		cancel()
+		if err == nil {
+			return conn, nil
+		}
+		failed = append(failed, err)
+	}
+	return nil, errors.Join(failed...)
+}
+
+// reach connects to a peer. If the device there has not yet proved itself at
+// this address it is asked to, over a connection of its own.
+func (c *Client) reach(ctx context.Context, hostname, peer string) (net.Conn, error) {
+	for asked := false; ; asked = true {
+		conn, device, err := c.net.DialSession(ctx, peer, controlPort)
+		if err != nil {
+			return nil, safe(err)
+		}
+		if c.proven.Proven(peer, device) {
+			return conn, nil
+		}
+		if asked {
+			return nil, errors.Join(fmt.Errorf("another device has taken the address %s", peer), conn.Close())
+		}
+		err = c.proven.Verify(peer, device, func(nonce []byte) ([]byte, error) {
+			var reply proofReply
+			err := ask(ctx, conn, requestTimeout, http.MethodPost, provePath, asJSON(proofRequest{nonce}), &reply, maxProofReply)
+			return reply.Proof, err
+		})
+		// ask has closed it already, if it was called.
+		_ = conn.Close()
+		if err != nil {
+			return nil, unproven(hostname, peer, err)
+		}
+	}
+}
+
+// unproven says why the device that answers to an agent's name is not spoken to.
+// What such a device says is no agent's answer, so Answer does not find it.
+func unproven(hostname, peer string, err error) error {
+	e := &remoteError{}
+	if errors.Is(err, proof.ErrUnknown) {
+		e.kind = proof.ErrUnknown
+	}
+	why := err.Error()
+	if Answer(err) == http.StatusNotFound {
+		why = "it cannot, which means that an older satchel started it, and satchel no longer speaks to those"
+	}
+	e.message = clean(fmt.Sprintf("the device that answers as %s, at %s, has not proved to be the agent that satchel "+
+		"started, so it was told nothing: %s", hostname, peer, why))
+	return e
+}
+
+// asJSON is for types that can always be encoded.
+func asJSON(v any) io.Reader {
+	data, _ := json.Marshal(v)
+	return bytes.NewReader(data)
+}
+
+// ask makes one request over conn, and closes it.
+func ask(ctx context.Context, conn net.Conn, timeout time.Duration, method, path string, body io.Reader, out any,
+	limit int64) error {
+	// Fails if the transport has closed it, which it mostly has.
+	defer func() { _ = conn.Close() }()
+	return exchange(ctx, over(conn, timeout), method, "http://agent"+path, body, out, limit)
+}
+
+// over returns a client for one request over conn. It makes no other connection,
+// whatever the other end answers: what is sent may hold keys.
+func over(conn net.Conn, timeout time.Duration) *http.Client {
+	only := make(chan net.Conn, 1)
+	only <- conn
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			// No connection is kept: one to a node that has since rejoined is
+			// dead, and says nothing until the request times out.
+			DisableKeepAlives: true,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				select {
+				case conn := <-only:
+					return conn, nil
+				default:
+					return nil, errors.New("the connection has been used")
+				}
+			},
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
 // exchange is one request to an agent. Whatever text the other end puts into an

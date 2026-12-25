@@ -1,0 +1,91 @@
+package starts
+
+import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"satchel/internal/proof"
+)
+
+func TestStartsAreKeptPrivately(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "agents")
+	s := New(dir)
+	st := Start{ID: "satchel-demo-0badcafe", Secret: proof.New()}
+	require.NoError(t, s.Add("demo", st))
+	require.NoError(t, s.SetHolder("demo", st.ID, "vast:7"))
+	require.NoError(t, s.Known("demo", "vast:7").Proven(st.ID, "n1"))
+	require.NoError(t, s.Known("demo", "").Proven(st.ID, "n1"))
+	require.NoError(t, s.Known("demo", "").Proven(st.ID, "n2"))
+	st.Holder, st.Devices = "vast:7", []string{"n1", "n2"}
+
+	// Read by another command.
+	all, err := New(dir).All()
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]Start{"demo": {st}}, all)
+	require.NoError(t, filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
+		info, infoErr := e.Info()
+		require.NoError(t, infoErr)
+		assert.Zero(t, info.Mode().Perm()&0o077, p)
+		return err
+	}))
+
+	require.NoError(t, s.Remove("demo", st.ID))
+	require.NoError(t, s.Remove("demo", st.ID), "twice")
+	require.NoError(t, s.SetHolder("demo", st.ID, "vast:8"), "a late change brings nothing back")
+	left, err := s.Of("demo")
+	require.NoError(t, err)
+	assert.Empty(t, left)
+}
+
+func TestKnownIsForOneHolder(t *testing.T) {
+	s := New(t.TempDir())
+	here, there, unclear := proof.New(), proof.New(), proof.New()
+	require.NoError(t, s.Add("demo", Start{ID: "a", Holder: Local, Secret: here}))
+	require.NoError(t, s.Add("demo", Start{ID: "b", Holder: "vast:7", Secret: there}))
+	require.NoError(t, s.Add("demo", Start{ID: "c", Secret: unclear}))
+	require.NoError(t, s.Add("other", Start{ID: "d", Holder: Local, Secret: proof.New()}))
+	for holder, want := range map[string]map[string]proof.Secret{
+		Local: {"a": here}, "vast:7": {"b": there}, "": {"a": here, "b": there, "c": unclear},
+	} {
+		got, err := s.Known("demo", holder).Secrets()
+		require.NoError(t, err)
+		assert.Equal(t, want, got, holder)
+	}
+	for _, k := range []proof.Known{s.Known("demo", "vast:8"), s.Known("nobody", ""), s.Known("other", "vast:7")} {
+		_, err := k.Secrets()
+		assert.ErrorIs(t, err, proof.ErrUnknown)
+	}
+}
+
+func TestDamagedRecordIsNotShown(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir)
+	secret := proof.New()
+	require.NoError(t, s.Add("demo", Start{ID: "a", Secret: secret}))
+	for _, content := range []string{`{"secret":"` + string(secret), `{"secret":"` + string(secret) + `0"}`, `{}`} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "demo", "a"), []byte(content), 0o600))
+		_, err := s.Known("demo", "").Secrets()
+		require.ErrorContains(t, err, "damaged")
+		assert.NotContains(t, err.Error(), string(secret))
+	}
+}
+
+func TestNamesStayInTheFolder(t *testing.T) {
+	s := New(t.TempDir())
+	for _, id := range []string{"", ".", "..", "../x", "a/b", ".tmp-1"} {
+		assert.Error(t, s.Add("demo", Start{ID: id, Secret: proof.New()}), id)
+	}
+	assert.Error(t, s.Add("../demo", Start{ID: "a", Secret: proof.New()}))
+	_, err := s.Of("../demo")
+	assert.Error(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(s.dir, "demo"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(s.dir, "demo", ".tmp-1"), []byte("half"), 0o600))
+	left, err := s.Of("demo")
+	require.NoError(t, err)
+	assert.Empty(t, left)
+}

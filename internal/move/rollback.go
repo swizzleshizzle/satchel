@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"satchel/internal/starts"
 )
 
 // Undoing a move that failed.
@@ -87,15 +89,17 @@ func (v *toVast) restoreLease(ctx context.Context) error {
 func (v *toVast) destroyRented(ctx context.Context) error {
 	switch {
 	case v.instance != 0:
-		return v.m.destroy(ctx, v.instance)
+		return v.m.destroy(ctx, v.instance, v.label)
 	case v.unclear:
 		return v.m.destroyLabelled(ctx, v.label)
 	}
-	return nil
+	// Nothing was rented.
+	return v.m.Starts.Retire(v.name, starts.Rented(0, v.label))
 }
 
-// destroy ends a rented machine, trying again for a long while.
-func (m *Mover) destroy(ctx context.Context, id int64) error {
+// destroy ends a rented machine, trying again for a long while. label is its
+// label, or "" if that is not known.
+func (m *Mover) destroy(ctx context.Context, id int64, label string) error {
 	m.say("Destroying instance %d...", id)
 	err := m.persist(ctx, &patience{}, fmt.Sprintf("destroy instance %d", id), vastRefused,
 		func(ctx context.Context) error {
@@ -107,7 +111,21 @@ func (m *Mover) destroy(ctx context.Context, id int64) error {
 		return stillBilling(id, err)
 	}
 	m.say("Instance %d is destroyed.", id)
+	m.ended(id, label)
 	return nil
+}
+
+// ended forgets the agent of a rented machine that is gone. Its number is no
+// other machine's, so any session's may be looked at.
+func (m *Mover) ended(id int64, label string) {
+	all, err := m.Starts.All()
+	var failed []error
+	for name := range all {
+		failed = append(failed, m.Starts.Retire(name, starts.Rented(id, label)))
+	}
+	if err := errors.Join(append(failed, err)...); err != nil {
+		m.say("WARNING: could not forget the agent of instance %d: %v", id, err)
+	}
 }
 
 // destroyLabelled looks for the machine that a create with an unknown outcome
@@ -126,7 +144,7 @@ func (m *Mover) destroyLabelled(ctx context.Context, label string) error {
 		for _, in := range all {
 			if in.Label == label {
 				found = true
-				failed = append(failed, m.destroy(ctx, in.ID))
+				failed = append(failed, m.destroy(ctx, in.ID, label))
 			}
 		}
 		switch {
@@ -152,7 +170,7 @@ func (v *toVast) restoreHome(ctx context.Context) error {
 	m, name := v.m, containerName(v.name)
 	p := &patience{}
 	var failed []error
-	a := m.Agents(name)
+	a := m.Agents(name, "local")
 	paused := false // and could not be undone
 	if v.pauseTried {
 		// A pause that failed may not have paused anything.

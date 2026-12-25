@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"satchel/internal/config"
+	"satchel/internal/proof"
 )
 
 var (
@@ -53,7 +54,7 @@ const (
 )
 
 var (
-	allowedEnv = []string{envBinURL, envAuthKey, "SATCHEL_SESSION", "SATCHEL_HOSTNAME"}
+	allowedEnv = []string{envBinURL, envAuthKey, "SATCHEL_SESSION", "SATCHEL_HOSTNAME", proof.Env}
 	envName    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
@@ -273,7 +274,8 @@ func (c *Client) statusError(status int, data []byte, secrets ...string) error {
 	answer := parseRefusal(data)
 	msg := cmp.Or(answer.Msg, answer.Error)
 	// A shortened or re-encoded secret would not match as a whole.
-	if lower := strings.ToLower(msg); strings.Contains(lower, "x-amz-") || strings.Contains(lower, "tskey-") {
+	if lower := strings.ToLower(msg); strings.Contains(lower, "x-amz-") || strings.Contains(lower, "tskey-") ||
+		proof.Redact(lower) != lower {
 		msg = ""
 	}
 	// Checked before shortening, which could leave half a secret behind.
@@ -445,6 +447,12 @@ func (c *Client) Create(ctx context.Context, offerID int64, r CreateRequest) (in
 			return fail(fmt.Errorf("env key %q may not be sent to Vast", k))
 		}
 	}
+	// Without one the machine could never prove itself, and would bill for nothing.
+	if secret, given := r.Env[proof.Env]; given {
+		if _, err := proof.Parse(secret); err != nil {
+			return fail(fmt.Errorf("env %s: %w", proof.Env, err))
+		}
+	}
 	env, err := envString(r.Env)
 	if err != nil {
 		return fail(err)
@@ -476,7 +484,7 @@ func (c *Client) Create(ctx context.Context, offerID int64, r CreateRequest) (in
 	case status == http.StatusGone || noSuchAsk:
 		return fail(ErrOfferGone)
 	case status >= 400 && status < 500 && status != http.StatusRequestTimeout:
-		return fail(c.statusError(status, data, r.Env[envAuthKey], r.Env[envBinURL]))
+		return fail(c.statusError(status, data, r.Env[envAuthKey], r.Env[envBinURL], r.Env[proof.Env]))
 	}
 	if ctxErr := ctx.Err(); err != nil && ctxErr != nil {
 		return fail(fmt.Errorf("%w: %w: %w", ErrCreateUnclear, ctxErr, err))
@@ -494,7 +502,7 @@ func (c *Client) Create(ctx context.Context, offerID int64, r CreateRequest) (in
 		}
 	}
 	return fail(fmt.Errorf("%w: %w", ErrCreateUnclear,
-		c.statusError(status, data, r.Env[envAuthKey], r.Env[envBinURL])))
+		c.statusError(status, data, r.Env[envAuthKey], r.Env[envBinURL], r.Env[proof.Env])))
 }
 
 func instancePath(id int64) string {

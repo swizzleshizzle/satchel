@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+
+	"satchel/internal/proof"
 )
 
 // NewLog returns a writer to a move's log file and to the terminal. A move is
@@ -56,6 +58,7 @@ func (m *Mover) scrub(text string) string {
 	m.mu.Lock()
 	secrets := append([]string{m.Cfg.Tailscale.OAuthClientSecret, m.Cfg.Vast.APIKey}, m.hidden...)
 	m.mu.Unlock()
+	text = proof.Redact(text)
 	for _, r := range m.Cfg.Replicas {
 		secrets = append(secrets, r.AccessKey, r.SecretKey)
 	}

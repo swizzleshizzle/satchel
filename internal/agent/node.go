@@ -168,6 +168,7 @@ func (s *Server) startServices(ctx context.Context, n Node) (*services, error) {
 	v.ctx, v.cancel = context.WithCancel(ctx)
 	v.http = &http.Server{
 		Handler:           s.guarded(allowControl(n)),
+		ConnContext:       arrivedAt,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       time.Minute,
 		IdleTimeout:       2 * time.Minute,

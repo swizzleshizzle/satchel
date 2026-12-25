@@ -10,7 +10,9 @@ import (
 
 // A session's agent is called satchel-<name>. Until a move has given it that
 // name it is called satchel-<name>-incoming, and a move that could not leaves it
-// so. Copies of a session look alike, so each is asked which one it is.
+// so. An agent proves with the secret of its start on which machine it is, so a
+// client for one copy hears no other; that it also says so itself is only looked
+// at to tell whether it was ever configured.
 
 // Named is what finding an agent and giving it its name takes.
 type Named interface {
@@ -22,12 +24,12 @@ type Named interface {
 // answers to. Under the session's own name an agent that was never told which
 // copy it is passes too, as does any if holder is "", which means unknown; under
 // the other only the very one does, as a move's new agent is there as well.
-func Find[A Named](ctx context.Context, agents func(hostname string) A, name, holder string) (
+func Find[A Named](ctx context.Context, agents func(hostname, holder string) A, name, holder string) (
 	a A, hostname string, st agent.Status, err error) {
 	own := containerName(name)
 	var missed []error
 	for _, h := range []string{own, own + incoming} {
-		a = agents(h)
+		a = agents(h, holder)
 		st, err = a.Status(ctx)
 		switch {
 		case err != nil:
@@ -44,13 +46,13 @@ func Find[A Named](ctx context.Context, agents func(hostname string) A, name, ho
 
 // Adopt gives the agent that Find found under the other name the session's own.
 // forget deletes whatever tailnet device still holds that.
-func Adopt[A Named](ctx context.Context, agents func(hostname string) A, name, holder string,
+func Adopt[A Named](ctx context.Context, agents func(hostname, holder string) A, name, holder string,
 	forget func(ctx context.Context, hostname string) error) error {
 	own := containerName(name)
 	if err := forget(ctx, own); err != nil {
 		return err
 	}
-	if err := agents(own+incoming).Promote(ctx, own); err != nil {
+	if err := agents(own+incoming, holder).Promote(ctx, own); err != nil {
 		return err
 	}
 	return answersAs(ctx, agents, own, holder)
@@ -58,8 +60,8 @@ func Adopt[A Named](ctx context.Context, agents func(hostname string) A, name, h
 
 // answersAs makes sure that it is the holder's agent that has the name: a
 // rename to a name that another still has looks done to the one who asked.
-func answersAs[A Named](ctx context.Context, agents func(hostname string) A, own, holder string) error {
-	st, err := agents(own).Status(ctx)
+func answersAs[A Named](ctx context.Context, agents func(hostname, holder string) A, own, holder string) error {
+	st, err := agents(own, holder).Status(ctx)
 	if err != nil {
 		return err
 	}
@@ -88,7 +90,7 @@ func (m *Mover) locate(ctx context.Context, name, holder string) (AgentAPI, erro
 	if err := Adopt(ctx, m.Agents, name, holder, m.Mesh.DeleteDeviceByHostname); err != nil {
 		return nil, fmt.Errorf("give the session its name: %w", err)
 	}
-	return m.Agents(containerName(name)), nil
+	return m.Agents(containerName(name), holder), nil
 }
 
 // promote gives a new agent the session's name, once its lease has moved.
@@ -97,7 +99,7 @@ func (m *Mover) promote(ctx context.Context, p *patience, name, holder string) e
 	m.say("Giving the session its name on the tailnet...")
 	return m.persist(ctx, p, "give the session its name", agentRefused, func(ctx context.Context) error {
 		// A client that has been told the new name would ask whoever has it.
-		if a := m.Agents(own + incoming); answers(ctx, a) {
+		if a := m.Agents(own+incoming, holder); answers(ctx, a) {
 			if err := a.Promote(ctx, own); err != nil {
 				return err
 			}

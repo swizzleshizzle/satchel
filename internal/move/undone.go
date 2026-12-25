@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"satchel/internal/atomicfile"
 	"satchel/internal/session"
 )
 
@@ -69,7 +70,7 @@ func (m *Mover) note(name string, u Undone) {
 	}
 	data, err := json.Marshal(u)
 	if err == nil {
-		err = writeAtomic(filepath.Join(m.UndoneDir, name), data)
+		err = atomicfile.Write(filepath.Join(m.UndoneDir, name), data)
 	}
 	if err != nil {
 		m.say("WARNING: could not note what the rollback has to do, should it be cut off: %v", err)
@@ -167,6 +168,7 @@ func (m *Mover) destroyNoted(ctx context.Context, u Undone) error {
 			continue
 		}
 		m.say("Instance %d is destroyed.", id)
+		m.ended(id, u.Label)
 	}
 	return errors.Join(failed...)
 }

@@ -13,11 +13,16 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"satchel/internal/agent"
+
+	"satchel/internal/proof"
 )
 
 var ctx = context.Background()
 
-const testKey = "tskey-auth-SECRET"
+const (
+	testKey   = "tskey-auth-SECRET"
+	testProof = "satchel-proof-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+)
 
 // recorder is a fake docker that keeps what it was asked and gives one answer.
 type recorder struct {
@@ -34,7 +39,7 @@ func (r *recorder) exec(_ context.Context, c Command) ([]byte, error) {
 func spec() ContainerSpec {
 	return ContainerSpec{
 		Name: "satchel-demo", Hostname: "satchel-demo", Image: "img:1",
-		Env:     map[string]string{"TS_AUTHKEY": testKey, "SATCHEL_SESSION": "demo"},
+		Env:     map[string]string{"TS_AUTHKEY": testKey, "SATCHEL_SESSION": "demo", "SATCHEL_PROOF": testProof},
 		BinPath: "/home/u/satchel",
 		Mounts:  []Mount{{Source: "/home/u/replica", Target: "/opt/satchel/replica-0"}},
 		GPUs:    true, MemoryGB: 8, ShmGB: 2, RunID: "r1",
@@ -50,18 +55,42 @@ func TestRunArgs(t *testing.T) {
 		"--memory", "8g", "--shm-size", "2g", "--stop-timeout", "660",
 		"-v", "/home/u/satchel:/opt/satchel/satchel:ro",
 		"-v", "/home/u/replica:/opt/satchel/replica-0",
-		"-e", "SATCHEL_HOSTNAME", "-e", "SATCHEL_SESSION", "-e", "TS_AUTHKEY",
+		"-e", "SATCHEL_HOSTNAME", "-e", "SATCHEL_PROOF", "-e", "SATCHEL_SESSION", "-e", "TS_AUTHKEY",
 		"img:1", "/opt/satchel/satchel", "agent", "serve",
 	}, r.calls[0].Args)
-	assert.Equal(t, []string{"SATCHEL_HOSTNAME=satchel-demo", "SATCHEL_SESSION=demo", "TS_AUTHKEY=" + testKey}, r.calls[0].Env)
+	assert.Equal(t, []string{"SATCHEL_HOSTNAME=satchel-demo", "SATCHEL_PROOF=" + testProof, "SATCHEL_SESSION=demo", "TS_AUTHKEY=" + testKey}, r.calls[0].Env)
 }
 
 func TestRunErrorsHoldNoSecret(t *testing.T) {
-	r := &recorder{err: errors.New("exit status 125: bad value " + testKey)}
+	r := &recorder{err: errors.New("exit status 125: bad value " + testKey + " " + testProof)}
 	err := NewDocker(r.exec).Run(ctx, spec())
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), testKey)
+	assert.NotContains(t, err.Error(), testProof)
 	assert.Contains(t, err.Error(), "bad value")
+}
+
+func TestProofSecretIsReadButNotShown(t *testing.T) {
+	r := &recorder{out: `["TS_AUTHKEY=` + testKey + `","SATCHEL_PROOF=` + testProof + `","PATH=/bin"]` + "\n"}
+	d := NewDocker(r.exec)
+	got, err := d.ProofSecret(ctx, "satchel-demo")
+	require.NoError(t, err)
+	assert.Equal(t, testProof, string(got))
+	assert.Equal(t, []string{"inspect", "--type", "container", "--format", "{{json .Config.Env}}", "satchel-demo"}, r.calls[0].Args)
+
+	for out, unknown := range map[string]bool{
+		`["TS_AUTHKEY=` + testKey + `"]`: true, `null`: true,
+		`["SATCHEL_PROOF=` + testProof + `x"]`: false, `["TS_AUTHKEY=` + testKey: false,
+	} {
+		r.out = out
+		_, err := d.ProofSecret(ctx, "satchel-demo")
+		require.Error(t, err)
+		assert.Equal(t, unknown, errors.Is(err, proof.ErrUnknown), out)
+		assert.NotContains(t, err.Error(), testKey)
+		assert.NotContains(t, err.Error(), testProof)
+	}
+	_, err = d.ProofSecret(ctx, "postgres")
+	assert.ErrorIs(t, err, ErrNotOurs)
 }
 
 func TestRekeyPutsKeyOnStdin(t *testing.T) {

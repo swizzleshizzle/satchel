@@ -33,6 +33,9 @@ const (
 	maxBody        = 64 << 10
 	maxAuthKey     = 1 << 10
 	maxStopID      = 64
+	maxProofReply  = 1 << 10
+
+	provePath = "/v1/prove"
 
 	// The states of an agent.
 	stateIdle         = "idle" // nothing has been restored or saved since it started
@@ -162,6 +165,15 @@ func (l *secretList) UnmarshalJSON(data []byte) error {
 		*l = append(*l, f)
 	}
 	return nil
+}
+
+// proofRequest asks the agent to prove which one it is. See package proof.
+type proofRequest struct {
+	Nonce []byte `json:"nonce"`
+}
+
+type proofReply struct {
+	Proof []byte `json:"proof"`
 }
 
 type stopRequest struct {

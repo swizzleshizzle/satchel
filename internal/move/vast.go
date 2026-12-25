@@ -10,8 +10,10 @@ import (
 	"satchel/internal/compat"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
+	"satchel/internal/proof"
 	"satchel/internal/provider/vast"
 	"satchel/internal/session"
+	"satchel/internal/starts"
 )
 
 const (
@@ -139,7 +141,7 @@ func HostReplicas(all []config.ReplicaConfig) []config.ReplicaConfig {
 
 func (v *toVast) upToLease(ctx context.Context) error {
 	m, container := v.m, containerName(v.name)
-	home := m.Agents(container)
+	home := m.Agents(container, "local")
 	var err error
 
 	// The agent keeps the storage limits it was last given.
@@ -207,7 +209,7 @@ func (v *toVast) holder() string { return fmt.Sprintf("vast:%d", v.instance) }
 func (v *toVast) setUpHost(ctx context.Context, secrets secretFiles) error {
 	m := v.m
 	v.step = "start the rented machine"
-	v.host = m.Agents(containerName(v.name) + incoming)
+	v.host = m.Agents(containerName(v.name)+incoming, v.holder())
 	m.say("Waiting for the rented machine to start and join the tailnet (up to %.0f minutes)...", idleWait.Minutes())
 	if _, err := v.host.WaitState(ctx, "idle", idleWait); err != nil {
 		return err
@@ -254,6 +256,12 @@ func (v *toVast) rent(ctx context.Context) error {
 		return err
 	}
 	m.hide(program.URL)
+	// Noted before there is a machine: what it runs on is added once it is known.
+	secret := proof.New()
+	m.hide(string(secret))
+	if err := m.Starts.Add(v.name, starts.Start{ID: v.label, Secret: secret}); err != nil {
+		return err
+	}
 	size := int64(-1)
 	// Only for the estimate of what the traffic will cost.
 	if saved, err := m.Data.Latest(ctx, v.name); err == nil {
@@ -264,7 +272,7 @@ func (v *toVast) rent(ctx context.Context) error {
 		Image: v.image, DiskGB: v.disk, Label: v.label, Onstart: vast.Onstart(program.Sum),
 		Env: map[string]string{
 			"SATCHEL_BIN_URL": program.URL, "TS_AUTHKEY": key,
-			"SATCHEL_SESSION": v.name, "SATCHEL_HOSTNAME": containerName(v.name) + incoming,
+			"SATCHEL_SESSION": v.name, "SATCHEL_HOSTNAME": containerName(v.name) + incoming, proof.Env: string(secret),
 		},
 	}, size)
 }
@@ -320,6 +328,8 @@ func (v *toVast) handOver(ctx context.Context) error {
 	if err := m.Runtime.Remove(ctx, name); err != nil {
 		failed = append(failed, fmt.Errorf("remove the old, paused container (do it yourself with `%s rm -f %s`): %w",
 			m.docker(), name, err))
+	} else if err := m.Starts.Retire(v.name, starts.Here); err != nil {
+		failed = append(failed, err)
 	}
 	// A rename to a name that the old device holds makes a third one, which
 	// nothing looks for.

@@ -19,9 +19,11 @@ import (
 	"satchel/internal/compat"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
+	"satchel/internal/proof"
 	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
+	"satchel/internal/starts"
 )
 
 const (
@@ -36,7 +38,10 @@ const (
 	rentedID    = 7
 )
 
-var errNoAnswer = errors.New("no answer")
+var (
+	errNoAnswer  = errors.New("no answer")
+	errNotProven = errors.New("not the agent that satchel started")
+)
 
 // machine is one copy of the session: a container here or a rented instance,
 // with its agent.
@@ -45,6 +50,7 @@ type machine struct {
 	node     string // the name it answers to on the tailnet, "" for none
 	hostname string // the name it believes it has
 	holder   string // what it was told it is
+	secret   proof.Secret
 	job      bool
 	snapshot string // the last it saved or restored
 	gone     bool
@@ -112,7 +118,7 @@ func newWorld(t *testing.T) *world {
 		},
 		settings: map[string]agent.Settings{}, pushed: map[string][]agent.SecretFile{},
 	}
-	here := &machine{id: "home", node: home, hostname: home, holder: "local", job: true, snapshot: "s0"}
+	here := &machine{id: "home", node: home, hostname: home, holder: "local", job: true, snapshot: "s0", secret: proof.New()}
 	w.containers[home], w.devices[home] = here, here
 	c := config.Default()
 	c.Replicas = []config.ReplicaConfig{
@@ -121,7 +127,8 @@ func newWorld(t *testing.T) *world {
 	}
 	w.m = &Mover{
 		Runtime: docker{w}, Provider: provider{w}, Mesh: tailnet{w}, Leases: leases{w}, Data: data{w}, Home: host{w},
-		Agents: func(hostname string) AgentAPI { return &peer{w: w, name: hostname} },
+		Agents: func(hostname, holder string) AgentAPI { return &peer{w: w, name: hostname, holder: holder} },
+		Starts: starts.New(t.TempDir()),
 		Cfg:    c,
 		Program: func(context.Context) (Program, error) {
 			return Program{URL: binLink, Sum: "cafe"}, w.event(context.Background(), "binURL")
@@ -141,7 +148,26 @@ func newWorld(t *testing.T) *world {
 		},
 		Now: w.clock,
 	}
+	w.started(starts.Start{ID: "run-home", Holder: "local", Secret: here.secret})
 	return w
+}
+
+// started notes a start of the session's agent, as home does.
+func (w *world) started(st starts.Start) {
+	w.t.Helper()
+	require.NoError(w.t, w.m.Starts.Add("demo", st))
+}
+
+// known returns what home knows, by holder.
+func (w *world) known() map[string]starts.Start {
+	w.t.Helper()
+	all, err := w.m.Starts.Of("demo")
+	require.NoError(w.t, err)
+	known := map[string]starts.Start{}
+	for _, st := range all {
+		known[st.Holder] = st
+	}
+	return known
 }
 
 func offer(id int64, computeCap int) vast.Offer {
@@ -153,7 +179,10 @@ func offer(id int64, computeCap int) vast.Offer {
 // earlier move.
 func (w *world) rented() *world {
 	w.replicas = [2]string{"vast:7", "vast:7"}
-	there := &machine{id: "rental", node: home, hostname: home, holder: "vast:7", job: w.ran, snapshot: "s0"}
+	there := &machine{id: "rental", node: home, hostname: home, holder: "vast:7", job: w.ran, snapshot: "s0",
+		secret: proof.New()}
+	require.NoError(w.t, w.m.Starts.Retire("demo", starts.Here))
+	w.started(starts.Start{ID: "satchel-demo-0badcafe", Holder: "vast:7", Secret: there.secret})
 	w.containers, w.devices = map[string]*machine{}, map[string]*machine{home: there}
 	w.instances[rentedID], w.labels[rentedID] = there, "satchel-demo-0badcafe"
 	w.onHost = []agent.SecretFile{{Path: "/root/.claude/.credentials.json", Mode: 0o600, Data: []byte(secretBytes),
@@ -326,7 +355,7 @@ func (w *world) noSecrets(err error) {
 	if err != nil {
 		text += err.Error()
 	}
-	for _, secret := range []string{mintedKey, "SIGNED", s3Secret, "access-KEY", secretBytes} {
+	for _, secret := range []string{mintedKey, "satchel-proof-", "SIGNED", s3Secret, "access-KEY", secretBytes} {
 		assert.NotContains(w.t, text, secret)
 	}
 }
@@ -444,7 +473,7 @@ func (w *world) boot(r vast.CreateRequest) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	name := r.Env["SATCHEL_HOSTNAME"]
-	x := &machine{id: "rental", node: name, hostname: name}
+	x := &machine{id: "rental", node: name, hostname: name, secret: proof.Secret(r.Env["SATCHEL_PROOF"])}
 	if w.devices[name] != nil {
 		x.node = name + "-1"
 	}
@@ -583,7 +612,11 @@ func (h host) Create(ctx context.Context, name, hostname, _ string, _ []runtime.
 		return err
 	}
 	h.w.mu.Lock()
-	x := &machine{id: "made", node: hostname, hostname: hostname}
+	x := &machine{id: "made", node: hostname, hostname: hostname, secret: proof.New()}
+	if err := h.w.m.Starts.Add(name, starts.Start{ID: "run-made", Holder: "local", Secret: x.secret}); err != nil {
+		h.w.mu.Unlock()
+		return err
+	}
 	h.w.containers[container], h.w.devices[hostname] = x, x
 	h.w.mu.Unlock()
 	err := setUp()
@@ -592,7 +625,7 @@ func (h host) Create(ctx context.Context, name, hostname, _ string, _ []runtime.
 		ctx := context.WithoutCancel(ctx)
 		removed := docker{h.w}.Remove(ctx, container)
 		if removed == nil {
-			removed = (tailnet{h.w}).forget(hostname)
+			removed = errors.Join((tailnet{h.w}).forget(hostname), h.w.m.Starts.Retire(name, starts.Here))
 		}
 		return errors.Join(err, removed)
 	}
@@ -614,10 +647,11 @@ func (h host) Wait(ctx context.Context, _ string, a AgentAPI, want string, timeo
 	return a.WaitState(ctx, want, timeout)
 }
 
-// peer is a client of whoever answers to a name, as the real one is.
+// peer is a client of whoever answers to a name, if that is the holder's agent,
+// as the real one is.
 type peer struct {
-	w    *world
-	name string
+	w            *world
+	name, holder string
 }
 
 // ask records the request and returns who got it.
@@ -636,7 +670,16 @@ func (p *peer) who() (*machine, error) {
 	if x == nil || x.gone || x.paused || p.w.offline() || strings.HasPrefix(x.id, "mute") {
 		return nil, errNoAnswer
 	}
-	return x, nil
+	secrets, err := p.w.m.Starts.Known("demo", p.holder).Secrets()
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range secrets {
+		if s == x.secret {
+			return x, nil
+		}
+	}
+	return nil, errNotProven
 }
 
 func (p *peer) Status(context.Context) (agent.Status, error) {

@@ -17,7 +17,7 @@ import (
 
 // find waits, for at most within, for the agent of the copy that holder has,
 // under either name a session's agent may have. See move.Find.
-func (h home) find(ctx context.Context, agents func(hostname string) sessionAgent, name, holder string,
+func (h home) find(ctx context.Context, agents func(hostname, holder string) sessionAgent, name, holder string,
 	within time.Duration) (sessionAgent, string, agent.Status, error) {
 	ctx, cancel := context.WithTimeout(ctx, within)
 	defer cancel()
@@ -36,7 +36,7 @@ func (h home) find(ctx context.Context, agents func(hostname string) sessionAgen
 
 // adopt makes up for the promote that a move could not do. The session's lock
 // must be held: the other name is also the one a running move's new agent has.
-func (h home) adopt(ctx context.Context, agents func(hostname string) sessionAgent, name, holder string) error {
+func (h home) adopt(ctx context.Context, agents func(hostname, holder string) sessionAgent, name, holder string) error {
 	fmt.Fprintln(h.errOut, "The session was never given its name on the tailnet; doing that now...")
 	if err := move.Adopt(ctx, agents, name, holder, h.forget); err != nil {
 		return fmt.Errorf("give the session its name (the agent answers as %s-incoming until then): %w",
@@ -132,7 +132,7 @@ func (h home) unfinished(ctx context.Context, name string) (bool, error) {
 func (h home) finish(ctx context.Context, name string) {
 	m := &move.Mover{
 		Runtime: h.containers, Provider: h.rentals, Leases: move.Stored{Store: h.store, Domain: h.domain},
-		Cfg: h.config, Log: h.errOut, UndoneDir: h.undoneDir(),
+		Starts: h.starts, Cfg: h.config, Log: h.errOut, UndoneDir: h.undoneDir(),
 	}
 	if err := m.Finish(ctx, name); err != nil {
 		fmt.Fprintln(h.errOut, "WARNING:", err)

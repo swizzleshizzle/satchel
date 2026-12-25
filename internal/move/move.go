@@ -20,6 +20,7 @@ import (
 	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
+	"satchel/internal/starts"
 )
 
 const (
@@ -109,12 +110,15 @@ type Mover struct {
 	Runtime  runtime.Runtime
 	Provider Provider
 	Mesh     Mesh
-	Agents   func(hostname string) AgentAPI
-	Leases   Leases
-	Cfg      config.Config
-	Program  func(ctx context.Context) (Program, error)
-	HomeCPU  func() (compat.Facts, error) // CPUFlags only
-	Log      io.Writer
+	// Agents returns a client that talks to the session's agent on holder and to
+	// no other, whatever answers to the hostname.
+	Agents  func(hostname, holder string) AgentAPI
+	Starts  *starts.Store // the agents that satchel has started
+	Leases  Leases
+	Cfg     config.Config
+	Program func(ctx context.Context) (Program, error)
+	HomeCPU func() (compat.Facts, error) // CPUFlags only
+	Log     io.Writer
 
 	Data Data
 	Home Home

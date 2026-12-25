@@ -20,6 +20,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"satchel/internal/proof"
 )
 
 const (
@@ -211,7 +213,7 @@ func (d *Docker) Run(ctx context.Context, spec ContainerSpec) error {
 	for _, name := range slices.Sorted(maps.Keys(env)) {
 		args = append(args, "-e", name)
 		values = append(values, name+"="+env[name])
-		if name == "TS_AUTHKEY" {
+		if name == "TS_AUTHKEY" || name == proof.Env {
 			secrets = append(secrets, env[name])
 		}
 	}
@@ -300,6 +302,34 @@ func (d *Docker) Binds(ctx context.Context, name string) ([]Mount, error) {
 		mounts = append(mounts, Mount{Source: parts[0], Target: parts[1]})
 	}
 	return mounts, nil
+}
+
+// ProofSecret returns the secret that the container's agent was started with, or
+// proof.ErrUnknown if it was given none. What docker says is never shown: it holds
+// the container's whole environment.
+func (d *Docker) ProofSecret(ctx context.Context, name string) (proof.Secret, error) {
+	if err := ours(name); err != nil {
+		return "", err
+	}
+	out, err := d.exec(ctx, Command{Args: []string{
+		"inspect", "--type", "container", "--format", "{{json .Config.Env}}", name}})
+	if err != nil {
+		return "", failed(ctx, "inspect "+name, err)
+	}
+	var env []string
+	if json.Unmarshal(out, &env) != nil {
+		return "", fmt.Errorf("docker inspect %s: unexpected answer", name)
+	}
+	for _, entry := range env {
+		if value, ok := strings.CutPrefix(entry, proof.Env+"="); ok {
+			secret, err := proof.Parse(value)
+			if err != nil {
+				return "", fmt.Errorf("the environment of %s: %w", name, err)
+			}
+			return secret, nil
+		}
+	}
+	return "", fmt.Errorf("%w: the container %s was made without a secret for it, as by an older satchel", proof.ErrUnknown, name)
 }
 
 // ReadFile reads a file out of a running container.

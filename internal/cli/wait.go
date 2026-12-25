@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"satchel/internal/agent"
+	"satchel/internal/proof"
 )
 
 // Waiting for the agent in a container of this machine.
@@ -85,7 +86,7 @@ func (h home) printable(text string) string {
 			text = strings.ReplaceAll(text, secret, "[redacted]")
 		}
 	}
-	text = tailnetKey.ReplaceAllString(text, "[redacted]")
+	text = proof.Redact(tailnetKey.ReplaceAllString(text, "[redacted]"))
 	lines := strings.Split(strings.TrimSpace(text), "\n")
 	for i, line := range lines {
 		if len(line) > maxLogLine {

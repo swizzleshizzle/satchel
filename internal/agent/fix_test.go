@@ -118,9 +118,8 @@ func TestRekeyNeedsAPositiveAnswer(t *testing.T) {
 }
 
 func TestClientDoesNotKeepConnections(t *testing.T) {
-	c := NewClient(nil, "satchel-demo")
 	// A connection to a node that has been rekeyed is dead without saying so.
-	assert.True(t, c.http.Transport.(*http.Transport).DisableKeepAlives)
+	assert.True(t, over(nil, wait).Transport.(*http.Transport).DisableKeepAlives)
 }
 
 func TestStatusPollHasItsOwnTimeout(t *testing.T) {
@@ -152,7 +151,7 @@ func losingReplies(t *testing.T, h *harness) *Client {
 	api := h.s.handler(allowAll)
 	var mu sync.Mutex
 	lost := false
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return newTestClient(at(startAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		lose := !lost && r.URL.Path == "/v1/job/stop"
 		lost = lost || lose
@@ -162,13 +161,7 @@ func losingReplies(t *testing.T, h *harness) *Client {
 			panic(http.ErrAbortHandler)
 		}
 		api.ServeHTTP(w, r)
-	}))
-	t.Cleanup(srv.Close)
-	c := NewClient(func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
-	}, "satchel-demo")
-	c.poll = tick
-	return c
+	}))))
 }
 
 func TestStopJobSurvivesALostReply(t *testing.T) {
@@ -392,7 +385,8 @@ func TestRefusalsKeepTheirKind(t *testing.T) {
 }
 
 func TestWaitStateGivesUpWhenItCannotHappen(t *testing.T) {
-	c := newHarness(t).serve(func(*http.Request) bool { return false })
+	// Only what an agent says that has proved itself is a refusal.
+	c := newHarness(t).serve(func(r *http.Request) bool { return r.URL.Path == provePath })
 	_, err := c.WaitState(t.Context(), "ready", wait)
 	require.ErrorContains(t, err, "403")
 	assert.NotErrorIs(t, err, context.DeadlineExceeded)

@@ -42,7 +42,9 @@ func TestToVastHappyPathOrder(t *testing.T) {
 	assert.Equal(t, 100, r.DiskGB)
 	assert.Equal(t, vast.Onstart("cafe"), r.Onstart)
 	assert.Regexp(t, `^satchel-demo-[0-9a-f]{8}$`, r.Label)
-	assert.Equal(t, map[string]string{"SATCHEL_BIN_URL": binLink, "TS_AUTHKEY": mintedKey,
+	secret := r.Env["SATCHEL_PROOF"]
+	assert.Regexp(t, "^satchel-proof-[0-9a-f]{64}$", secret)
+	assert.Equal(t, map[string]string{"SATCHEL_BIN_URL": binLink, "TS_AUTHKEY": mintedKey, "SATCHEL_PROOF": secret,
 		"SATCHEL_SESSION": "demo", "SATCHEL_HOSTNAME": arriving}, r.Env)
 	assert.False(t, w.settings[arriving].NewSession)
 	assert.Equal(t, image, w.settings[arriving].BaseImage)

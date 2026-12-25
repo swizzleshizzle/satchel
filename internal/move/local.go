@@ -149,7 +149,7 @@ func (l *toLocal) upToLease(ctx context.Context) error {
 		return fmt.Errorf("the new snapshot names another image than the one before: %q", image)
 	}
 	l.step = "start the session here"
-	l.arriving = m.Agents(container + incoming)
+	l.arriving = m.Agents(container+incoming, "local")
 	// The lease moves within setUp, so that the container is removed if it does not.
 	return m.Home.Create(ctx, l.name, container+incoming, l.image, l.mounts, func() error {
 		return l.setUp(ctx)
@@ -277,9 +277,10 @@ func (l *toLocal) handOver(ctx context.Context) error {
 	cancel()
 	if err != nil {
 		m.say("Could not destroy instance %d, trying again: %v", l.instance, err)
-		go func() { destroyed <- m.destroy(ctx, l.instance) }()
+		go func() { destroyed <- m.destroy(ctx, l.instance, "") }()
 	} else {
 		m.say("Instance %d is destroyed.", l.instance)
+		m.ended(l.instance, "")
 		destroyed <- nil
 	}
 	// Through the name that only the container here has: the host may still have

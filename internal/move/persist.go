@@ -8,6 +8,7 @@ import (
 	"satchel/internal/agent"
 	"satchel/internal/job"
 	"satchel/internal/mesh"
+	"satchel/internal/proof"
 	"satchel/internal/provider/vast"
 	"satchel/internal/session"
 )
@@ -67,7 +68,7 @@ func agentRefused(err error) bool {
 	if errors.Is(err, agent.ErrBusy) {
 		return false
 	}
-	if errors.Is(err, job.ErrNoJob) || errors.Is(err, agent.ErrNotConfigured) {
+	if errors.Is(err, proof.ErrUnknown) || errors.Is(err, job.ErrNoJob) || errors.Is(err, agent.ErrNotConfigured) {
 		return true
 	}
 	code := agent.Answer(err)

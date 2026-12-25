@@ -111,6 +111,9 @@ func (m *Mover) rentFirst(ctx context.Context, v *toVast, offers []vast.Offer, r
 		case err == nil:
 			v.instance, v.offer = id, o
 			m.say("Rented instance %d; it is billing from now.", id)
+			if err := m.Starts.SetHolder(v.name, v.label, v.holder()); err != nil {
+				return err
+			}
 			return ctx.Err()
 		// Before all else: a machine may be billing, whatever the reason was.
 		case errors.Is(err, vast.ErrCreateUnclear):

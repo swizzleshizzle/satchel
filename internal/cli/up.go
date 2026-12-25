@@ -152,7 +152,7 @@ func (h home) upFresh(ctx context.Context, name, image string, d crypt.Domain, t
 	if err := h.checkImage(ctx, m.BaseImage); err != nil {
 		return err
 	}
-	agents, done, err := h.connect(ctx)
+	agents, done, err := h.connect(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -161,7 +161,7 @@ func (h home) upFresh(ctx context.Context, name, image string, d crypt.Domain, t
 		return err
 	}
 	err = h.create(ctx, name, containerName(name), m.BaseImage, mounts, func() error {
-		a := agents(containerName(name))
+		a := agents(containerName(name), "local")
 		fmt.Fprintln(h.out, "Waiting for the agent...")
 		if _, err := h.waitAgent(ctx, containerName(name), a, "idle", idleWait); err != nil {
 			return err
@@ -191,7 +191,7 @@ func (h home) upStopped(ctx context.Context, name string, d crypt.Domain, state 
 	if err != nil {
 		return err
 	}
-	agents, done, err := h.connect(ctx)
+	agents, done, err := h.connect(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -282,7 +282,7 @@ func (h home) setUp(ctx context.Context, a sessionAgent, name string, d crypt.Do
 
 // started waits for the agent of a container that was just started, which may be
 // one that was never given its name.
-func (h home) started(ctx context.Context, agents func(hostname string) sessionAgent, name string) (sessionAgent, error) {
+func (h home) started(ctx context.Context, agents func(hostname, holder string) sessionAgent, name string) (sessionAgent, error) {
 	container := containerName(name)
 	either := &eitherName{h: h, agents: agents, name: name}
 	if _, err := h.waitAgent(ctx, container, either, "", idleWait); err != nil {
@@ -293,13 +293,13 @@ func (h home) started(ctx context.Context, agents func(hostname string) sessionA
 			return nil, err
 		}
 	}
-	return agents(container), nil
+	return agents(container, "local"), nil
 }
 
 // eitherName waits, as waitAgent does, for an answer under either name.
 type eitherName struct {
 	h        home
-	agents   func(hostname string) sessionAgent
+	agents   func(hostname, holder string) sessionAgent
 	name     string
 	hostname string // the one that answered
 }
@@ -315,7 +315,7 @@ func (e *eitherName) WaitState(ctx context.Context, _ string, timeout time.Durat
 // tailnet, as a bare `docker restart` makes it.
 func (h home) upRunning(ctx context.Context, name string, d crypt.Domain, image string) error {
 	container := containerName(name)
-	agents, done, err := h.connect(ctx)
+	agents, done, err := h.connect(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -343,7 +343,7 @@ func (h home) upRunning(ctx context.Context, name string, d crypt.Domain, image 
 
 // reconnect gives a new key, and today's settings, to the agent of a running
 // container that does not answer and that is known to be the session.
-func (h home) reconnect(ctx context.Context, agents func(hostname string) sessionAgent, name string, d crypt.Domain,
+func (h home) reconnect(ctx context.Context, agents func(hostname, holder string) sessionAgent, name string, d crypt.Domain,
 	image string) error {
 	container := containerName(name)
 	replicas, err := h.asMade(ctx, name)
@@ -360,7 +360,7 @@ func (h home) reconnect(ctx context.Context, agents func(hostname string) sessio
 			return err
 		}
 	}
-	a := agents(container)
+	a := agents(container, "local")
 	return h.setUp(ctx, a, name, d, image, replicas, func() (agent.Status, error) { return h.hear(ctx, a) })
 }
 
@@ -379,7 +379,7 @@ func (h home) notReconnected(name string, err error) error {
 // this machine's can be running: the lock is held.
 func (h home) upPaused(ctx context.Context, name string, takeLease func() error) error {
 	container := containerName(name)
-	agents, done, err := h.connect(ctx)
+	agents, done, err := h.connect(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -409,7 +409,7 @@ func (h home) upPaused(ctx context.Context, name string, takeLease func() error)
 
 // rejoin gives a new key to an agent that a pause has cost its place in the
 // tailnet, and waits for it.
-func (h home) rejoin(ctx context.Context, agents func(hostname string) sessionAgent, name string) (string,
+func (h home) rejoin(ctx context.Context, agents func(hostname, holder string) sessionAgent, name string) (string,
 	agent.Status, error) {
 	container := containerName(name)
 	// The old device would keep the name.
@@ -460,7 +460,7 @@ func (h home) takeBack(ctx context.Context, name string, d crypt.Domain, state r
 	takeLease func() error) error {
 	container := containerName(name)
 	if state.Status == "running" {
-		agents, done, err := h.connect(ctx)
+		agents, done, err := h.connect(ctx, name)
 		if err != nil {
 			return err
 		}
@@ -470,7 +470,7 @@ func (h home) takeBack(ctx context.Context, name string, d crypt.Domain, state r
 		if err != nil && (noted || here) {
 			if err = h.reconnect(ctx, agents, name, d, state.Image); err == nil {
 				hostname = container
-				st, err = h.hear(ctx, agents(container))
+				st, err = h.hear(ctx, agents(container, "local"))
 			}
 			if err != nil && !noted {
 				return h.notReconnected(name, err)

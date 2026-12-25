@@ -22,9 +22,11 @@ import (
 	"satchel/internal/config"
 	"satchel/internal/crypt"
 	"satchel/internal/job"
+	"satchel/internal/proof"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
 	"satchel/internal/snapshot"
+	"satchel/internal/starts"
 	"satchel/internal/store"
 )
 
@@ -70,6 +72,10 @@ type rig struct {
 	answers  map[string]agent.Status
 	promoted []string
 	binds    []runtime.Mount
+	secret   proof.Secret // of the container here
+	inspects int          // how often that was read from docker
+	// asked is what home would accept as each agent that was asked for, by hostname.
+	asked map[string]proof.Known
 }
 
 // named is the agent asked for under one hostname.
@@ -103,7 +109,7 @@ func (a named) Promote(_ context.Context, hostname string) error {
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
-	r := &rig{t: t, fail: map[string]error{}}
+	r := &rig{t: t, fail: map[string]error{}, secret: proof.New(), asked: map[string]proof.Known{}}
 	replica, bin := t.TempDir(), t.TempDir()+"/satchel"
 	require.NoError(t, os.WriteFile(bin, []byte("x"), 0o700))
 	c := config.Default()
@@ -116,15 +122,16 @@ func newRig(t *testing.T) *rig {
 		nil, chunker.Pol(c.ChunkerPol))
 	r.binds = []runtime.Mount{{Source: replica, Target: replicaTarget + "0"}}
 	r.h = home{
-		config: c, store: st, containers: r, bin: bin, dir: t.TempDir(),
+		config: c, store: st, containers: r, bin: bin, dir: t.TempDir(), starts: starts.New(t.TempDir()),
 		domain: func(name string) (crypt.Domain, error) {
 			return crypt.SessionDomain(crypt.Key{1}, name), session.ValidName(name)
 		},
-		join: func(context.Context) (func(string) sessionAgent, func() error, error) {
+		join: func(context.Context) (func(string, proof.Known) sessionAgent, func() error, error) {
 			if err := r.event("join"); err != nil {
 				return nil, nil, err
 			}
-			return func(hostname string) sessionAgent {
+			return func(hostname string, known proof.Known) sessionAgent {
+				r.asked[hostname] = known
 				assert.Contains(t, []string{"satchel-demo", "satchel-demo-incoming"}, hostname)
 				return named{r, hostname}
 			}, func() error { return r.event("leave") }, nil
@@ -147,11 +154,20 @@ func (r *rig) event(name string) error {
 
 func (r *rig) Run(_ context.Context, s runtime.ContainerSpec) error {
 	r.specs = append(r.specs, s)
+	// Or a kill now would leave a container that home does not know.
+	secrets, knownErr := r.h.starts.Known("demo", "local").Secrets()
+	assert.NoError(r.t, knownErr)
+	assert.Equal(r.t, map[string]proof.Secret{s.RunID: proof.Secret(s.Env[proof.Env])}, secrets)
 	err := r.event("run")
 	if err == nil {
 		r.state = runtime.State{Status: "running", Image: s.Image, RunID: s.RunID}
+		r.secret = proof.Secret(s.Env[proof.Env])
 	}
 	return err
+}
+func (r *rig) ProofSecret(context.Context, string) (proof.Secret, error) {
+	r.inspects++
+	return r.secret, r.fail["proofSecret"]
 }
 func (r *rig) Start(context.Context, string) error {
 	err := r.event("start")
@@ -255,6 +271,7 @@ func (r *rig) noSecrets(err error) {
 	text := r.out.String() + r.errOut.String() + fmt.Sprint(err)
 	assert.NotContains(r.t, text, mintedKey)
 	assert.NotContains(r.t, text, s3Secret)
+	assert.NotContains(r.t, text, "satchel-proof-")
 }
 
 func TestNew(t *testing.T) {
@@ -268,7 +285,9 @@ func TestNew(t *testing.T) {
 	assert.Equal(t, "satchel-demo", spec.Name)
 	assert.Equal(t, "satchel-demo", spec.Hostname)
 	assert.Equal(t, image, spec.Image)
-	assert.Equal(t, map[string]string{"SATCHEL_SESSION": "demo", "TS_AUTHKEY": mintedKey}, spec.Env)
+	secret := spec.Env["SATCHEL_PROOF"]
+	assert.Regexp(t, "^satchel-proof-[0-9a-f]{64}$", secret)
+	assert.Equal(t, map[string]string{"SATCHEL_SESSION": "demo", "TS_AUTHKEY": mintedKey, "SATCHEL_PROOF": secret}, spec.Env)
 	assert.True(t, spec.GPUs)
 	assert.Equal(t, [2]int{8, 2}, [2]int{spec.MemoryGB, spec.ShmGB})
 	assert.Equal(t, r.h.bin, spec.BinPath)
@@ -338,6 +357,9 @@ func TestNewCleansUpAndCanBeRunAgain(t *testing.T) {
 			assert.Contains(t, r.events, "remove")
 			assert.Equal(t, []string{"satchel-demo", "satchel-demo"}, r.forgot)
 			r.noSecrets(err)
+			left, startsErr := r.h.starts.Of("demo")
+			require.NoError(t, startsErr)
+			assert.Empty(t, left, "of a container that has been removed")
 
 			r.fail, r.events, r.h.containers = map[string]error{}, nil, r
 			require.NoError(t, r.newSession())
@@ -377,9 +399,9 @@ func TestNewCleansUpAfterCtrlC(t *testing.T) {
 	r := newRig(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	join := r.h.join
-	r.h.join = func(ctx context.Context) (func(string) sessionAgent, func() error, error) {
+	r.h.join = func(ctx context.Context) (func(string, proof.Known) sessionAgent, func() error, error) {
 		_, leave, err := join(ctx)
-		return func(string) sessionAgent { return cancels{r, cancel} }, leave, err
+		return func(string, proof.Known) sessionAgent { return cancels{r, cancel} }, leave, err
 	}
 	// The rig's Remove fails the test if it is given the cancelled context.
 	assert.ErrorIs(t, runNew(ctx, r.h, "demo", ""), context.Canceled)
@@ -746,9 +768,9 @@ func (d dies) WaitState(ctx context.Context, _ string, _ time.Duration) (agent.S
 func TestAnExitedContainerIsNotWaitedFor(t *testing.T) {
 	r := newRig(t)
 	join := r.h.join
-	r.h.join = func(ctx context.Context) (func(string) sessionAgent, func() error, error) {
+	r.h.join = func(ctx context.Context) (func(string, proof.Known) sessionAgent, func() error, error) {
 		_, leave, err := join(ctx)
-		return func(string) sessionAgent { return dies{r} }, leave, err
+		return func(string, proof.Known) sessionAgent { return dies{r} }, leave, err
 	}
 	r.h.containers = exits{r}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -862,7 +884,7 @@ func TestNothingIsForgottenIfAContainerAppears(t *testing.T) {
 func TestNewForgetsNothingIfAContainerAppearsWhileJoining(t *testing.T) {
 	r := newRig(t)
 	join := r.h.join
-	r.h.join = func(ctx context.Context) (func(string) sessionAgent, func() error, error) {
+	r.h.join = func(ctx context.Context) (func(string, proof.Known) sessionAgent, func() error, error) {
 		r.state = runtime.State{Status: "running", Image: "img", RunID: "theirs"}
 		return join(ctx)
 	}
@@ -875,7 +897,7 @@ func TestNewForgetsNothingIfAContainerAppearsWhileJoining(t *testing.T) {
 func TestNothingIsForgottenIfTheStoppedContainerWasStarted(t *testing.T) {
 	r := stopped(t)
 	join := r.h.join
-	r.h.join = func(ctx context.Context) (func(string) sessionAgent, func() error, error) {
+	r.h.join = func(ctx context.Context) (func(string, proof.Known) sessionAgent, func() error, error) {
 		r.state.Status = "running"
 		return join(ctx)
 	}

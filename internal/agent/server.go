@@ -22,6 +22,7 @@ import (
 
 	"satchel/internal/envdiff"
 	"satchel/internal/job"
+	"satchel/internal/proof"
 	"satchel/internal/session"
 )
 
@@ -43,24 +44,33 @@ var validHostname = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 type Options struct {
 	Session, Hostname string
 	AuthKey           string // a tailnet key; may be empty if the node has joined before
+	Proof             proof.Secret
 }
 
-// FromEnv reads the options from the environment, and takes the auth key out of
-// it so that nothing started later can inherit it.
+// FromEnv reads the options from the environment, and takes the secrets out of it
+// so that nothing started later can inherit them.
 func FromEnv() (Options, error) {
 	o := Options{
 		Session:  os.Getenv("SATCHEL_SESSION"),
 		Hostname: os.Getenv("SATCHEL_HOSTNAME"),
 		AuthKey:  os.Getenv("TS_AUTHKEY"),
 	}
-	if err := os.Unsetenv("TS_AUTHKEY"); err != nil {
-		return Options{}, fmt.Errorf("unset TS_AUTHKEY: %w", err)
+	secret, badSecret := proof.Parse(os.Getenv(proof.Env))
+	o.Proof = secret
+	for _, name := range []string{"TS_AUTHKEY", proof.Env} {
+		if err := os.Unsetenv(name); err != nil {
+			return Options{}, fmt.Errorf("unset %s: %w", name, err)
+		}
 	}
 	if err := session.ValidName(o.Session); err != nil {
 		return Options{}, fmt.Errorf("SATCHEL_SESSION: %w", err)
 	}
 	if !validHostname.MatchString(o.Hostname) {
 		return Options{}, fmt.Errorf("SATCHEL_HOSTNAME: %q is not a hostname", o.Hostname)
+	}
+	if badSecret != nil {
+		return Options{}, fmt.Errorf("%s: %w. Without it home would refuse this agent; a container of an older satchel has none",
+			proof.Env, badSecret)
 	}
 	return o, nil
 }
@@ -80,6 +90,7 @@ type Server struct {
 	joinTimeout, retryMin, retryMax                         time.Duration
 
 	session string
+	proof   proof.Secret
 
 	// ctx is what operations run under; cancel ends them.
 	ctx    context.Context
@@ -141,6 +152,7 @@ func New(o Options) *Server {
 		retryMax:       5 * time.Minute,
 
 		session:  o.Session,
+		proof:    o.Proof,
 		hostname: o.Hostname,
 		authKey:  o.AuthKey,
 		state:    stateIdle,
@@ -149,7 +161,7 @@ func New(o Options) *Server {
 		rekeys:   make(chan rekey),
 		stops:    map[string]*Stopped{},
 	}
-	s.keepOut(o.AuthKey)
+	s.keepOut(o.AuthKey, string(o.Proof))
 	return s
 }
 

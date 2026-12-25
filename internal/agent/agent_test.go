@@ -30,6 +30,7 @@ import (
 	"satchel/internal/envdiff"
 	"satchel/internal/job"
 	"satchel/internal/mesh"
+	"satchel/internal/proof"
 	"satchel/internal/snapshot"
 	"satchel/internal/store"
 )
@@ -47,6 +48,61 @@ var (
 	cliPeer  = mesh.Peer{Tags: []string{"tag:satchel-cli"}}
 	userPeer = mesh.Peer{Login: "you@example.com"}
 )
+
+// testProof is the secret of every agent in these tests, and testPeer the address
+// at which home reaches them.
+var testProof = proof.New()
+
+const testPeer = "127.0.0.1"
+
+// knows is home's record of one agent.
+type knows proof.Secret
+
+func (k knows) Secrets() (map[string]proof.Secret, error) {
+	return map[string]proof.Secret{"start": proof.Secret(k)}, nil
+}
+func (knows) Proven(string, string) error { return nil }
+
+// network has one peer, whatever name is asked for.
+type network struct {
+	asked func(hostname string)
+	dial  func(ctx context.Context) (net.Conn, error)
+}
+
+func (n network) LookupSession(_ context.Context, hostname string) ([]string, error) {
+	if n.asked != nil {
+		n.asked(hostname)
+	}
+	return []string{testPeer}, nil
+}
+
+func (n network) DialSession(ctx context.Context, _, _ string) (net.Conn, string, error) {
+	conn, err := n.dial(ctx)
+	return conn, "device", err
+}
+
+// at is a network whose peer is srv.
+func at(srv *httptest.Server) network {
+	return network{dial: func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	}}
+}
+
+// startAPI serves h as an agent serves its API.
+func startAPI(t *testing.T, h http.Handler) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(h)
+	srv.Config.ConnContext = arrivedAt
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func newTestClient(n Network) *Client {
+	c := NewClient(n, knows(testProof), "satchel-demo")
+	c.poll = tick
+	return c
+}
 
 func TestMain(m *testing.M) {
 	// The agent logs what it does, which is noise here.
@@ -193,7 +249,7 @@ func newHarness(t *testing.T) *harness {
 
 	h := &harness{t: t, root: filepath.Join(tmp, "root")}
 	require.NoError(t, os.MkdirAll(h.root, 0o755))
-	s := New(Options{Session: "demo", Hostname: "satchel-demo", AuthKey: "tskey-first"})
+	s := New(Options{Session: "demo", Hostname: "satchel-demo", AuthKey: "tskey-first", Proof: testProof})
 	s.Root = h.root
 	s.ShmDir = filepath.Join(tmp, "shm")
 	s.basePath = filepath.Join(tmp, "lib", "base.json")
@@ -284,9 +340,8 @@ func (h *harness) serving() bool {
 }
 
 // dial reaches the newest node, under whatever name.
-func (h *harness) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+func (h *harness) dial(ctx context.Context) (net.Conn, error) {
 	h.mu.Lock()
-	h.dialled = append(h.dialled, addr)
 	var control net.Addr
 	for _, n := range h.nodes {
 		n.mu.Lock()
@@ -299,26 +354,22 @@ func (h *harness) dial(ctx context.Context, network, addr string) (net.Conn, err
 	if control == nil {
 		return nil, errors.New("no node")
 	}
-	return (&net.Dialer{}).DialContext(ctx, network, control.String())
+	return (&net.Dialer{}).DialContext(ctx, "tcp", control.String())
 }
 
 func (h *harness) client() *Client {
-	c := NewClient(h.dial, "satchel-demo")
-	c.poll = tick
-	return c
+	return newTestClient(network{dial: h.dial, asked: func(hostname string) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.dialled = append(h.dialled, hostname)
+	}})
 }
 
 // serve serves the API without a tailnet, behind gate.
 func (h *harness) serve(gate Gate) *Client {
 	h.t.Helper()
 	require.NoError(h.t, h.s.load())
-	srv := httptest.NewServer(h.s.handler(gate))
-	h.t.Cleanup(srv.Close)
-	c := NewClient(func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
-	}, "satchel-demo")
-	c.poll = tick
-	return c
+	return newTestClient(at(startAPI(h.t, h.s.handler(gate))))
 }
 
 func allowAll(*http.Request) bool { return true }
@@ -370,14 +421,16 @@ func status(t *testing.T, c *Client, method, path, body string) int {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), method, "http://satchel-demo:7777"+path, strings.NewReader(body))
 	require.NoError(t, err)
-	resp, err := c.http.Do(req)
+	conn, _, err := c.net.DialSession(t.Context(), testPeer, controlPort)
+	require.NoError(t, err)
+	resp, err := over(conn, wait).Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	return resp.StatusCode
 }
 
 var endpoints = []struct{ method, path string }{
-	{"GET", "/v1/status"}, {"GET", "/v1/facts"}, {"POST", "/v1/configure"}, {"POST", "/v1/secrets"}, {"GET", "/v1/secrets"},
+	{"POST", provePath}, {"GET", "/v1/status"}, {"GET", "/v1/facts"}, {"POST", "/v1/configure"}, {"POST", "/v1/secrets"}, {"GET", "/v1/secrets"},
 	{"POST", "/v1/restore"}, {"POST", "/v1/snapshot"}, {"POST", "/v1/promote"},
 	{"POST", "/v1/job/start"}, {"POST", "/v1/job/resume"}, {"POST", "/v1/job/stop"},
 }
@@ -439,7 +492,7 @@ func TestControlRefusesConnectionWithoutAddress(t *testing.T) {
 func TestNothingWorksBeforeConfigure(t *testing.T) {
 	c := newHarness(t).serve(allowAll)
 	for _, e := range endpoints {
-		if e.path == "/v1/status" || e.path == "/v1/facts" || e.path == "/v1/configure" {
+		if e.path == "/v1/status" || e.path == "/v1/facts" || e.path == "/v1/configure" || e.path == provePath {
 			continue
 		}
 		assert.Equal(t, http.StatusConflict, status(t, c, e.method, e.path, "{}"), e.path)
@@ -715,7 +768,11 @@ func answers(t *testing.T, fail int, reply func(w http.ResponseWriter, r *http.R
 	t.Helper()
 	var mu sync.Mutex
 	dials := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := startAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == provePath {
+			New(Options{Proof: testProof}).handleProve(w, r)
+			return
+		}
 		mu.Lock()
 		fail--
 		failing := fail >= 0
@@ -726,8 +783,7 @@ func answers(t *testing.T, fail int, reply func(w http.ResponseWriter, r *http.R
 		}
 		reply(w, r)
 	}))
-	t.Cleanup(srv.Close)
-	c := NewClient(func(ctx context.Context, network, _ string) (net.Conn, error) {
+	return newTestClient(network{dial: func(ctx context.Context) (net.Conn, error) {
 		mu.Lock()
 		dials++
 		first := dials == 1
@@ -735,10 +791,8 @@ func answers(t *testing.T, fail int, reply func(w http.ResponseWriter, r *http.R
 		if first {
 			return nil, errors.New("no such host")
 		}
-		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
-	}, "satchel-demo")
-	c.poll = tick
-	return c
+		return at(srv).dial(ctx)
+	}})
 }
 
 func reply(body string) func(http.ResponseWriter, *http.Request) {
@@ -1166,21 +1220,25 @@ func TestPromoteKeepsNode(t *testing.T) {
 	assert.Equal(t, "satchel-final", waitState(t, c, "idle").Hostname)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	assert.Equal(t, "satchel-final:7777", h.dialled[len(h.dialled)-1])
+	assert.Equal(t, "satchel-final", h.dialled[len(h.dialled)-1])
 }
 
 func TestAuthKeyLeavesTheEnvironment(t *testing.T) {
 	t.Setenv("SATCHEL_SESSION", "demo")
 	t.Setenv("SATCHEL_HOSTNAME", "satchel-demo")
 	t.Setenv("TS_AUTHKEY", "tskey-once")
+	t.Setenv("SATCHEL_PROOF", string(testProof))
 	opts, err := FromEnv()
 	require.NoError(t, err)
-	assert.Equal(t, Options{Session: "demo", Hostname: "satchel-demo", AuthKey: "tskey-once"}, opts)
-	_, there := os.LookupEnv("TS_AUTHKEY")
-	assert.False(t, there)
+	assert.Equal(t, Options{Session: "demo", Hostname: "satchel-demo", AuthKey: "tskey-once", Proof: testProof}, opts)
+	for _, name := range []string{"TS_AUTHKEY", "SATCHEL_PROOF"} {
+		_, there := os.LookupEnv(name)
+		assert.False(t, there, name)
+	}
 
-	for name, value := range map[string]string{"SATCHEL_SESSION": "No/t", "SATCHEL_HOSTNAME": ""} {
+	for name, value := range map[string]string{"SATCHEL_SESSION": "No/t", "SATCHEL_HOSTNAME": "", "SATCHEL_PROOF": "guess"} {
 		t.Run(name, func(t *testing.T) {
+			t.Setenv("SATCHEL_PROOF", string(testProof))
 			t.Setenv(name, value)
 			_, err := FromEnv()
 			assert.ErrorContains(t, err, name)

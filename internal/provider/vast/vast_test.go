@@ -79,6 +79,8 @@ func jsonBody(t *testing.T, r recorded) map[string]any {
 	return m
 }
 
+const testProof = "satchel-proof-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 func createRequest() CreateRequest {
 	return CreateRequest{
 		Image:   "example/image:1",
@@ -90,6 +92,7 @@ func createRequest() CreateRequest {
 			"TS_AUTHKEY":       testAuthKey,
 			"SATCHEL_SESSION":  "work",
 			"SATCHEL_HOSTNAME": "satchel-work",
+			"SATCHEL_PROOF":    testProof,
 		},
 	}
 }
@@ -345,7 +348,7 @@ func TestCreate(t *testing.T) {
 		"label":          testLabel,
 		"onstart":        Onstart("cafe"),
 		"cancel_unavail": true,
-		"env": "-e SATCHEL_BIN_URL='" + testBinURL + "' -e SATCHEL_HOSTNAME='satchel-work'" +
+		"env": "-e SATCHEL_BIN_URL='" + testBinURL + "' -e SATCHEL_HOSTNAME='satchel-work' -e SATCHEL_PROOF='" + testProof + "'" +
 			" -e SATCHEL_SESSION='work' -e TS_AUTHKEY='" + testAuthKey + "'",
 	}, jsonBody(t, reqs[0]))
 }
@@ -367,6 +370,20 @@ func refused(t *testing.T, change func(*CreateRequest)) {
 func TestCreateSendsOnlyAllowedEnv(t *testing.T) {
 	refused(t, func(r *CreateRequest) { r.Env["AWS_SECRET_ACCESS_KEY"] = "x" })
 	refused(t, func(r *CreateRequest) { r.Env["TS_AUTHKEY"] = testAuthKey + "'" })
+	refused(t, func(r *CreateRequest) { r.Env["SATCHEL_PROOF"] = "" })
+	refused(t, func(r *CreateRequest) { r.Env["SATCHEL_PROOF"] = testProof + "0" })
+}
+
+func TestCreateErrorsHoldNoProofSecret(t *testing.T) {
+	for _, status := range []int{400, 500} {
+		// Shortened, it is not found as a whole.
+		for _, said := range []string{testProof, testProof[:40], strings.ToUpper(testProof)} {
+			c, _ := reply(t, status, `{"success": false, "msg": "bad env `+said+`"}`)
+			_, err := c.Create(context.Background(), 1, createRequest())
+			require.Error(t, err)
+			assert.NotContains(t, strings.ToLower(err.Error()), testProof[14:40])
+		}
+	}
 }
 
 func TestCreateRefusesBadRequest(t *testing.T) {

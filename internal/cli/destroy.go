@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
+	"satchel/internal/starts"
 )
 
 func newDestroyCmd() *cobra.Command {
@@ -140,7 +142,8 @@ func runDestroy(ctx context.Context, out io.Writer, c config.Config, dir string,
 		defer unlock()
 	}
 	m := &move.Mover{
-		Runtime: here, Provider: provider, Leases: stored, Cfg: c, Log: out, UndoneDir: h.undoneDir(),
+		Runtime: here, Provider: provider, Starts: starts.New(filepath.Join(dir, startsFolder)), Leases: stored,
+		Cfg: c, Log: out, UndoneDir: h.undoneDir(),
 	}
 	// A rollback left this machine: the lease may name it, though the session is
 	// the container here.
