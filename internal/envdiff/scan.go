@@ -1,6 +1,7 @@
 package envdiff
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 	"unicode/utf8"
 )
 
@@ -76,14 +78,32 @@ func (b *BaseIndex) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// ErrBusy means the filesystem was still changing after every attempt to scan it.
+var ErrBusy = errors.New("filesystem kept changing during the scan")
+
+// errChanged marks an attempt during which the tree changed shape.
+var errChanged = errors.New("changed during the scan")
+
+const scanAttempts = 3
+
+// Kernels stamp files from a clock that only ticks every few milliseconds, so two
+// changes within one tick leave the same ctime. A stamp is trusted to show the
+// next change only once it is older than any tick.
+const settleTime = 20 * time.Millisecond
+
+// Tests use these to change the tree at exact moments: after a folder has been
+// listed, and between a folder's lstat and its opening.
+var onListed, onOpen func(p string)
+
 // Scan records every regular file, folder and symlink under root that is not
-// excluded. It fails rather than return a partial index, because whatever is
-// missing from a scan looks deleted.
+// excluded. The root itself is not an entry. It fails rather than return a
+// partial index, because whatever is missing from a scan looks deleted, and
+// returns ErrBusy if the entries of its folders would not hold still.
 func Scan(root string, ex Excludes) (BaseIndex, error) {
 	if err := ex.validate(); err != nil {
 		return nil, err
 	}
-	// WalkDir would not descend into a symlinked root and would report nothing.
+	root = filepath.Clean(root)
 	info, err := os.Lstat(root)
 	if err != nil {
 		return nil, fmt.Errorf("scan root: %w", err)
@@ -91,83 +111,184 @@ func Scan(root string, ex Excludes) (BaseIndex, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("scan root %s: not a folder", root)
 	}
-
-	index := BaseIndex{}
-	err = filepath.WalkDir(root, func(full string, d fs.DirEntry, walkErr error) error {
-		p, err := containerPath(root, full)
-		if err != nil {
-			return err
-		}
-		if walkErr != nil {
-			if p != "/" && errors.Is(walkErr, fs.ErrNotExist) {
-				delete(index, p) // recorded just before its listing failed
-				return nil
-			}
-			return walkErr
-		}
-		if ex.Match(p) {
-			// SkipDir on a file would also skip the rest of its folder.
-			if d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		st, keep, err := statEntry(full, d)
-		if errors.Is(err, fs.ErrNotExist) && p != "/" {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if keep {
-			index[p] = st
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("scan %s: %w", root, err)
+	// Entries are reached through it; without it every one would seem to vanish.
+	if _, err := os.Stat(fdDir); err != nil {
+		return nil, fmt.Errorf("scan needs /proc: %w", err)
 	}
-	return index, nil
+
+	for attempt := 1; ; attempt++ {
+		index, err := scanStable(root, ex)
+		switch {
+		case err == nil:
+			return index, nil
+		case !errors.Is(err, errChanged):
+			return nil, fmt.Errorf("scan %s: %w", root, err)
+		case attempt == scanAttempts:
+			return nil, fmt.Errorf("scan %s: %w: %w", root, ErrBusy, err)
+		}
+	}
 }
 
-// containerPath turns a path under root into the path the session sees.
-func containerPath(root, full string) (string, error) {
-	rel, err := filepath.Rel(root, full)
+// scanStable walks the tree once and then checks that no folder gained, lost or
+// renamed an entry meanwhile. Nothing less will do: a file renamed from a folder
+// not yet listed into one already listed is never seen to disappear.
+func scanStable(root string, ex Excludes) (BaseIndex, error) {
+	folder, err := openFolder(root)
 	if err != nil {
-		return "", fmt.Errorf("locate %s under %s: %w", full, root, err)
+		return nil, err
 	}
-	if rel == "." {
-		return "/", nil
+	w := walker{ex: ex, index: BaseIndex{}, folders: map[string]syscall.Timespec{}}
+	// An error opening the root stays fatal: a missing root is not a busy filesystem.
+	statted, err := folder.Stat()
+	if err == nil {
+		err = w.enter(folder, "", statted)
 	}
-	return "/" + rel, nil
+	if err := errors.Join(err, folder.Close()); err != nil {
+		return nil, err
+	}
+	// ctime, unlike mtime, cannot be put back by whatever changed the folder.
+	for p, was := range w.folders {
+		info, err := os.Lstat(root + p)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", cmp.Or(p, "/"), changed(err))
+		}
+		if sys, ok := info.Sys().(*syscall.Stat_t); !ok || sys.Ctim != was {
+			return nil, fmt.Errorf("%s: %w", cmp.Or(p, "/"), errChanged)
+		}
+	}
+	return w.index, nil
 }
 
-// statEntry reports keep=false for sockets, pipes and devices.
-func statEntry(full string, d fs.DirEntry) (st FileStat, keep bool, err error) {
-	if !slices.Contains([]fs.FileMode{0, fs.ModeDir, fs.ModeSymlink}, d.Type()) {
-		return FileStat{}, false, nil
+type walker struct {
+	ex    Excludes
+	index BaseIndex
+	// folders holds each listed folder's ctime from just before its listing; the
+	// root's key is "".
+	folders map[string]syscall.Timespec
+}
+
+// Entries are addressed through the open handle of their folder, so that no part
+// of the path can be swapped for a symlink and followed somewhere excluded.
+const fdDir = "/proc/self/fd"
+
+func openFolder(name string) (*os.File, error) {
+	return os.OpenFile(name, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+}
+
+// changed marks errors that mean the entry is no longer what it was.
+func changed(err error) error {
+	for _, target := range []error{fs.ErrNotExist, syscall.ENOTDIR, syscall.ELOOP} {
+		if errors.Is(err, target) {
+			return fmt.Errorf("%w: %w", errChanged, err)
+		}
 	}
-	info, err := d.Info()
+	return err
+}
+
+// record adds the listed entries of the open folder at p, and all below them.
+func (w *walker) record(folder *os.File, p string, entries []fs.DirEntry) error {
+	if onListed != nil {
+		onListed(cmp.Or(p, "/"))
+	}
+	for _, entry := range entries {
+		child := p + "/" + entry.Name()
+		if w.ex.Match(child) {
+			continue
+		}
+		if err := w.add(fmt.Sprintf("%s/%d/%s", fdDir, folder.Fd(), entry.Name()), child, entry.Type()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *walker) add(via, p string, listed fs.FileMode) error {
+	info, err := os.Lstat(via)
 	if err != nil {
-		return FileStat{}, false, err
+		return fmt.Errorf("%s: %w", p, changed(err))
+	}
+	kind := info.Mode().Type()
+	if kind != listed {
+		return fmt.Errorf("%s: %w", p, errChanged)
+	}
+	if kind != 0 && kind != fs.ModeDir && kind != fs.ModeSymlink {
+		return nil // sockets, pipes and devices
 	}
 	sys, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return FileStat{}, false, fmt.Errorf("read owner of %s: unsupported filesystem", full)
+		return fmt.Errorf("read owner of %s: unsupported filesystem", p)
 	}
-	st = FileStat{
+	st := FileStat{
 		Mode:  info.Mode(),
 		Size:  info.Size(),
 		MTime: info.ModTime().UnixNano(),
 		UID:   int(sys.Uid),
 		GID:   int(sys.Gid),
 	}
-	if info.Mode().Type() == fs.ModeSymlink {
-		if st.Link, err = os.Readlink(full); err != nil {
-			return FileStat{}, false, err
+	if kind == fs.ModeSymlink {
+		if st.Link, err = os.Readlink(via); err != nil {
+			// EINVAL: no longer a symlink.
+			if errors.Is(err, syscall.EINVAL) {
+				err = errChanged
+			}
+			return fmt.Errorf("%s: %w", p, changed(err))
 		}
 	}
-	return st, true, nil
+	w.index[p] = st
+	if kind != fs.ModeDir {
+		return nil
+	}
+
+	if onOpen != nil {
+		onOpen(p)
+	}
+	folder, err := openFolder(via)
+	if err != nil {
+		return fmt.Errorf("%s: %w", p, changed(err))
+	}
+	err = w.enter(folder, p, info)
+	return errors.Join(err, folder.Close())
+}
+
+// enter walks an opened folder after checking it is the one that was statted.
+func (w *walker) enter(folder *os.File, p string, statted fs.FileInfo) error {
+	name := cmp.Or(p, "/")
+	opened, ctime, err := statFolder(folder)
+	if err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	if !os.SameFile(statted, opened) {
+		return fmt.Errorf("%s: %w", name, errChanged)
+	}
+	if age := time.Since(time.Unix(ctime.Unix())); age < settleTime {
+		time.Sleep(min(settleTime-age, settleTime))
+		_, after, err := statFolder(folder)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		if after != ctime {
+			return fmt.Errorf("%s: %w", name, errChanged)
+		}
+	}
+	w.folders[p] = ctime
+
+	entries, err := folder.ReadDir(-1)
+	if err != nil {
+		return fmt.Errorf("%s: %w", name, changed(err))
+	}
+	return w.record(folder, p, entries)
+}
+
+func statFolder(folder *os.File) (fs.FileInfo, syscall.Timespec, error) {
+	info, err := folder.Stat()
+	if err != nil {
+		return nil, syscall.Timespec{}, err
+	}
+	sys, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, syscall.Timespec{}, errors.New("unsupported filesystem")
+	}
+	return info, sys.Ctim, nil
 }
 
 // Kind says how a path differs from the base scan.
@@ -187,6 +308,8 @@ type Change struct {
 }
 
 // Diff compares what is under root now with base. The result is sorted by path.
+// A file that has been replaced by a socket, pipe or device counts as Deleted,
+// since those are not captured. It returns ErrBusy as Scan does.
 func Diff(root string, base BaseIndex, ex Excludes) ([]Change, error) {
 	current, err := Scan(root, ex)
 	if err != nil {

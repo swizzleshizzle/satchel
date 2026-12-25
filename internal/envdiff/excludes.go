@@ -23,10 +23,18 @@ func DefaultExcludes() Excludes {
 		"/usr/lib/x86_64-linux-gnu/libcuda*",
 		"/usr/lib/x86_64-linux-gnu/libnvidia*",
 		"/usr/lib/x86_64-linux-gnu/libnvcuvid*",
+		"/usr/lib/x86_64-linux-gnu/libnvoptix*",
+		"/usr/lib/x86_64-linux-gnu/lib*_nvidia*",
+		"/usr/lib/x86_64-linux-gnu/vdpau/libvdpau_nvidia*",
+		"/usr/lib/x86_64-linux-gnu/libdxcore.so",
+		"/usr/lib/i386-linux-gnu/libcuda*",
+		"/usr/lib/i386-linux-gnu/libnvidia*",
+		"/usr/lib/firmware/nvidia/",
 		"/usr/bin/nvidia-*",
 		"/var/lib/satchel/", "/opt/satchel/", "/var/log/satchel.log",
 		"/root/.claude/.credentials.json", "/root/.netrc", "/root/.git-credentials",
 		"/root/.cache/huggingface/hub/", "/root/.cache/huggingface/token",
+		"/root/.cache/huggingface/stored_tokens",
 		"/var/cache/apt/",
 	}
 }
@@ -65,6 +73,9 @@ func matchPattern(pattern, p string) bool {
 
 func (e Excludes) validate() error {
 	for _, pattern := range e {
+		if !strings.HasPrefix(pattern, "/") {
+			return fmt.Errorf("exclude pattern %q must start with /", pattern)
+		}
 		if _, err := path.Match(pattern, ""); err != nil {
 			return fmt.Errorf("exclude pattern %q: %w", pattern, err)
 		}

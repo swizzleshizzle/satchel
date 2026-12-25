@@ -2,6 +2,7 @@ package envdiff
 
 import (
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"net"
 	"os"
@@ -119,9 +120,13 @@ func TestDefaultExcludesList(t *testing.T) {
 		"/proc/", "/sys/", "/dev/", "/run/", "/tmp/", "/var/tmp/", "/mnt/", "/media/", "/lost+found/",
 		"/etc/hostname", "/etc/hosts", "/etc/resolv.conf", "/etc/mtab", "/root/.ssh/", "/etc/ssh/ssh_host_*",
 		"/usr/lib/wsl/", "/usr/lib/x86_64-linux-gnu/libcuda*", "/usr/lib/x86_64-linux-gnu/libnvidia*",
-		"/usr/lib/x86_64-linux-gnu/libnvcuvid*", "/usr/bin/nvidia-*", "/var/lib/satchel/", "/opt/satchel/",
+		"/usr/lib/x86_64-linux-gnu/libnvcuvid*", "/usr/lib/x86_64-linux-gnu/libnvoptix*",
+		"/usr/lib/x86_64-linux-gnu/lib*_nvidia*", "/usr/lib/x86_64-linux-gnu/vdpau/libvdpau_nvidia*",
+		"/usr/lib/x86_64-linux-gnu/libdxcore.so", "/usr/lib/i386-linux-gnu/libcuda*",
+		"/usr/lib/i386-linux-gnu/libnvidia*", "/usr/lib/firmware/nvidia/", "/usr/bin/nvidia-*", "/var/lib/satchel/", "/opt/satchel/",
 		"/var/log/satchel.log", "/root/.claude/.credentials.json", "/root/.netrc", "/root/.git-credentials",
-		"/root/.cache/huggingface/hub/", "/root/.cache/huggingface/token", "/var/cache/apt/",
+		"/root/.cache/huggingface/hub/", "/root/.cache/huggingface/token",
+		"/root/.cache/huggingface/stored_tokens", "/var/cache/apt/",
 	}, DefaultExcludes())
 	for _, pat := range DefaultExcludes() {
 		_, err := path.Match(pat, "")
@@ -140,6 +145,10 @@ func TestDefaultExcludesSecretsAndDrivers(t *testing.T) {
 		"/etc/ssh/ssh_host_ed25519_key",
 		"/root/.cache/huggingface/token",
 		"/proc/1/status",
+		"/usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.0",
+		"/usr/lib/x86_64-linux-gnu/vdpau/libvdpau_nvidia.so.1",
+		"/usr/lib/firmware/nvidia/1.0/gsp.bin",
+		"/root/.cache/huggingface/stored_tokens",
 	} {
 		assert.True(t, ex.Match(p), p)
 	}
@@ -164,6 +173,15 @@ func TestMatchCoversChildren(t *testing.T) {
 	}
 	for _, p := range []string{"/procfoo", "/usr/bin/nvidia", "/etc/hosts.allow", "/home/a/b/.ssh"} {
 		assert.False(t, ex.Match(p), p)
+	}
+}
+
+func TestRejectsRelativePattern(t *testing.T) {
+	for _, pattern := range []string{"", "root/.ssh/", "*.key"} {
+		_, err := Scan(t.TempDir(), Excludes{pattern})
+		assert.ErrorContains(t, err, "must start with /", "%q", pattern)
+		_, err = Diff(t.TempDir(), BaseIndex{}, Excludes{pattern})
+		assert.ErrorContains(t, err, "must start with /", "%q", pattern)
 	}
 }
 
@@ -202,18 +220,15 @@ func TestScanContinuesAfterExcludedFile(t *testing.T) {
 	assert.Contains(t, idx, "/root/.zshrc")
 }
 
-func TestContainerPath(t *testing.T) {
-	for _, tc := range []struct{ root, p, want string }{
-		{"/", "/", "/"},
-		{"/", "/etc/hosts", "/etc/hosts"},
-		{"/srv/x", "/srv/x", "/"},
-		{"/srv/x", "/srv/x/etc/hosts", "/etc/hosts"},
-		{"/srv/x/", "/srv/x/etc", "/etc"},
-	} {
-		got, err := containerPath(tc.root, tc.p)
-		require.NoError(t, err)
-		assert.Equal(t, tc.want, got, "%s in %s", tc.p, tc.root)
-	}
+func TestScanRootIsNotAnEntry(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "etc/f", "x")
+	// Keys must not depend on how the root is written.
+	base := scan(t, root+"/", nil)
+	assert.ElementsMatch(t, []string{"/etc", "/etc/f"}, keys(base))
+
+	require.NoError(t, os.Chmod(root, 0o700))
+	assert.Empty(t, diff(t, root, base, nil))
 }
 
 func TestScanDoesNotFollowSymlinks(t *testing.T) {
@@ -223,7 +238,7 @@ func TestScanDoesNotFollowSymlinks(t *testing.T) {
 	require.NoError(t, os.Symlink("/nowhere", filepath.Join(root, "dangling")))
 
 	idx := scan(t, root, nil)
-	assert.ElementsMatch(t, []string{"/", "/real", "/real/file", "/dirlink", "/dangling"}, keys(idx))
+	assert.ElementsMatch(t, []string{"/real", "/real/file", "/dirlink", "/dangling"}, keys(idx))
 	assert.Equal(t, fs.ModeSymlink, idx["/dirlink"].Mode.Type())
 	assert.Equal(t, "real", idx["/dirlink"].Link)
 	assert.Equal(t, "/nowhere", idx["/dangling"].Link)
@@ -284,7 +299,7 @@ func TestScanSkipsSpecialFiles(t *testing.T) {
 	require.NoError(t, err)
 	defer l.Close()
 
-	assert.ElementsMatch(t, []string{"/", "/regular"}, keys(scan(t, root, nil)))
+	assert.ElementsMatch(t, []string{"/regular"}, keys(scan(t, root, nil)))
 }
 
 func TestScanFailsOnUnreadableFolder(t *testing.T) {
@@ -320,46 +335,31 @@ func TestScanSkipsVanishingEntries(t *testing.T) {
 	// A session keeps writing while it is scanned.
 	root := t.TempDir()
 	put(t, root, "stable", "x")
-	churn := filepath.Join(root, "churn")
-
-	stop, done := make(chan struct{}), make(chan error, 1)
-	go func() {
-		// Each name keeps its type, so "not found" is the only error the scan can meet.
-		cycle := func() error {
-			for i := range 20 {
-				dir := filepath.Join(churn, strconv.Itoa(i))
-				if err := os.MkdirAll(dir, 0o755); err != nil {
-					return err
-				}
-				if err := os.WriteFile(filepath.Join(dir, "f"), nil, 0o644); err != nil {
-					return err
-				}
-				if err := os.Symlink("f", filepath.Join(dir, "l")); err != nil {
-					return err
-				}
+	// Each name keeps its type, so a scan can only meet entries that are gone.
+	defer churn(t, func() error {
+		for i := range 20 {
+			dir := filepath.Join(root, "churn", strconv.Itoa(i))
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return err
 			}
-			return os.RemoveAll(churn)
-		}
-		for {
-			select {
-			case <-stop:
-				done <- nil
-				return
-			default:
+			if err := os.WriteFile(filepath.Join(dir, "f"), nil, 0o644); err != nil {
+				return err
 			}
-			if err := cycle(); err != nil {
-				done <- err
-				return
+			if err := os.Symlink("f", filepath.Join(dir, "l")); err != nil {
+				return err
 			}
 		}
-	}()
-	defer func() {
-		close(stop)
-		assert.NoError(t, <-done)
-	}()
+		time.Sleep(churnPause)
+		err := os.RemoveAll(filepath.Join(root, "churn"))
+		time.Sleep(churnPause)
+		return err
+	})()
 
 	for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); {
 		idx, err := Scan(root, nil)
+		if errors.Is(err, ErrBusy) {
+			continue
+		}
 		require.NoError(t, err)
 		require.Contains(t, idx, "/stable")
 	}
@@ -370,4 +370,232 @@ func TestMatchDoesNotAllocate(t *testing.T) {
 	assert.Zero(t, testing.AllocsPerRun(100, func() {
 		ex.Match("/usr/lib/python3/dist-packages/pkg/module.py")
 	}))
+}
+
+// setHook installs fn for one test.
+func setHook(t *testing.T, hook *func(string), fn func(string)) {
+	t.Helper()
+	*hook = fn
+	t.Cleanup(func() { *hook = nil })
+}
+
+// once runs fn the first time the hook fires for dir.
+func once(dir string, fn func()) func(string) {
+	done := false
+	return func(p string) {
+		if p == dir && !done {
+			done = true
+			fn()
+		}
+	}
+}
+
+// secretTree has an excluded folder holding a key, and an ordinary folder that a
+// link to it can replace.
+func secretTree(t *testing.T) (root string, swap func()) {
+	t.Helper()
+	root = t.TempDir()
+	put(t, root, "secret/key", "k")
+	put(t, root, "work/d/mine", "m")
+	d := filepath.Join(root, "work/d")
+	return root, func() {
+		require.NoError(t, os.Rename(d, d+".old"))
+		require.NoError(t, os.Symlink("../secret", d))
+	}
+}
+
+func TestScanNeverListsThroughALinkThatReplacedAFolder(t *testing.T) {
+	for name, hook := range map[string]*func(string){
+		"after the parent was listed":  &onListed,
+		"after the folder was statted": &onOpen,
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, swap := secretTree(t)
+			at := "/work"
+			if hook == &onOpen {
+				at = "/work/d"
+			}
+			setHook(t, hook, once(at, swap))
+
+			idx := scan(t, root, Excludes{"/secret/"})
+			assert.NotContains(t, idx, "/work/d/key")
+			assert.Equal(t, fs.ModeSymlink, idx["/work/d"].Mode.Type())
+			assert.Contains(t, idx, "/work/d.old/mine")
+		})
+	}
+}
+
+func TestScanSeesContentsOfAFolderThatReplacedAFile(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "d/x", "file")
+	setHook(t, &onListed, once("/d", func() {
+		require.NoError(t, os.Remove(filepath.Join(root, "d/x")))
+		put(t, root, "d/x/inside", "y")
+	}))
+
+	assert.Contains(t, scan(t, root, nil), "/d/x/inside")
+}
+
+func TestScanDropsAFileThatBecameAPipe(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "f", "file")
+	base := scan(t, root, nil)
+	setHook(t, &onListed, once("/", func() {
+		require.NoError(t, os.Remove(filepath.Join(root, "f")))
+		require.NoError(t, syscall.Mkfifo(filepath.Join(root, "f"), 0o600))
+	}))
+
+	assert.Equal(t, []Change{{"/f", Deleted}}, diff(t, root, base, nil))
+}
+
+func TestDiffRenameIntoAListedFolderIsNotABareDeletion(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "a/other", "o")
+	put(t, root, "b/f", "data")
+	base := scan(t, root, nil)
+	// Neither folder's listing holds the file, and no listed name goes missing.
+	setHook(t, &onListed, once("/a", func() {
+		require.NoError(t, os.Rename(filepath.Join(root, "b/f"), filepath.Join(root, "a/f")))
+	}))
+
+	assert.Equal(t, []Change{{"/a/f", Added}, {"/b/f", Deleted}}, diff(t, root, base, nil))
+}
+
+// renameOnEveryListing moves a file between two names, the first n times the root
+// is listed, so that the listed name is always gone when the scan looks for it.
+func renameOnEveryListing(t *testing.T, root string, n int) *int {
+	t.Helper()
+	names := []string{filepath.Join(root, "f"), filepath.Join(root, "g")}
+	put(t, root, "f", "x")
+	calls := new(int)
+	setHook(t, &onListed, func(p string) {
+		if p == "/" && *calls < n {
+			require.NoError(t, os.Rename(names[*calls%2], names[(*calls+1)%2]))
+			*calls++
+		}
+	})
+	return calls
+}
+
+func TestScanRetriesUntilStable(t *testing.T) {
+	root := t.TempDir()
+	calls := renameOnEveryListing(t, root, scanAttempts-1)
+
+	idx := scan(t, root, nil)
+	assert.Equal(t, scanAttempts-1, *calls)
+	assert.Equal(t, []string{"/f"}, keys(idx))
+}
+
+func TestScanAndDiffGiveUpWhenBusy(t *testing.T) {
+	root := t.TempDir()
+	calls := renameOnEveryListing(t, root, 100)
+
+	idx, err := Scan(root, nil)
+	assert.ErrorIs(t, err, ErrBusy)
+	assert.Nil(t, idx)
+	assert.Equal(t, 3, *calls)
+
+	_, err = Diff(root, BaseIndex{}, nil)
+	assert.ErrorIs(t, err, ErrBusy)
+}
+
+// Longer than a scan of these small trees, so that some scans finish and their
+// results get checked, and short enough that others are interrupted.
+const churnPause = 60 * time.Millisecond
+
+// churn runs cycle in a loop until the returned function is called.
+func churn(t *testing.T, cycle func() error) (stop func()) {
+	t.Helper()
+	quit, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-quit:
+				done <- nil
+				return
+			default:
+			}
+			if err := cycle(); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	return func() {
+		close(quit)
+		assert.NoError(t, <-done)
+	}
+}
+
+func TestScanUnderLinkSwapsNeverEntersTheExcludedFolder(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "secret/key", "k")
+	for i := range 20 {
+		put(t, root, "work/d/mine"+strconv.Itoa(i), "m")
+	}
+	d := filepath.Join(root, "work/d")
+	pause := time.Duration(0)
+	defer churn(t, func() error {
+		// Alternates between swapping without rest and standing still.
+		pause = churnPause - pause
+		err := errors.Join(
+			os.Rename(d, d+".old"),
+			os.Symlink("../secret", d),
+			os.Remove(d),
+			os.Rename(d+".old", d),
+		)
+		time.Sleep(pause)
+		return err
+	})()
+
+	for deadline := time.Now().Add(1500 * time.Millisecond); time.Now().Before(deadline); {
+		idx, err := Scan(root, Excludes{"/secret/"})
+		if errors.Is(err, ErrBusy) {
+			continue
+		}
+		require.NoError(t, err)
+		for p := range idx {
+			require.NotEqual(t, "key", path.Base(p), p)
+		}
+	}
+}
+
+func TestScanUnderRenamesNeverLosesTheFile(t *testing.T) {
+	root := t.TempDir()
+	for i := range 50 {
+		put(t, root, "a/other"+strconv.Itoa(i), "o")
+		put(t, root, "b/other"+strconv.Itoa(i), "o")
+	}
+	put(t, root, "a/moving", "data")
+	a, b := filepath.Join(root, "a/moving"), filepath.Join(root, "b/moving")
+	defer churn(t, func() error {
+		if err := os.Rename(a, b); err != nil {
+			return err
+		}
+		time.Sleep(churnPause)
+		err := os.Rename(b, a)
+		time.Sleep(churnPause)
+		return err
+	})()
+
+	for deadline := time.Now().Add(1500 * time.Millisecond); time.Now().Before(deadline); {
+		idx, err := Scan(root, nil)
+		if errors.Is(err, ErrBusy) {
+			continue
+		}
+		require.NoError(t, err)
+		_, inA := idx["/a/moving"]
+		_, inB := idx["/b/moving"]
+		require.True(t, inA || inB, "the file is in neither folder")
+	}
+}
+
+func TestDiffReportsAFileReplacedBySpecialFileAsDeleted(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "f", "x")
+	base := scan(t, root, nil)
+	require.NoError(t, os.Remove(filepath.Join(root, "f")))
+	require.NoError(t, syscall.Mkfifo(filepath.Join(root, "f"), 0o600))
+
+	assert.Equal(t, []Change{{"/f", Deleted}}, diff(t, root, base, nil))
 }
