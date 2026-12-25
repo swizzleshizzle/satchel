@@ -1,0 +1,525 @@
+// Package snapshot saves what a session has changed in its filesystem since the
+// base image, and writes it back onto a fresh copy of that image.
+//
+// An index holds regular files, folders and symlinks, with their mode, owner and
+// modification time. Sockets, pipes and devices are left out. Hard links become
+// separate files, extended attributes (file capabilities among them) are not
+// kept, and the holes of sparse files are filled with zeros.
+//
+// Nothing here follows a symlink below the root it is given, and nothing stored
+// is ever deleted.
+package snapshot
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"math"
+	"os"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/restic/chunker"
+	"golang.org/x/sys/unix"
+
+	"satchel/internal/crypt"
+	"satchel/internal/envdiff"
+	"satchel/internal/store"
+)
+
+// Entry is one path that differs from the base image.
+type Entry struct {
+	Path     string
+	Mode     fs.FileMode
+	MTime    int64 // unix nanos
+	Size     int64 // of a regular file: the bytes its chunks hold
+	UID, GID int
+	Link     string     `json:",omitempty"`
+	Chunks   []crypt.ID `json:",omitempty"`
+	Deleted  bool       `json:",omitempty"` // then only Path means anything
+}
+
+// Index is every difference from the base image, sorted by path.
+type Index struct{ Entries []Entry }
+
+// Paths and link targets are arbitrary bytes, which JSON strings cannot hold.
+// Those that are not UTF-8 are encoded as envdiff.BaseIndex encodes them. A real
+// path starts with "/", so the prefix is unambiguous.
+const rawPathPrefix = "base64:"
+
+type plainEntry Entry // without the methods
+
+type storedEntry struct {
+	plainEntry
+	RawLink []byte `json:",omitempty"`
+}
+
+// MarshalJSON keeps names that are not valid UTF-8 intact.
+func (e Entry) MarshalJSON() ([]byte, error) {
+	s := storedEntry{plainEntry: plainEntry(e)}
+	if !utf8.ValidString(e.Link) {
+		s.Link, s.RawLink = "", []byte(e.Link)
+	}
+	if !utf8.ValidString(e.Path) {
+		s.Path = rawPathPrefix + base64.StdEncoding.EncodeToString([]byte(e.Path))
+	}
+	return json.Marshal(s)
+}
+
+// UnmarshalJSON reverses MarshalJSON.
+func (e *Entry) UnmarshalJSON(data []byte) error {
+	var s storedEntry
+	if err := json.Unmarshal(data, &s); err != nil {
+		return fmt.Errorf("decode index entry: %w", err)
+	}
+	if encoded, ok := strings.CutPrefix(s.Path, rawPathPrefix); ok {
+		raw, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return fmt.Errorf("decode index path %q: %w", s.Path, err)
+		}
+		s.Path = string(raw)
+	}
+	if s.RawLink != nil {
+		s.Link = string(s.RawLink)
+	}
+	*e = Entry(s.plainEntry)
+	return nil
+}
+
+// Manifest describes one snapshot. It is stored last, so that a snapshot is only
+// visible once everything it refers to is stored.
+type Manifest struct {
+	ID, Session, Parent, Host, BaseImage string
+	Created                              time.Time
+	Index                                []crypt.ID // the chunks of the index
+}
+
+const (
+	idTimeLayout = "20060102T150405Z"
+	idRandom     = 4 // bytes
+	idLength     = len(idTimeLayout) + 1 + 2*idRandom
+)
+
+// NewID returns an ID that sorts by time and, if parent is an ID, after it: the
+// clock of a rented host can be behind that of the host that made the parent.
+func NewID(now time.Time, parent string) string {
+	at := now.UTC().Truncate(time.Second)
+	// Within one second the random part would decide, so that is not after.
+	if was, ok := idTime(parent); ok && !at.After(was) {
+		at = was.Add(time.Second)
+	}
+	var suffix [idRandom]byte
+	rand.Read(suffix[:]) // never returns an error: it crashes the program instead
+	return at.Format(idTimeLayout) + "-" + hex.EncodeToString(suffix[:])
+}
+
+// idTime returns the time in id, if id is a snapshot ID.
+func idTime(id string) (time.Time, bool) {
+	if len(id) != idLength || id[len(idTimeLayout)] != '-' {
+		return time.Time{}, false
+	}
+	suffix := id[len(idTimeLayout)+1:]
+	if raw, err := hex.DecodeString(suffix); err != nil || hex.EncodeToString(raw) != suffix {
+		return time.Time{}, false
+	}
+	at, err := time.Parse(idTimeLayout, id[:len(idTimeLayout)])
+	return at, err == nil
+}
+
+// ErrNoSnapshot reports a session that has never been saved.
+var ErrNoSnapshot = errors.New("no snapshot")
+
+// snapshotPrefix is where a session's manifests are.
+func snapshotPrefix(session string) (string, error) {
+	if session == "" || strings.Contains(session, "/") {
+		return "", fmt.Errorf("invalid session name %q", session)
+	}
+	return "snapshots/" + session + "/", nil
+}
+
+// Save stores the index and then the manifest, which makes the snapshot visible.
+// The chunks idx names must be stored already, as Capture leaves them.
+//
+// An error does not always mean that nothing became visible: a manifest that
+// reached one replica and not another is a complete snapshot.
+func Save(ctx context.Context, st *store.Store, d crypt.Domain, m Manifest, idx Index) error {
+	prefix, err := snapshotPrefix(m.Session)
+	if err != nil {
+		return fmt.Errorf("save snapshot: %w", err)
+	}
+	// Latest passes over other names.
+	if _, ok := idTime(m.ID); !ok {
+		return fmt.Errorf("save snapshot: %q is not a snapshot ID", m.ID)
+	}
+	if m.Parent != "" && m.ID <= m.Parent {
+		return fmt.Errorf("save snapshot %s: it does not sort after its parent %s", m.ID, m.Parent)
+	}
+	if _, err := checkEntries(idx.Entries); err != nil {
+		return fmt.Errorf("save snapshot %s: %w", m.ID, err)
+	}
+	data, err := json.Marshal(idx)
+	if err != nil {
+		return fmt.Errorf("save snapshot %s: encode index: %w", m.ID, err)
+	}
+	if m.Index, _, err = st.PutBlob(ctx, d, bytes.NewReader(data)); err != nil {
+		return fmt.Errorf("save snapshot %s: index: %w", m.ID, err)
+	}
+	if err := st.PutSealed(ctx, d, prefix+m.ID, m); err != nil {
+		return fmt.Errorf("save snapshot %s: manifest: %w", m.ID, err)
+	}
+	return nil
+}
+
+// Latest returns the session's newest snapshot, or ErrNoSnapshot. If the newest
+// cannot be read it fails: going back to an older one would silently lose work.
+func Latest(ctx context.Context, st *store.Store, d crypt.Domain, session string) (Manifest, Index, error) {
+	prefix, err := snapshotPrefix(session)
+	if err != nil {
+		return Manifest{}, Index{}, fmt.Errorf("find latest snapshot: %w", err)
+	}
+	names, err := st.List(ctx, prefix)
+	if err != nil {
+		return Manifest{}, Index{}, fmt.Errorf("find latest snapshot of %q: %w", session, err)
+	}
+	// Sorted, and so are IDs by age.
+	for i := len(names) - 1; i >= 0; i-- {
+		id := strings.TrimPrefix(names[i], prefix)
+		if _, ok := idTime(id); !ok {
+			continue
+		}
+		m, idx, err := load(ctx, st, d, prefix+id)
+		if err == nil && (m.ID != id || m.Session != session) {
+			err = fmt.Errorf("its manifest is that of snapshot %q of session %q", m.ID, m.Session)
+		}
+		if err != nil {
+			return Manifest{}, Index{}, fmt.Errorf("read snapshot %s of %q: %w", id, session, err)
+		}
+		return m, idx, nil
+	}
+	return Manifest{}, Index{}, fmt.Errorf("session %q: %w", session, ErrNoSnapshot)
+}
+
+func load(ctx context.Context, st *store.Store, d crypt.Domain, name string) (Manifest, Index, error) {
+	var m Manifest
+	if err := st.GetSealed(ctx, d, name, &m); err != nil {
+		return Manifest{}, Index{}, err
+	}
+	var data bytes.Buffer
+	if err := st.GetBlob(ctx, d, m.Index, &data); err != nil {
+		return Manifest{}, Index{}, fmt.Errorf("index: %w", err)
+	}
+	var idx Index
+	if err := json.Unmarshal(data.Bytes(), &idx); err != nil {
+		return Manifest{}, Index{}, fmt.Errorf("decode index: %w", err)
+	}
+	return m, idx, nil
+}
+
+// errChanged marks an attempt during which a path vanished or changed type.
+var errChanged = errors.New("changed while it was captured")
+
+const captureAttempts = 3
+
+// Tests use this to change the tree between the diff and the reading of a path.
+var beforeRead func(p string)
+
+// startingOver runs fn again for as long as the tree changes under it, then
+// gives up with envdiff.ErrBusy.
+func startingOver[T any](fn func() (T, error)) (T, error) {
+	for attempt := 1; ; attempt++ {
+		v, err := fn()
+		if err == nil || !errors.Is(err, errChanged) {
+			return v, err
+		}
+		if attempt == captureAttempts {
+			var zero T
+			return zero, fmt.Errorf("%w: %w", envdiff.ErrBusy, err)
+		}
+	}
+}
+
+// Capture stores the content of everything under root that differs from base and
+// returns the index of the differences. Nothing is uploaded unless the snapshot
+// fits under the storage cap: if it does not, the error matches
+// store.ErrStorageLimit. It returns envdiff.ErrBusy if paths kept vanishing or
+// changing type. A file that grows or shrinks while it is read is stored as read.
+func Capture(ctx context.Context, st *store.Store, d crypt.Domain, root string, base envdiff.BaseIndex, ex envdiff.Excludes) (Index, error) {
+	idx, err := startingOver(func() (Index, error) { return captureOnce(ctx, st, d, root, base, ex) })
+	if err != nil {
+		return Index{}, fmt.Errorf("capture %s: %w", root, err)
+	}
+	return idx, nil
+}
+
+func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root string, base envdiff.BaseIndex, ex envdiff.Excludes) (Index, error) {
+	t, entries, err := changed(root, base, ex)
+	if err != nil {
+		return Index{}, err
+	}
+	defer t.close()
+	if err := checkRoom(ctx, st, d, t, entries); err != nil {
+		return Index{}, err
+	}
+	err = forEach(ctx, len(entries), func(ctx context.Context, i int) error {
+		if entries[i].Deleted {
+			return nil
+		}
+		e, err := read(ctx, st, d, t, entries[i])
+		if err != nil {
+			return fmt.Errorf("%s: %w", entries[i].Path, err)
+		}
+		entries[i] = e
+		return nil
+	})
+	if err != nil {
+		return Index{}, err
+	}
+	// Paths are read at different moments, so a folder can have been replaced
+	// after something below it was read. Such an index could not be restored.
+	if _, err := checkEntries(entries); err != nil {
+		return Index{}, fmt.Errorf("%w: %w", errChanged, err)
+	}
+	return Index{Entries: entries}, nil
+}
+
+// changed opens root and describes what differs from base, sorted by path and
+// without content. The caller closes the tree.
+func changed(root string, base envdiff.BaseIndex, ex envdiff.Excludes) (tree, []Entry, error) {
+	changes, err := envdiff.Diff(root, base, ex)
+	if err != nil {
+		return tree{}, nil, err
+	}
+	t, err := openTree(root)
+	if err != nil {
+		return tree{}, nil, err
+	}
+	var entries []Entry
+	for _, c := range changes {
+		if c.Kind == envdiff.Deleted {
+			entries = append(entries, Entry{Path: c.Path, Deleted: true})
+			continue
+		}
+		e, err := describe(t, c.Path)
+		if err != nil {
+			t.close()
+			return tree{}, nil, fmt.Errorf("%s: %w", c.Path, gone(err))
+		}
+		entries = append(entries, e)
+	}
+	return t, entries, nil
+}
+
+// gone marks errors that mean a path is no longer what it was.
+func gone(err error) error {
+	for _, target := range []error{unix.ENOENT, unix.ENOTDIR, unix.ELOOP, unix.ENXIO, unix.ENODEV} {
+		if errors.Is(err, target) {
+			return fmt.Errorf("%w: %w", errChanged, err)
+		}
+	}
+	return err
+}
+
+func describe(t tree, p string) (Entry, error) {
+	dir, name, err := t.parent(p, false)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer closeFD(dir)
+	st, err := lstatAt(dir, name)
+	if err != nil {
+		return Entry{}, err
+	}
+	e := entryOf(p, st)
+	switch e.Mode.Type() {
+	case 0, fs.ModeDir:
+	case fs.ModeSymlink:
+		if e.Link, err = readlinkAt(dir, name); errors.Is(err, unix.EINVAL) {
+			err = errChanged // no longer a link
+		}
+	default:
+		err = errChanged // a socket, pipe or device now
+	}
+	return e, err
+}
+
+func entryOf(p string, st unix.Stat_t) Entry {
+	e := Entry{Path: p, Mode: fileMode(st.Mode), MTime: st.Mtim.Nano(), UID: int(st.Uid), GID: int(st.Gid)}
+	if e.Mode.IsRegular() {
+		e.Size = st.Size
+	}
+	return e
+}
+
+// open opens the path of e, which must still be of the same type, and describes
+// it from the handle.
+func open(t tree, e Entry) (*os.File, Entry, error) {
+	if beforeRead != nil {
+		beforeRead(e.Path)
+	}
+	dir, name, err := t.parent(e.Path, false)
+	if err != nil {
+		return nil, Entry{}, gone(err)
+	}
+	defer closeFD(dir)
+
+	var flags int
+	switch e.Mode.Type() {
+	case fs.ModeDir:
+		flags = folderFlags
+	case fs.ModeSymlink:
+		flags = unix.O_PATH // a handle on the link itself
+	default:
+		// Without O_NONBLOCK, a file swapped for a pipe would hang until written.
+		flags = unix.O_RDONLY | unix.O_NONBLOCK
+	}
+	fd, err := openAt(dir, name, flags, 0)
+	if err != nil {
+		return nil, Entry{}, gone(err)
+	}
+	f := os.NewFile(uintptr(fd), e.Path)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return nil, Entry{}, errors.Join(err, f.Close())
+	}
+	now := entryOf(e.Path, st)
+	if now.Mode.Type() != e.Mode.Type() {
+		return nil, Entry{}, errors.Join(errChanged, f.Close())
+	}
+	return f, now, nil
+}
+
+// read returns the entry as it is now, having stored the content of a file.
+func read(ctx context.Context, st *store.Store, d crypt.Domain, t tree, e Entry) (now Entry, err error) {
+	f, now, err := open(t, e)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	switch now.Mode.Type() {
+	case fs.ModeSymlink:
+		now.Link, err = readlinkAt(int(f.Fd()), "")
+	case 0:
+		now.Chunks, now.Size, err = st.PutBlob(ctx, d, f)
+	}
+	return now, err
+}
+
+const (
+	sealOverhead = 40   // bytes: the nonce and tag of a sealed chunk
+	manifestRoom = 4096 // bytes: more than a manifest takes, but for its chunk IDs
+	idJSON       = 67   // bytes: a chunk ID in JSON, quoted, with its comma
+)
+
+// mostChunks is the most chunks that size bytes can be split into.
+func mostChunks(size int64) int64 {
+	if size == 0 {
+		return 0
+	}
+	return size/chunker.MinSize + 1
+}
+
+// indexRoom is at least what storing the index and manifest of entries takes.
+func indexRoom(entries []Entry) (int64, error) {
+	index := int64(1024)
+	for _, e := range entries {
+		data, err := json.Marshal(e)
+		if err != nil {
+			return 0, fmt.Errorf("encode index: %w", err)
+		}
+		index += int64(len(data)) + 12 + idJSON*mostChunks(e.Size)
+	}
+	chunks := mostChunks(index)
+	return index + sealOverhead*chunks + manifestRoom + idJSON*chunks, nil
+}
+
+// checkRoom refuses a snapshot that would not fit under the storage cap.
+func checkRoom(ctx context.Context, st *store.Store, d crypt.Domain, t tree, entries []Entry) error {
+	room, err := st.Room(ctx)
+	if err != nil {
+		return err
+	}
+	if room == math.MaxInt64 { // no cap
+		return nil
+	}
+	index, err := indexRoom(entries)
+	if err != nil {
+		return err
+	}
+	// Cheap first: everything as if none of it were stored yet.
+	var all int64
+	for _, e := range entries {
+		all += e.Size + sealOverhead*mostChunks(e.Size)
+	}
+	if all <= room-index {
+		return nil
+	}
+	added, err := newBytes(ctx, st, d, t, entries)
+	if err != nil {
+		return err
+	}
+	if added > room-index {
+		return fmt.Errorf("%w: the snapshot needs %d bytes, %d are left", store.ErrStorageLimit, added+index, room)
+	}
+	return nil
+}
+
+// Estimate returns how many bytes of file content Capture would add to a capped
+// replica: the sealed size of each chunk that is not stored yet, counted once.
+// The index and manifest come on top. It uploads nothing.
+func Estimate(ctx context.Context, st *store.Store, d crypt.Domain, root string, base envdiff.BaseIndex, ex envdiff.Excludes) (int64, error) {
+	n, err := startingOver(func() (int64, error) {
+		t, entries, err := changed(root, base, ex)
+		if err != nil {
+			return 0, err
+		}
+		defer t.close()
+		return newBytes(ctx, st, d, t, entries)
+	})
+	if err != nil {
+		return 0, fmt.Errorf("estimate %s: %w", root, err)
+	}
+	return n, nil
+}
+
+func newBytes(ctx context.Context, st *store.Store, d crypt.Domain, t tree, entries []Entry) (int64, error) {
+	stored, err := st.Stored(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var mu sync.Mutex // guards stored and total
+	var total int64
+	err = forEach(ctx, len(entries), func(ctx context.Context, i int) (err error) {
+		e := entries[i]
+		if e.Deleted || !e.Mode.IsRegular() {
+			return nil
+		}
+		f, _, err := open(t, e)
+		if err != nil {
+			return fmt.Errorf("%s: %w", e.Path, err)
+		}
+		defer func() { err = errors.Join(err, f.Close()) }()
+		err = st.Split(f, func(plain []byte) error {
+			id := d.ChunkID(plain)
+			mu.Lock()
+			defer mu.Unlock()
+			if !stored[id] {
+				stored[id] = true
+				total += int64(len(plain)) + sealOverhead
+			}
+			return ctx.Err()
+		})
+		if err != nil {
+			return fmt.Errorf("%s: %w", e.Path, err)
+		}
+		return nil
+	})
+	return total, err
+}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -460,9 +461,12 @@ func TestBlobErrors(t *testing.T) {
 		assert.Nil(t, ids)
 	}
 
-	// An error that arrives with the bytes that fill the chunker's buffer.
-	_, _, err := s.PutBlob(ctx, domain, &lastReadFails{left: chunker.MinSize})
-	assert.ErrorIs(t, err, errNet)
+	// An error that arrives with the bytes that fill a buffer, which io.ReadFull
+	// drops: the one a short source is read into, and the chunker's.
+	for _, n := range []int{chunker.MinSize, chunker.MinSize + 1, 2 * chunker.MinSize} {
+		_, _, err := s.PutBlob(ctx, domain, &lastReadFails{left: n})
+		assert.ErrorIs(t, err, errNet, "after %d bytes", n)
+	}
 
 	ids, _, err := s.PutBlob(ctx, domain, strings.NewReader("data"))
 	require.NoError(t, err)
@@ -893,4 +897,125 @@ func TestLimitsFor(t *testing.T) {
 	rcs = append(rcs, config.ReplicaConfig{Name: "cloud", Kind: "s3", LimitGB: 12.5})
 	slices.SortFunc(rcs, func(a, b config.ReplicaConfig) int { return strings.Compare(a.Name, b.Name) })
 	assert.Equal(t, map[string]int64{"half": 475_000_000, "cloud": 11_875_000_000}, LimitsFor(rcs))
+}
+
+// split collects what Split hands out.
+func split(t *testing.T, s *Store, r io.Reader) (chunks [][]byte, err error) {
+	t.Helper()
+	err = s.Split(r, func(plain []byte) error {
+		chunks = append(chunks, slices.Clone(plain)) // the slice is reused
+		return nil
+	})
+	return chunks, err
+}
+
+// Split must cut exactly where the chunker does, or nothing already stored would
+// be found again. Short sources never reach the chunker.
+func TestSplitMatchesTheChunker(t *testing.T) {
+	s, _, _ := pair(t, -1)
+	for _, n := range []int{0, 1, chunker.MinSize - 1, chunker.MinSize, chunker.MinSize + 1, chunker.MinSize + 100, 20 << 20} {
+		data := make([]byte, n)
+		_, err := rand.Read(data)
+		require.NoError(t, err)
+
+		var want [][]byte
+		c := chunker.New(bytes.NewReader(data), testPol)
+		for {
+			chunk, err := c.Next(nil)
+			if err == io.EOF {
+				break
+			}
+			require.NoError(t, err)
+			want = append(want, slices.Clone(chunk.Data))
+		}
+
+		// Twice, the second time on reused buffers.
+		for range 2 {
+			got, err := split(t, s, bytes.NewReader(data))
+			require.NoError(t, err)
+			require.Equal(t, len(want), len(got), "size %d", n)
+			for i := range want {
+				require.True(t, bytes.Equal(want[i], got[i]), "size %d, chunk %d", n, i)
+			}
+		}
+	}
+}
+
+func TestSplitCutOffSource(t *testing.T) {
+	s, _, _ := pair(t, -1)
+	for _, n := range []int{0, 100, chunker.MinSize + 1, 3 << 20} {
+		for _, cut := range []error{io.ErrUnexpectedEOF, errNet} {
+			r := io.MultiReader(bytes.NewReader(make([]byte, n)), iotest.ErrReader(cut))
+			done := make(chan error, 1)
+			go func() {
+				_, err := split(t, s, r)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				assert.ErrorIs(t, err, cut, "after %d bytes", n)
+			case <-time.After(30 * time.Second):
+				t.Fatalf("Split did not return after %d bytes and %v", n, cut)
+			}
+		}
+	}
+}
+
+func TestSplitStopsAtTheCallersError(t *testing.T) {
+	s, _, _ := pair(t, -1)
+	for _, n := range []int{100, 3 << 20} {
+		calls := 0
+		err := s.Split(bytes.NewReader(make([]byte, n)), func([]byte) error {
+			calls++
+			return errNet
+		})
+		assert.ErrorIs(t, err, errNet)
+		assert.Equal(t, 1, calls)
+	}
+}
+
+func TestStoredNeedsEveryLimitedReplica(t *testing.T) {
+	a, b, free := newFake(t, "a"), newFake(t, "b"), newFake(t, "free")
+	s := New([]backend.Backend{free, a, b}, map[string]int64{"a": 1 << 30, "b": 1 << 30}, testPol)
+	both, onlyA := domain.ChunkID([]byte("both")), domain.ChunkID([]byte("only a"))
+	for _, f := range []*fake{a, b} {
+		raw(t, f, chunkName(both), []byte("x"))
+	}
+	raw(t, a, chunkName(onlyA), []byte("x"))
+	raw(t, free, chunkName(domain.ChunkID([]byte("only free"))), []byte("x"))
+	// Not a chunk's name, so of no interest.
+	raw(t, a, "chunks/zz/junk", []byte("x"))
+	raw(t, b, "chunks/zz/junk", []byte("x"))
+
+	got, err := s.Stored(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, map[crypt.ID]bool{both: true}, got)
+
+	b.listErr = errNet
+	_, err = s.Stored(ctx)
+	assert.ErrorIs(t, err, errNet)
+}
+
+func TestStoredWithoutLimits(t *testing.T) {
+	s, home, _ := pair(t, -1)
+	raw(t, home, chunkName(domain.ChunkID(nil)), []byte("x"))
+	got, err := s.Stored(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
+// A capture meets thousands of small files, which must not each cost the buffers
+// that a large one needs.
+func TestSplitSmallSourcesAllocateLittle(t *testing.T) {
+	s, _, _ := pair(t, -1)
+	data := make([]byte, 100)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	const n = 100
+	for range n {
+		require.NoError(t, s.Split(bytes.NewReader(data), func([]byte) error { return nil }))
+	}
+	runtime.ReadMemStats(&after)
+	// Under -race a pool drops some of what is put back, hence the slack.
+	assert.Less(t, (after.TotalAlloc-before.TotalAlloc)/n, uint64(1<<20))
 }

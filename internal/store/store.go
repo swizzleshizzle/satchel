@@ -4,6 +4,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,8 +12,10 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"path"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/restic/chunker"
@@ -393,32 +396,118 @@ func (s *sourceReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// Splitting is done with these, kept for reuse: a capture works on many files at
+// once, and most are far smaller than the chunker's buffers.
+var (
+	// A source no longer than MinSize is a single chunk. The extra byte tells
+	// whether it is longer.
+	heads = sync.Pool{New: func() any { return new([chunker.MinSize + 1]byte) }}
+	// splitters are for longer sources.
+	splitters sync.Pool
+)
+
+type splitter struct {
+	chunker *chunker.Chunker
+	chunk   [chunker.MaxSize]byte
+}
+
+// Split cuts r into chunks as PutBlob does and hands each to fn in order, holding
+// one at a time. fn must not keep the slice, which is reused. A source that fails,
+// or is cut off, is an error; an error from fn stops the split and is returned as
+// it is.
+func (s *Store) Split(r io.Reader, fn func(plain []byte) error) error {
+	src := &sourceReader{r: r}
+	head := heads.Get().(*[chunker.MinSize + 1]byte)
+	defer heads.Put(head)
+	n, err := io.ReadFull(src, head[:])
+	// ReadFull drops an error that comes with the bytes that fill the buffer.
+	if src.err != nil {
+		return fmt.Errorf("read: %w", src.err)
+	}
+	switch {
+	case err == io.EOF:
+		return nil
+	case err == io.ErrUnexpectedEOF: // the source ended: src would hide a real one
+		return fn(head[:n])
+	case err != nil:
+		return fmt.Errorf("read: %w", err)
+	}
+
+	rest := io.MultiReader(bytes.NewReader(head[:]), src)
+	sp, _ := splitters.Get().(*splitter)
+	if sp == nil {
+		sp = &splitter{chunker: chunker.New(rest, s.pol)}
+	} else {
+		sp.chunker.Reset(rest, s.pol)
+	}
+	defer splitters.Put(sp)
+	for {
+		chunk, err := sp.chunker.Next(sp.chunk[:])
+		if src.err != nil {
+			return fmt.Errorf("read: %w", src.err)
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("split: %w", err)
+		}
+		if err := fn(chunk.Data); err != nil {
+			return err
+		}
+	}
+}
+
 // PutBlob splits r into chunks, stores them, and returns their IDs in order and
 // the number of bytes read. It holds one chunk at a time.
 func (s *Store) PutBlob(ctx context.Context, d crypt.Domain, r io.Reader) ([]crypt.ID, int64, error) {
-	src := &sourceReader{r: r}
-	chunks := chunker.New(src, s.pol)
-	buf := make([]byte, chunker.MaxSize)
 	var ids []crypt.ID
 	var total int64
-	for {
-		chunk, err := chunks.Next(buf)
-		if src.err != nil {
-			return nil, 0, fmt.Errorf("store blob: read: %w", src.err)
-		}
-		if err == io.EOF {
-			return ids, total, nil
-		}
+	err := s.Split(r, func(plain []byte) error {
+		id, err := s.PutChunk(ctx, d, plain)
 		if err != nil {
-			return nil, 0, fmt.Errorf("store blob: split: %w", err)
-		}
-		id, err := s.PutChunk(ctx, d, chunk.Data)
-		if err != nil {
-			return nil, 0, fmt.Errorf("store blob: %w", err)
+			return err
 		}
 		ids = append(ids, id)
-		total += int64(len(chunk.Data))
+		total += int64(len(plain))
+		return nil
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("store blob: %w", err)
 	}
+	return ids, total, nil
+}
+
+// Stored returns the chunks already on every replica that has a cap, from one
+// listing of each: those that cost no room to store again. It is empty when no
+// replica has one.
+func (s *Store) Stored(ctx context.Context) (map[crypt.ID]bool, error) {
+	var stored map[crypt.ID]bool
+	for _, r := range s.replicas {
+		if s.quotas[r.Name()] == nil {
+			continue
+		}
+		names, err := r.List(ctx, "chunks/")
+		if err != nil {
+			return nil, fmt.Errorf("list stored chunks: %w", err)
+		}
+		on := make(map[crypt.ID]bool, len(names))
+		for _, name := range names {
+			id, err := crypt.ParseID(path.Base(name))
+			// Anything else under chunks/ is not a chunk.
+			if err != nil || chunkName(id) != name {
+				continue
+			}
+			if stored == nil || stored[id] {
+				on[id] = true
+			}
+		}
+		stored = on
+	}
+	if stored == nil {
+		stored = map[crypt.ID]bool{}
+	}
+	return stored, nil
 }
 
 // GetBlob writes the chunks' plaintext to w. On error w holds only a part.

@@ -1,0 +1,499 @@
+package snapshot
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"slices"
+	"strings"
+
+	"github.com/restic/chunker"
+	"golang.org/x/sys/unix"
+
+	"satchel/internal/crypt"
+	"satchel/internal/envdiff"
+	"satchel/internal/store"
+)
+
+const (
+	nameMax = 255
+	// tmpPrefix starts the name of a file or link that is being restored.
+	tmpPrefix = ".satchel-restore-"
+)
+
+// Tests use this to change the tree while it is being written.
+var beforeWrite func(p string)
+
+// checkEntries refuses an index that could not be restored whatever it were
+// restored onto, or that names anything outside the root. It returns the entries
+// by path.
+func checkEntries(entries []Entry) (map[string]*Entry, error) {
+	byPath := make(map[string]*Entry, len(entries))
+	for i := range entries {
+		e := &entries[i]
+		if err := checkEntry(e); err != nil {
+			return nil, fmt.Errorf("index entry %q: %w", e.Path, err)
+		}
+		if byPath[e.Path] != nil {
+			return nil, fmt.Errorf("index entry %q: listed twice", e.Path)
+		}
+		byPath[e.Path] = e
+	}
+	for p, e := range byPath {
+		if e.Deleted {
+			continue
+		}
+		for above := path.Dir(p); above != "/"; above = path.Dir(above) {
+			if a := byPath[above]; a != nil && !a.Deleted && !a.Mode.IsDir() {
+				return nil, fmt.Errorf("index entry %q: %q is not a folder", p, above)
+			}
+		}
+	}
+	return byPath, nil
+}
+
+func checkEntry(e *Entry) error {
+	p := e.Path
+	if !strings.HasPrefix(p, "/") || p == "/" || path.Clean(p) != p || strings.ContainsRune(p, 0) {
+		return errors.New("not a clean absolute path below the root")
+	}
+	for name := range strings.SplitSeq(p[1:], "/") {
+		if len(name) > nameMax {
+			return errors.New("name too long")
+		}
+	}
+	if e.Deleted {
+		return nil
+	}
+	switch {
+	case e.Mode&^(fs.ModePerm|specialBits|fs.ModeDir|fs.ModeSymlink) != 0 || e.Mode&fs.ModeDir != 0 && e.Mode&fs.ModeSymlink != 0:
+		return fmt.Errorf("unsupported mode %v", e.Mode)
+	// The highest ID means "leave as it is" to chown.
+	case e.UID < 0 || e.GID < 0 || uint64(e.UID) >= 1<<32-1 || uint64(e.GID) >= 1<<32-1:
+		return fmt.Errorf("invalid owner %d:%d", e.UID, e.GID)
+	case e.Mode&fs.ModeSymlink != 0:
+		if e.Link == "" || len(e.Link) >= unix.PathMax || strings.ContainsRune(e.Link, 0) {
+			return errors.New("invalid link target")
+		}
+	case e.Link != "":
+		return errors.New("a link target on something that is not a link")
+	}
+	if !e.Mode.IsRegular() {
+		if e.Size != 0 || len(e.Chunks) != 0 {
+			return errors.New("content on something that is not a file")
+		}
+		return nil
+	}
+	if e.Size < 0 || (e.Size == 0) != (len(e.Chunks) == 0) || e.Size > int64(len(e.Chunks))*chunker.MaxSize {
+		return fmt.Errorf("size %d does not go with %d chunks", e.Size, len(e.Chunks))
+	}
+	return nil
+}
+
+// Apply makes what is under root match idx: it writes what the index holds and
+// removes what it lists as deleted, leaving alone everything that matches ex.
+// The whole index is checked, against root too, before anything is changed. No
+// symlink under root is ever followed.
+//
+// Each file and link is made beside its destination and renamed into place, so a
+// failure leaves the old one or the new, though a whole restore is not atomic
+// and can be run again.
+func Apply(ctx context.Context, st *store.Store, d crypt.Domain, root string, idx Index, ex envdiff.Excludes) (err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("restore into %s: %w", root, err)
+		}
+	}()
+	if err := checkExcludes(ex); err != nil {
+		return err
+	}
+	entries := slices.Clone(idx.Entries)
+	byPath, err := checkEntries(entries)
+	if err != nil {
+		return err
+	}
+	// Sorted by path, a folder comes before what is in it.
+	slices.SortFunc(entries, func(a, b Entry) int { return strings.Compare(a.Path, b.Path) })
+	var removed, folders, files, links []Entry
+	for _, e := range entries {
+		switch {
+		case ex.Match(e.Path):
+		case e.Deleted:
+			removed = append(removed, e)
+		case e.Mode.IsDir():
+			folders = append(folders, e)
+		case e.Mode&fs.ModeSymlink != 0:
+			links = append(links, e)
+		default:
+			files = append(files, e)
+		}
+	}
+
+	t, err := openTree(root)
+	if err != nil {
+		return err
+	}
+	defer t.close()
+	kept := slices.Concat(folders, files, links)
+	slices.SortFunc(kept, func(a, b Entry) int { return strings.Compare(a.Path, b.Path) })
+	if err := checkAgainst(t, kept, byPath, ex); err != nil {
+		return err
+	}
+
+	// Deletions come first, so that none goes through a link made here, and what
+	// is in a folder goes before the folder.
+	for _, e := range slices.Backward(removed) {
+		if err := step(ctx, e, func() error { return removeDeleted(t, e.Path) }); err != nil {
+			return err
+		}
+	}
+	for _, e := range kept {
+		if err := step(ctx, e, func() error { return prepare(t, e) }); err != nil {
+			return err
+		}
+	}
+	err = forEach(ctx, len(files), func(ctx context.Context, i int) error {
+		return step(ctx, files[i], func() error {
+			return replace(t, files[i], func(dir int, tmp string) error {
+				return writeFile(ctx, st, d, dir, tmp, files[i])
+			})
+		})
+	})
+	if err != nil {
+		return err
+	}
+	for _, e := range links {
+		err := step(ctx, e, func() error {
+			return replace(t, e, func(dir int, tmp string) error { return makeLink(dir, tmp, e) })
+		})
+		if err != nil {
+			return err
+		}
+	}
+	// Last, and from the bottom up: a mode can forbid writing into a folder, and
+	// writing into it changes its time.
+	for _, e := range slices.Backward(folders) {
+		if err := step(ctx, e, func() error { return finishFolder(t, e) }); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func step(ctx context.Context, e Entry, fn func() error) error {
+	err := ctx.Err()
+	if err == nil {
+		err = fn()
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", e.Path, err)
+	}
+	return nil
+}
+
+// checkExcludes refuses patterns that would silently match nothing.
+func checkExcludes(ex envdiff.Excludes) error {
+	for _, pattern := range ex {
+		if _, err := path.Match(pattern, ""); err != nil || !strings.HasPrefix(pattern, "/") {
+			return fmt.Errorf("invalid exclude pattern %q", pattern)
+		}
+	}
+	return nil
+}
+
+// checkAgainst refuses, before anything is changed, entries that what is under
+// the root now does not allow: one below something that is not a folder and that
+// the index does not make into one, and one that is to replace a folder holding
+// more than the index deletes. kept is sorted by path.
+func checkAgainst(t tree, kept []Entry, byPath map[string]*Entry, ex envdiff.Excludes) error {
+	there := map[string]bool{"/": true} // whether each path is a folder now
+	var isFolder func(p string) (bool, error)
+	isFolder = func(p string) (bool, error) {
+		if folder, ok := there[p]; ok {
+			return folder, nil
+		}
+		above, err := isFolder(path.Dir(p))
+		if err != nil || !above {
+			return false, err // nothing below is there yet
+		}
+		st, found, err := find(t, p)
+		if err != nil {
+			return false, err
+		}
+		folder := found && st.Mode&unix.S_IFMT == unix.S_IFDIR
+		if e := byPath[p]; found && !folder && (e == nil || e.Deleted || !e.Mode.IsDir()) {
+			return false, fmt.Errorf("%q is not a folder", p)
+		}
+		there[p] = folder
+		return folder, nil
+	}
+	for _, e := range kept {
+		above, err := isFolder(path.Dir(e.Path))
+		if err != nil {
+			return fmt.Errorf("%s: %w", e.Path, err)
+		}
+		if !above || e.Mode.IsDir() {
+			continue
+		}
+		st, found, err := find(t, e.Path)
+		if err != nil {
+			return fmt.Errorf("%s: %w", e.Path, err)
+		}
+		if found && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			if err := checkEmptied(t, e.Path, byPath, ex); err != nil {
+				return fmt.Errorf("%s: cannot replace the folder: %w", e.Path, err)
+			}
+		}
+	}
+	return nil
+}
+
+// find describes what is at p, if anything. The folders above p must be there.
+func find(t tree, p string) (unix.Stat_t, bool, error) {
+	dir, name, err := t.parent(p, false)
+	if err != nil {
+		return unix.Stat_t{}, false, err
+	}
+	defer closeFD(dir)
+	st, err := lstatAt(dir, name)
+	if errors.Is(err, unix.ENOENT) {
+		return st, false, nil
+	}
+	return st, err == nil, err
+}
+
+// checkEmptied checks that the deletions leave the folder at p empty.
+func checkEmptied(t tree, p string, byPath map[string]*Entry, ex envdiff.Excludes) error {
+	dir, name, err := t.parent(p, false)
+	if err != nil {
+		return err
+	}
+	defer closeFD(dir)
+	fd, err := openAt(dir, name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), p)
+	names, err := f.Readdirnames(-1)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	for _, name := range names {
+		child := p + "/" + name
+		if e := byPath[child]; e == nil || !e.Deleted || ex.Match(child) {
+			return fmt.Errorf("%q would be left in it", child)
+		}
+		st, found, err := find(t, child)
+		if err != nil {
+			return err
+		}
+		if found && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			if err := checkEmptied(t, child, byPath, ex); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// removeDeleted removes what is at p. A folder that is not empty by now stays,
+// since it may hold excluded files.
+func removeDeleted(t tree, p string) error {
+	dir, name, err := t.parent(p, false)
+	// Below something that is gone, or is no folder, there is nothing: a link in
+	// the way is not followed.
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer closeFD(dir)
+	st, err := lstatAt(dir, name)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	flags := 0
+	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		flags = unix.AT_REMOVEDIR
+	}
+	err = unix.Unlinkat(dir, name, flags)
+	if errors.Is(err, unix.ENOENT) || flags != 0 && (errors.Is(err, unix.ENOTEMPTY) || errors.Is(err, unix.EEXIST)) {
+		return nil
+	}
+	return err
+}
+
+// prepare makes the folders above e and, if e is a folder, the folder itself,
+// writable until finishFolder gives it its own mode.
+func prepare(t tree, e Entry) error {
+	dir, name, err := t.parent(e.Path, true)
+	if err != nil {
+		return err
+	}
+	defer closeFD(dir)
+	if !e.Mode.IsDir() {
+		return nil
+	}
+	st, err := lstatAt(dir, name)
+	switch {
+	case errors.Is(err, unix.ENOENT):
+	case err != nil:
+		return err
+	case st.Mode&unix.S_IFMT != unix.S_IFDIR:
+		if err := unix.Unlinkat(dir, name, 0); err != nil {
+			return fmt.Errorf("make way for the folder: %w", err)
+		}
+	}
+	fd, err := makeFolderAt(dir, name, 0o700)
+	if err != nil {
+		return err
+	}
+	defer closeFD(fd)
+	var now unix.Stat_t
+	if err := unix.Fstat(fd, &now); err != nil {
+		return err
+	}
+	if now.Mode&0o700 != 0o700 {
+		return chmodFolder(fd, now.Mode&0o7777|0o700)
+	}
+	return nil
+}
+
+// asRoot reports whether owners can be restored: only root may give files away.
+func asRoot() bool { return os.Geteuid() == 0 }
+
+// setOwner must come before the mode is set: changing the owner clears setuid.
+func setOwner(dir int, name string, e Entry) error {
+	if !asRoot() {
+		return nil
+	}
+	if err := unix.Fchownat(dir, name, e.UID, e.GID, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return fmt.Errorf("set owner: %w", err)
+	}
+	return nil
+}
+
+func setTime(dir int, name string, e Entry) error {
+	times := []unix.Timespec{{Nsec: unix.UTIME_OMIT}, unix.NsecToTimespec(e.MTime)}
+	if err := unix.UtimesNanoAt(dir, name, times, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return fmt.Errorf("set modification time: %w", err)
+	}
+	return nil
+}
+
+func finishFolder(t tree, e Entry) error {
+	dir, name, err := t.parent(e.Path, false)
+	if err != nil {
+		return err
+	}
+	defer closeFD(dir)
+	fd, err := openAt(dir, name, folderFlags, 0)
+	if err != nil {
+		return err
+	}
+	defer closeFD(fd)
+	if err := setOwner(dir, name, e); err != nil {
+		return err
+	}
+	if err := chmodFolder(fd, permissions(e.Mode)); err != nil {
+		return fmt.Errorf("set mode: %w", err)
+	}
+	return setTime(dir, name, e)
+}
+
+// replace has create make e under a temporary name beside its destination, then
+// renames it into place. The temporary is removed on any failure.
+func replace(t tree, e Entry, create func(dir int, tmp string) error) (err error) {
+	if beforeWrite != nil {
+		beforeWrite(e.Path)
+	}
+	dir, name, err := t.parent(e.Path, false)
+	if err != nil {
+		return err
+	}
+	defer closeFD(dir)
+
+	var suffix [8]byte
+	rand.Read(suffix[:]) // never returns an error: it crashes the program instead
+	tmp := tmpPrefix + hex.EncodeToString(suffix[:])
+	defer func() {
+		if err == nil {
+			return
+		}
+		if rmErr := unix.Unlinkat(dir, tmp, 0); rmErr != nil && !errors.Is(rmErr, unix.ENOENT) {
+			err = errors.Join(err, fmt.Errorf("remove temporary file %s: %w", tmp, rmErr))
+		}
+	}()
+	if err := create(dir, tmp); err != nil {
+		return err
+	}
+	// Only an empty folder can be removed, which is all that may be.
+	if st, err := lstatAt(dir, name); err == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		if err := unix.Unlinkat(dir, name, unix.AT_REMOVEDIR); err != nil {
+			return fmt.Errorf("remove the folder in the way: %w", err)
+		}
+	}
+	return unix.Renameat(dir, tmp, dir, name)
+}
+
+func makeLink(dir int, tmp string, e Entry) error {
+	if err := unix.Symlinkat(e.Link, dir, tmp); err != nil {
+		return err
+	}
+	if err := setOwner(dir, tmp, e); err != nil {
+		return err
+	}
+	return setTime(dir, tmp, e)
+}
+
+// errLonger reports content that is longer than its entry says.
+var errLonger = errors.New("content is longer than the index says")
+
+// atMost writes to w, refusing more than left bytes.
+type atMost struct {
+	w    io.Writer
+	left int64
+}
+
+func (a *atMost) Write(p []byte) (int, error) {
+	if int64(len(p)) > a.left {
+		return 0, errLonger
+	}
+	n, err := a.w.Write(p)
+	a.left -= int64(n)
+	return n, err
+}
+
+func writeFile(ctx context.Context, st *store.Store, d crypt.Domain, dir int, tmp string, e Entry) (err error) {
+	fd, err := openAt(dir, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), e.Path)
+	defer func() { err = errors.Join(err, f.Close()) }()
+	w := &atMost{w: f, left: e.Size}
+	if err := st.GetBlob(ctx, d, e.Chunks, w); err != nil {
+		return err
+	}
+	if w.left != 0 {
+		return fmt.Errorf("content is %d bytes shorter than the index says", w.left)
+	}
+	if err := setOwner(dir, tmp, e); err != nil {
+		return err
+	}
+	if err := unix.Fchmod(fd, permissions(e.Mode)); err != nil {
+		return fmt.Errorf("set mode: %w", err)
+	}
+	// After the last write, which would change the time again.
+	return setTime(dir, tmp, e)
+}
