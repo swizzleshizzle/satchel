@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -498,12 +501,33 @@ func exists(path string) bool {
 	return err == nil
 }
 
+func writeScripts(t *testing.T, dir string, scripts map[string]string) {
+	t.Helper()
+	for name, script := range scripts {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(script), 0o600))
+	}
+}
+
+// The second command in each wrapper keeps sh from handing its process over to
+// the script it runs.
+func wrap(script string) string { return "sh " + script + "\necho after" }
+
 func TestStopReachesTrainerBehindWrapper(t *testing.T) {
 	work := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(work, "train.sh"), []byte(saveOnTerm), 0o600))
+	// The worker stands in for a DataLoader worker: signalling it would crash
+	// a real trainer before it saved.
+	writeScripts(t, work, map[string]string{
+		"train.sh": `trap 'sleep 0.3; echo done > saved; exit 0' TERM
+sh worker.sh &
+i=0; while [ ! -e worker-ready ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done
+echo > ready
+` + idle,
+		"worker.sh": `trap 'echo > worker-term' TERM
+echo > worker-ready
+i=0; while [ ! -e saved ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done`,
+	})
 	m := New(t.TempDir())
-	// The second command keeps sh from handing its process over to the script.
-	start(t, m, sh(work, "sh train.sh\necho after"))
+	start(t, m, sh(work, wrap("train.sh")))
 	waitFile(t, filepath.Join(work, "ready"))
 
 	wasRunning, st, err := m.Stop(context.Background())
@@ -511,6 +535,29 @@ func TestStopReachesTrainerBehindWrapper(t *testing.T) {
 	assert.True(t, wasRunning)
 	assert.Equal(t, Status{State: "exited", ExitCode: -1, Signaled: true}, st)
 	assert.True(t, exists(filepath.Join(work, "saved")), "Stop returned before the save")
+	assert.NoFileExists(t, filepath.Join(work, "worker-term"))
+}
+
+// sh, then a launcher that does not handle SIGTERM, then the trainer.
+func TestLaterOrphanGetsTerm(t *testing.T) {
+	work := t.TempDir()
+	writeScripts(t, work, map[string]string{
+		"launch.sh": wrap("train.sh"),
+		"train.sh": `trap 'echo x >> terms; sleep 0.3; echo done > saved; exit 0' TERM
+echo > ready
+` + idle,
+	})
+	m := New(t.TempDir())
+	m.grace = 400 * time.Millisecond
+	start(t, m, sh(work, wrap("launch.sh")))
+	waitFile(t, filepath.Join(work, "ready"))
+
+	began := time.Now()
+	_, _, err := m.Stop(context.Background())
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, time.Since(began), m.grace, "the trainer was not given the grace")
+	assert.True(t, exists(filepath.Join(work, "saved")), "Stop returned before the save")
+	assert.Equal(t, "x\n", read(t, filepath.Join(work, "terms")), "one SIGTERM per Stop")
 }
 
 // leftover ends its main process with status 0 while a child lives on until the
@@ -665,10 +712,154 @@ sleep 0.3`))
 }
 
 func TestParseStat(t *testing.T) {
-	state, pgrp, err := parseStat([]byte("12 (a) Z 9 (b c)) S 1 34 34 0 -1"))
+	p, err := parseStat([]byte("12 (a) Z 9 (b c)) S 7 34 34 0 -1 4 5 0 0 0 1 2 3 4 20 0 1 0 98765 100 2"))
 	require.NoError(t, err)
-	assert.Equal(t, byte('S'), state)
-	assert.Equal(t, 34, pgrp)
-	_, _, err = parseStat([]byte("garbage"))
-	assert.Error(t, err)
+	assert.Equal(t, proc{ppid: 7, pgrp: 34, start: 98765, state: 'S'}, p)
+	for _, bad := range []string{"garbage", "1 (x) S 1 2"} {
+		_, err = parseStat([]byte(bad))
+		assert.Error(t, err, bad)
+	}
+}
+
+// member is a process that a fake scan reports; its PID is out of range.
+func member(pgrp int) []proc {
+	return []proc{{pid: 1 << 30, ppid: 1, pgrp: pgrp, state: 'S'}}
+}
+
+// fakeScan makes m's scans of /proc return what pass says, numbering them from
+// 1. Passes that wait on the returned channel are released when the test ends.
+func fakeScan(t *testing.T, m *Manager, pass func(n int32, pgrp int, release <-chan struct{}) []proc) {
+	var passes atomic.Int32
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	m.scan = func(pgrp int) ([]proc, error) { return pass(passes.Add(1), pgrp, release), nil }
+}
+
+// A process forked during a pass over /proc can be missed by it.
+func TestOneEmptyScanIsNotEnough(t *testing.T) {
+	m := New(t.TempDir())
+	cleanup(t, m)
+	fakeScan(t, m, func(n int32, pgrp int, _ <-chan struct{}) []proc {
+		if n == 2 {
+			return member(pgrp)
+		}
+		return nil
+	})
+	require.NoError(t, m.Start(sh(t.TempDir(), "true")))
+	waitLog(t, m, "other processes are still running")
+	waitExited(t, m)
+}
+
+// startLeftover starts a job whose main process exits at once and whose first
+// scan finds a process left over. It returns when the second scan has begun.
+func startLeftover(t *testing.T, m *Manager, stall int32) {
+	t.Helper()
+	cleanup(t, m)
+	second := make(chan struct{})
+	fakeScan(t, m, func(n int32, pgrp int, release <-chan struct{}) []proc {
+		if n == 1 {
+			return member(pgrp)
+		}
+		if n == 2 {
+			close(second)
+		}
+		if n <= stall {
+			<-release
+		}
+		return nil
+	})
+	s := sh(t.TempDir(), "true")
+	s.StopTimeout = 200 * time.Millisecond
+	require.NoError(t, m.Start(s))
+	<-second
+}
+
+func TestStopGivesUpWhenScansDisagree(t *testing.T) {
+	m := New(t.TempDir())
+	// Only the second pass stalls; any later one finds nothing.
+	startLeftover(t, m, 2)
+	select {
+	case r := <-stopAsync(m, context.Background()):
+		assert.ErrorIs(t, r.err, ErrStopTimeout)
+		assert.True(t, r.wasRunning)
+	case <-time.After(2 * time.Second):
+		t.Error("Stop outlived its timeout")
+	}
+}
+
+func TestStatusDoesNotWaitForAScan(t *testing.T) {
+	m := New(t.TempDir())
+	startLeftover(t, m, 1000)
+	stopped := stopAsync(m, context.Background())
+	time.Sleep(20 * time.Millisecond) // for Stop to reach whatever it does
+	status := make(chan Status, 1)
+	go func() { status <- m.Status() }()
+	select {
+	case st := <-status:
+		assert.Equal(t, "running", st.State)
+	case <-time.After(2 * time.Second):
+		t.Error("Status waited for a scan")
+	}
+	select {
+	case r := <-stopped:
+		assert.ErrorIs(t, r.err, ErrStopTimeout)
+	case <-time.After(2 * time.Second):
+		t.Error("Stop outlived its timeout")
+	}
+}
+
+// A PID can be reused between a scan and the signal that follows it.
+func TestSignalChecksWhoItIs(t *testing.T) {
+	cmd := exec.Command("sleep", "20")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	require.NoError(t, cmd.Start())
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() }) // already reaped is fine
+
+	found, err := scanProc(cmd.Process.Pid)
+	require.NoError(t, err)
+	require.Len(t, found, 1)
+
+	reused, moved := found[0], found[0]
+	reused.start++
+	moved.pgrp++
+	require.NoError(t, signalProc(reused))
+	require.NoError(t, signalProc(moved))
+	select {
+	case <-exited:
+		t.Fatal("signalled a process that was not the one scanned")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	require.NoError(t, signalProc(found[0]))
+	select {
+	case err := <-exited:
+		assert.ErrorContains(t, err, "signal: terminated")
+	case <-time.After(5 * time.Second):
+		t.Error("not signalled")
+	}
+}
+
+// A scan is not atomic, so it can take a worker for an orphan.
+func TestSignalSparesAProcessWithItsParent(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "sleep 5 & wait")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // already gone is fine
+		_ = cmd.Wait()                                      // reports that kill
+	})
+	var child []proc
+	require.Eventually(t, func() bool {
+		found, err := scanProc(cmd.Process.Pid)
+		child = slices.DeleteFunc(found, func(p proc) bool { return p.pid == cmd.Process.Pid })
+		return err == nil && len(child) == 1
+	}, 5*time.Second, 5*time.Millisecond)
+
+	require.NoError(t, signalProc(child[0]))
+	time.Sleep(100 * time.Millisecond)
+	found, err := scanProc(cmd.Process.Pid)
+	require.NoError(t, err)
+	assert.Len(t, found, 2, "a process was signalled although its parent is alive")
 }

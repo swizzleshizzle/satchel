@@ -30,6 +30,9 @@ const (
 	defaultGrace = 30 * time.Second
 	// pollInterval is how often leftover processes are looked for.
 	pollInterval = 50 * time.Millisecond
+	// rescanDelay separates the two empty scans it takes to call a group gone:
+	// one pass over /proc can miss a process forked while it runs.
+	rescanDelay = 5 * time.Millisecond
 
 	specName = "job.json"
 	logName  = "job.log"
@@ -113,7 +116,8 @@ type Status struct {
 type Manager struct {
 	dir   string
 	grace time.Duration
-	sync  func(*os.File) error // replaced by tests to stand in for a slow disk
+	sync  func(*os.File) error           // replaced by tests to stand in for a slow disk
+	scan  func(pgrp int) ([]proc, error) // replaced by tests
 
 	// startMu serialises Starts, which do disk I/O. mu is never held across
 	// that, so Status does not wait for the disk and a Stop can give up.
@@ -132,19 +136,34 @@ type run struct {
 	ended   chan struct{} // closed once the main process has been reaped
 	exit    Status        // the main process's end; set before ended is closed
 	endedAt time.Time     // set before ended is closed
+	left    bool          // it left processes behind; set before ended is closed
 	done    chan struct{} // closed once no process in the group is left
 
 	// Guarded by Manager.mu. Stop calls that overlap share one attempt, so a
 	// script is not signalled again while it is saving.
+	orphans map[procID]orphan // as the latest scan found them
 	waiters int
 	attempt *attempt
 }
 
+// procID tells a process from a later one that reuses its PID.
+type procID struct {
+	pid   int
+	start uint64
+}
+
+// orphan is a live process in the job's group whose parent is not one.
+type orphan struct {
+	proc
+	since    time.Time
+	fromMain bool // left behind by the main process itself
+}
+
 // attempt is one round of asking a job to stop.
 type attempt struct {
-	deadline  time.Time
-	atOnce    bool // the main process had ended before this round began
-	groupSent bool // guarded by Manager.mu
+	deadline time.Time
+	atOnce   bool            // the main process had ended before this round began
+	sent     map[procID]bool // guarded by Manager.mu
 }
 
 func closed(c <-chan struct{}) bool {
@@ -175,7 +194,7 @@ func New(dir string) *Manager {
 	if dir == "" {
 		dir = defaultDir
 	}
-	return &Manager{dir: dir, grace: defaultGrace, sync: (*os.File).Sync}
+	return &Manager{dir: dir, grace: defaultGrace, sync: (*os.File).Sync, scan: scanProc}
 }
 
 // Status reports on the job without waiting for it.
@@ -241,7 +260,7 @@ func (m *Manager) Start(s Spec) error {
 	m.mu.Lock()
 	m.cur = r
 	m.mu.Unlock()
-	go r.monitor(logFile)
+	go m.monitor(r, logFile)
 
 	if err := os.Rename(tmp, filepath.Join(m.dir, specName)); err != nil {
 		// The job stays tracked, so the caller can still Stop it.
@@ -308,9 +327,9 @@ func isAgentSecret(entry string) bool {
 	return name == "TS_AUTHKEY" || strings.HasPrefix(name, "SATCHEL_")
 }
 
-// monitor reaps the main process, waits for the rest of its group to go, and
-// then closes the log.
-func (r *run) monitor(logFile *os.File) {
+// monitor reaps the main process, follows what is left of its group until that
+// has gone, and then closes the log.
+func (m *Manager) monitor(r *run, logFile *os.File) {
 	err := r.cmd.Wait()
 	r.endedAt = time.Now()
 	r.exit = Status{ExitCode: -1}
@@ -325,13 +344,17 @@ func (r *run) monitor(logFile *os.File) {
 	// What cannot be checked is taken to be alive: calling a job stopped while
 	// it still writes would lose its last checkpoint.
 	warned := false
-	alive := func() bool {
-		alive, err := groupAlive(r.group())
-		if err != nil && !warned {
-			warned = true
-			log.Printf("job: %v", err)
+	look := func(fromMain bool) (left bool) {
+		found, err := m.members(r.group())
+		if err != nil {
+			if !warned {
+				warned = true
+				log.Printf("job: %v", err)
+			}
+			return true
 		}
-		return alive || err != nil
+		m.track(r, found, fromMain)
+		return len(found) > 0
 	}
 	// The job ends whether or not the log can be written, and nobody may be
 	// waiting to be told, so failures go to the agent's own log.
@@ -341,15 +364,18 @@ func (r *run) monitor(logFile *os.File) {
 		}
 	}
 
-	left := alive()
-	if left {
+	r.left = look(true)
+	if r.left {
 		end += "; other processes are still running"
 	}
 	note(end)
 	close(r.ended)
-	if left {
-		for alive() {
+	if r.left {
+		for {
 			time.Sleep(pollInterval)
+			if !look(false) {
+				break
+			}
 		}
 		note("job: the last process is gone")
 	}
@@ -357,6 +383,45 @@ func (r *run) monitor(logFile *os.File) {
 		log.Printf("job: close job log: %v", err)
 	}
 	close(r.done)
+}
+
+// members lists the live processes of a group, and finds it empty only when two
+// scans in a row do.
+func (m *Manager) members(pgrp int) ([]proc, error) {
+	found, err := m.scan(pgrp)
+	if err != nil || len(found) > 0 {
+		return found, err
+	}
+	time.Sleep(rescanDelay)
+	return m.scan(pgrp)
+}
+
+// track records which of the group's processes are orphans, and since when.
+func (m *Manager) track(r *run, found []proc, fromMain bool) {
+	live := make(map[int]bool, len(found))
+	for _, p := range found {
+		live[p.pid] = true
+	}
+	since := time.Now()
+	if fromMain {
+		since = r.endedAt
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	orphans := make(map[procID]orphan)
+	for _, p := range found {
+		if live[p.ppid] {
+			continue
+		}
+		id := procID{p.pid, p.start}
+		o, known := r.orphans[id]
+		if !known {
+			o = orphan{proc: p, since: since, fromMain: fromMain}
+		}
+		orphans[id] = o
+	}
+	r.orphans = orphans
 }
 
 // logLine marks an event in the job's log, on a line of its own, so a reader
@@ -384,9 +449,13 @@ func logLine(f *os.File, event string) error {
 
 // Stop sends SIGTERM to the job's main process and waits for its whole group to
 // exit. Children are not signalled along with it: stopping data-loader workers
-// would break the checkpoint save. Whatever outlives the main process gets
-// SIGTERM as a group: at once if a signal ended the main process or it had
-// ended before this call, otherwise after a grace period for background saves.
+// would break the checkpoint save, and so would signalling the group.
+//
+// Once the main process has ended, each orphan, a process in the group whose
+// parent is not in it, gets SIGTERM of its own. Those the main process left get
+// it at once if a signal ended it or it had ended before this call, otherwise
+// after a grace period for background saves. Those orphaned later get the grace
+// period from then.
 //
 // Nothing is ever killed; after ErrStopTimeout or a cancelled context the job is
 // still running and Stop can be called again. wasRunning is false, with a nil
@@ -415,15 +484,10 @@ func (m *Manager) Stop(ctx context.Context) (wasRunning bool, st Status, err err
 		return true, r.status(), err
 	}
 	if r.waiters == 0 || !time.Now().Before(r.attempt.deadline) {
-		a, gone, err := r.ask()
+		a, err := r.ask()
 		if err != nil {
 			m.mu.Unlock()
 			return true, r.status(), fmt.Errorf("stop job: %w", err)
-		}
-		if gone {
-			m.mu.Unlock()
-			<-r.done // it finished by itself just now
-			return false, r.status(), nil
 		}
 		r.attempt = a
 	}
@@ -440,77 +504,83 @@ func (m *Manager) Stop(ctx context.Context) (wasRunning bool, st Status, err err
 	// An exit that arrived along with the timeout or cancel still counts.
 	if closed(r.done) {
 		err = nil
+		// The job may have finished by itself just before the call.
+		wasRunning = !a.atOnce || r.left
+	} else {
+		wasRunning = true
 	}
-	return true, r.status(), err
+	return wasRunning, r.status(), err
 }
 
 // ask begins an attempt by signalling the main process, if it is still there.
-// gone reports that nothing is left to stop. Manager.mu must be held.
-func (r *run) ask() (a *attempt, gone bool, err error) {
-	a = &attempt{deadline: time.Now().Add(r.stopTimeout)}
+// Manager.mu must be held.
+func (r *run) ask() (*attempt, error) {
+	a := &attempt{deadline: time.Now().Add(r.stopTimeout), sent: make(map[procID]bool)}
 	if !closed(r.ended) {
 		err := r.cmd.Process.Signal(syscall.SIGTERM)
 		if err == nil {
-			return a, false, nil
+			return a, nil
 		}
 		if !errors.Is(err, os.ErrProcessDone) {
-			return nil, false, err
+			return nil, err
 		}
 	}
 	a.atOnce = true
-	alive, err := groupAlive(r.group())
-	return a, err == nil && !alive, err
+	return a, nil
 }
 
-// await waits for the group to exit, signalling what the main process leaves.
+// await waits for the group to exit, signalling orphans as they fall due. It
+// does so only while a Stop is waiting, so that a cancelled one signals nothing.
 func (m *Manager) await(ctx context.Context, r *run, a *attempt) error {
 	deadline := time.NewTimer(time.Until(a.deadline))
 	defer deadline.Stop()
-	ended := r.ended
-	var signalGroup <-chan time.Time // set once the main process has ended
+	tick := time.NewTicker(pollInterval)
+	defer tick.Stop()
 	for {
 		select {
 		case <-r.done:
 			return nil
-		case <-ended:
-			ended = nil
-			at := r.endedAt
-			if !a.atOnce && !r.exit.Signaled {
-				at = at.Add(m.grace)
-			}
-			signalGroup = time.After(time.Until(at))
-		case <-signalGroup:
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := m.signalGroup(r, a); err != nil {
-				return fmt.Errorf("stop job: %w", err)
-			}
 		case <-deadline.C:
 			return ErrStopTimeout
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-tick.C:
+			// A tick can be chosen over a deadline or cancel that is also due.
+			if ctx.Err() != nil || !time.Now().Before(a.deadline) {
+				continue
+			}
+			if err := m.signalDue(r, a); err != nil {
+				return fmt.Errorf("stop job: %w", err)
+			}
 		}
 	}
 }
 
-// signalGroup sends SIGTERM to the group, once per attempt, and only having just
-// seen a live process in it, so that a reused ID cannot be hit.
-func (m *Manager) signalGroup(r *run, a *attempt) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if a.groupSent || closed(r.done) {
+// signalDue sends SIGTERM to each orphan that has reached its time and has not
+// had it in this attempt.
+func (m *Manager) signalDue(r *run, a *attempt) error {
+	if !closed(r.ended) {
 		return nil
 	}
-	alive, err := groupAlive(r.group())
-	if err != nil || !alive {
-		return err
+	var due []proc
+	m.mu.Lock()
+	for id, o := range r.orphans {
+		at := o.since.Add(m.grace)
+		if o.fromMain && (a.atOnce || r.exit.Signaled) {
+			at = o.since
+		}
+		if !a.sent[id] && !time.Now().Before(at) {
+			a.sent[id] = true
+			due = append(due, o.proc)
+		}
 	}
-	if err := syscall.Kill(-r.group(), syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return fmt.Errorf("signal process group: %w", err)
+	m.mu.Unlock()
+
+	var errs []error
+	for _, p := range due {
+		errs = append(errs, signalProc(p))
 	}
-	a.groupSent = true
-	return nil
+	return errors.Join(errs...)
 }
 
 // Resume starts the saved job again.
