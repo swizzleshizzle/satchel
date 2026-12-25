@@ -37,6 +37,9 @@ var (
 	ErrUnknown = errors.New("satchel does not know which agent to expect")
 	// ErrWrong reports an answer that the agent sought would not have given.
 	ErrWrong = errors.New("its proof is wrong")
+	// ErrNotNoted reports a right answer from a device that home could not note.
+	// It is refused all the same, as nobody would know which device to delete.
+	ErrNotNoted = errors.New("it proved itself, but that could not be noted")
 
 	whole    = regexp.MustCompile(`^` + prefix + `[0-9a-f]{64}$`)
 	anywhere = regexp.MustCompile(prefix + `[0-9a-f]+`)
@@ -142,7 +145,7 @@ func (v *Verifier) Verify(peer, device string, ask func(nonce []byte) ([]byte, e
 			continue
 		}
 		if err := v.known.Proven(id, device); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrNotNoted, err)
 		}
 		v.mu.Lock()
 		defer v.mu.Unlock()

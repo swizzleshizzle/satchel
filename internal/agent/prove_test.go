@@ -267,3 +267,19 @@ func TestTheProofSecretStaysWithTheAgent(t *testing.T) {
 	}))
 	assert.NotContains(t, h.s.failure(errors.New("x "+string(testProof))).Message, string(testProof))
 }
+
+// unnotable is home with a full disk.
+type unnotable struct{ knows }
+
+func (unnotable) Proven(string, string) error { return errors.New("no space left on device") }
+
+func TestAProofThatCannotBeNotedIsNotCalledAWrongOne(t *testing.T) {
+	h := newHarness(t)
+	h.serve(allowAll)
+	c := NewClient(at(startAPI(t, h.s.handler(allowAll))), unnotable{knows(testProof)}, "satchel-demo")
+	err := c.Configure(t.Context(), settings(t))
+	assert.ErrorContains(t, err, "proved itself, but that could not be noted")
+	assert.ErrorContains(t, err, "no space left on device")
+	assert.NotContains(t, err.Error(), "has not proved")
+	assert.Nil(t, h.s.configured())
+}

@@ -415,8 +415,11 @@ func unproven(hostname, peer string, err error) error {
 	if Answer(err) == http.StatusNotFound {
 		why = "it cannot, which means that an older satchel started it, and satchel no longer speaks to those"
 	}
-	e.message = clean(fmt.Sprintf("the device that answers as %s, at %s, has not proved to be the agent that satchel "+
-		"started, so it was told nothing: %s", hostname, peer, why))
+	what := "has not proved to be the agent that satchel started, so it was told nothing"
+	if errors.Is(err, proof.ErrNotNoted) {
+		what = "was told nothing"
+	}
+	e.message = clean(fmt.Sprintf("the device that answers as %s, at %s, %s: %s", hostname, peer, what, why))
 	return e
 }
 
