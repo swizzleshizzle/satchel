@@ -72,6 +72,7 @@ type rig struct {
 	answers   map[string]agent.Status
 	promoted  []string
 	unplugged []string // devices deleted by ID
+	unproven  []string // hostnames whose unproven devices were deleted
 	binds     []runtime.Mount
 	secret    proof.Secret // of the container here
 	inspects  int          // how often that was read from docker
@@ -161,6 +162,11 @@ func (n rigTailnet) DeleteDeviceByHostname(ctx context.Context, hostname string)
 func (n rigTailnet) DeleteDevice(_ context.Context, id string) error {
 	n.r.unplugged = append(n.r.unplugged, id)
 	return n.r.fail["unplug"]
+}
+
+func (n rigTailnet) DeleteUnproven(_ context.Context, hostname string, _ func(string) bool) error {
+	n.r.unproven = append(n.r.unproven, hostname)
+	return n.r.fail["unproven"]
 }
 
 func (r *rig) event(name string) error {

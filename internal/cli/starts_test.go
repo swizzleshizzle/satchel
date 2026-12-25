@@ -130,11 +130,13 @@ func TestTakeOverDeletesTheDeviceOfTheRentedMachine(t *testing.T) {
 	assert.Len(t, all, 2, "the machine is still there, if dead")
 
 	r.h.rentals = noRentals{}
+	require.NoError(t, r.asked["satchel-demo"].Proven(r.state.RunID, "n1"))
 	require.NoError(t, r.up(true))
 	all, err = r.h.starts.Of("demo")
 	require.NoError(t, err)
 	require.Len(t, all, 1, "now it is gone, so it is forgotten")
 	assert.Equal(t, starts.Local, all[0].Holder)
+	assert.Equal(t, []string{"satchel-demo-incoming"}, r.unproven, "no ID was noted any more")
 }
 
 // deadRental is Vast with one machine, which will not run again.

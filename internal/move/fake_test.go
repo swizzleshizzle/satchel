@@ -566,6 +566,22 @@ func (n tailnet) DeleteDevice(ctx context.Context, id string) error {
 	return nil
 }
 
+func (n tailnet) DeleteUnproven(ctx context.Context, hostname string, known func(id string) bool) error {
+	if err := n.w.event(ctx, "delete unproven "+hostname); err != nil {
+		return err
+	}
+	if err := n.w.reach(); err != nil {
+		return err
+	}
+	n.w.mu.Lock()
+	defer n.w.mu.Unlock()
+	if x := n.w.devices[hostname]; x != nil && !known(deviceOf(x)) {
+		x.node = ""
+		delete(n.w.devices, hostname)
+	}
+	return nil
+}
+
 // deviceOf is the ID of the device that a machine has.
 func deviceOf(x *machine) string { return "n-" + x.id }
 

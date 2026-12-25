@@ -132,6 +132,14 @@ func runDestroy(ctx context.Context, out io.Writer, c config.Config, dir string,
 			name, _ = move.LabelSession(label)
 		}
 	}
+	// What is noted here counts more than the label, which can be changed in Vast.
+	started := starts.New(filepath.Join(dir, startsFolder))
+	recorded, _ := started.All() // a damaged one is reported when the machine is gone
+	for of, all := range recorded {
+		if slices.ContainsFunc(all, starts.Rented(id, label)) {
+			name = of
+		}
+	}
 	noted, isNoted := move.NotedFor(h.undoneDir(), id, label)
 	if isNoted {
 		name = noted
@@ -144,7 +152,7 @@ func runDestroy(ctx context.Context, out io.Writer, c config.Config, dir string,
 		defer unlock()
 	}
 	m := &move.Mover{
-		Runtime: here, Provider: provider, Mesh: tailnet, Starts: starts.New(filepath.Join(dir, startsFolder)), Leases: stored,
+		Runtime: here, Provider: provider, Mesh: tailnet, Starts: started, Leases: stored,
 		Cfg: c, Log: out, UndoneDir: h.undoneDir(),
 	}
 	// A rollback left this machine: the lease may name it, though the session is

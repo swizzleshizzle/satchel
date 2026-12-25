@@ -126,7 +126,7 @@ func (m *Mover) ended(ctx context.Context, id int64, label string) {
 	all, err := m.Starts.All()
 	var failed []error
 	for name := range all {
-		failed = append(failed, m.Starts.Retire(ctx, name, m.Mesh.DeleteDevice, starts.Rented(id, label)))
+		failed = append(failed, m.retire(ctx, name, starts.Rented(id, label)))
 	}
 	if err := errors.Join(append(failed, err)...); err != nil {
 		m.say("WARNING: could not clear up after the agent of instance %d, which the next move or `satchel up` "+
@@ -162,9 +162,50 @@ func (m *Mover) sweep(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	return m.Starts.Retire(ctx, name, m.Mesh.DeleteDevice, func(st starts.Start) bool {
+	return m.retire(ctx, name, func(st starts.Start) bool {
 		return earlier(st) &&
 			!slices.ContainsFunc(there, func(in vast.Instance) bool { return starts.Rented(in.ID, in.Label)(st) })
+	})
+}
+
+// retire forgets the agents of rented machines of the session that are gone, and
+// deletes their devices. No ID is known for one that never proved itself, as after a
+// kill while it started, though it may have joined: then the device is looked for by
+// the name that such a machine is given. If that fails, the agent stays on record
+// for another try. The session's lock must be held.
+func (m *Mover) retire(ctx context.Context, name string, gone func(starts.Start) bool) error {
+	all, err := m.Starts.Of(name)
+	if err != nil {
+		return err
+	}
+	unproven := func(st starts.Start) bool { return len(st.Devices) == 0 }
+	forget := gone
+	if slices.ContainsFunc(all, func(st starts.Start) bool { return gone(st) && unproven(st) }) {
+		if err = m.deleteUnproven(ctx, name, all, gone); err != nil {
+			forget = func(st starts.Start) bool { return gone(st) && !unproven(st) }
+		}
+	}
+	return errors.Join(err, m.Starts.Retire(ctx, name, m.Mesh.DeleteDevice, forget))
+}
+
+// deleteUnproven deletes the device called satchel-<name>-incoming, unless an agent
+// has proved itself from it. That name is also the one of a container here that a
+// move home has not finished with, and of any other machine that is starting. While
+// there is one of those that has not proved itself, the device may be its.
+func (m *Mover) deleteUnproven(ctx context.Context, name string, all []starts.Start, gone func(starts.Start) bool) error {
+	device := containerName(name) + incoming
+	state, err := m.Runtime.State(ctx, containerName(name))
+	if err != nil {
+		return err
+	}
+	inDoubt := slices.ContainsFunc(all, func(st starts.Start) bool { return !gone(st) && len(st.Devices) == 0 }) ||
+		state.Status != "" && !slices.ContainsFunc(all, starts.Here)
+	if inDoubt {
+		return fmt.Errorf("the tailnet device %s, if there is one, was left alone: it may be that of another copy of "+
+			"the session, which has not proved itself yet", device)
+	}
+	return m.Mesh.DeleteUnproven(ctx, device, func(id string) bool {
+		return slices.ContainsFunc(all, func(st starts.Start) bool { return slices.Contains(st.Devices, id) })
 	})
 }
 

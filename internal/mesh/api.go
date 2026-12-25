@@ -339,18 +339,50 @@ func (a *API) DeleteDeviceByHostname(ctx context.Context, hostname string) error
 }
 
 // squats reports whether d is a session device that nobody knows and that has the
-// name of hostname in the tailnet by calling itself that in another spelling. The
-// name alone does not say so: Tailscale numbers the devices of one hostname, and
-// satchel-demo-1 may be the second satchel-demo or the session demo-1.
+// name of hostname in the tailnet by calling itself that in another spelling.
 func (a *API) squats(d device, hostname string) bool {
-	name, _, _ := strings.Cut(d.Name, ".")
-	if a.OnRecord == nil || d.NodeID == "" || !strings.EqualFold(name, hostname) ||
-		dnsname.SanitizeHostname(d.Hostname) != hostname || !slices.Contains(d.Tags, tagSession) {
+	if a.OnRecord == nil || d.NodeID == "" || !respells(d, hostname) || !slices.Contains(d.Tags, tagSession) {
 		return false
 	}
 	known, err := a.OnRecord(d.NodeID)
 	// If that cannot be told, the device may be an agent's.
 	return err == nil && !known
+}
+
+// respells reports whether d has the name of hostname in the tailnet by calling
+// itself that in another spelling. The name alone does not say so: Tailscale numbers
+// the devices of one hostname, and satchel-demo-1 may be the second satchel-demo or
+// the session demo-1.
+func respells(d device, hostname string) bool {
+	name, _, _ := strings.Cut(d.Name, ".")
+	return strings.EqualFold(name, hostname) && dnsname.SanitizeHostname(d.Hostname) == hostname
+}
+
+// DeleteUnproven removes the session devices called hostname, in any spelling, whose
+// IDs are not known, as no agent has proved itself from them. It is not an error if
+// there are none, and a device without the session tag is left alone.
+func (a *API) DeleteUnproven(ctx context.Context, hostname string, known func(id string) bool) error {
+	devices, err := a.devices(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, d := range devices {
+		if d.Hostname != hostname && !respells(d, hostname) || !slices.Contains(d.Tags, tagSession) {
+			continue
+		}
+		if d.NodeID == "" {
+			errs = append(errs, fmt.Errorf("device %q has no ID, so it may be one that is in use", d.Name))
+			continue
+		}
+		if known(d.NodeID) {
+			continue
+		}
+		if err := a.deleteDevice(ctx, d.NodeID); err != nil {
+			errs = append(errs, fmt.Errorf("delete tailnet device %q: %w", d.Name, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // deleteDevice removes the device with this ID, which must be a session's. One

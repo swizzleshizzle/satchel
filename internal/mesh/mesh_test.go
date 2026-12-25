@@ -780,3 +780,36 @@ func TestDeleteDeviceByHostnameFindsOtherSpellings(t *testing.T) {
 		})
 	}
 }
+
+func TestDeleteUnproven(t *testing.T) {
+	const tagged = `,"tags":["tag:satchel"]`
+	for what, c := range map[string]struct {
+		device  string
+		deleted bool
+	}{
+		"by hostname":      {`"nodeId":"n2","hostname":"satchel-demo-incoming","name":"satchel-demo-incoming-1.example.ts.net"` + tagged, true},
+		"another spelling": {`"nodeId":"n2","hostname":"Satchel_Demo-incoming","name":"satchel-demo-incoming.example.ts.net"` + tagged, true},
+		"known":            {`"nodeId":"n1","hostname":"satchel-demo-incoming","name":"satchel-demo-incoming.example.ts.net"` + tagged, false},
+		"the user's":       {`"nodeId":"n2","hostname":"satchel-demo-incoming","name":"satchel-demo-incoming.example.ts.net"`, false},
+		"another name":     {`"nodeId":"n2","hostname":"satchel-demo","name":"satchel-demo.example.ts.net"` + tagged, false},
+	} {
+		t.Run(what, func(t *testing.T) {
+			deleted := false
+			a := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					deleted = true
+					return
+				}
+				io.WriteString(w, `{"devices":[{`+c.device+`}]}`)
+			})
+			require.NoError(t, a.DeleteUnproven(t.Context(), "satchel-demo-incoming", func(id string) bool { return id == "n1" }))
+			assert.Equal(t, c.deleted, deleted)
+		})
+	}
+	a := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		io.WriteString(w, `{"devices":[{"id":"1","hostname":"satchel-demo-incoming"`+tagged+`}]}`)
+	})
+	assert.Error(t, a.DeleteUnproven(t.Context(), "satchel-demo-incoming", func(string) bool { return false }),
+		"without its ID it cannot be told from a known one")
+}
