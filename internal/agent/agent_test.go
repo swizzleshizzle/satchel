@@ -377,7 +377,7 @@ func status(t *testing.T, c *Client, method, path, body string) int {
 }
 
 var endpoints = []struct{ method, path string }{
-	{"GET", "/v1/status"}, {"GET", "/v1/facts"}, {"POST", "/v1/configure"}, {"POST", "/v1/secrets"},
+	{"GET", "/v1/status"}, {"GET", "/v1/facts"}, {"POST", "/v1/configure"}, {"POST", "/v1/secrets"}, {"GET", "/v1/secrets"},
 	{"POST", "/v1/restore"}, {"POST", "/v1/snapshot"}, {"POST", "/v1/promote"},
 	{"POST", "/v1/job/start"}, {"POST", "/v1/job/resume"}, {"POST", "/v1/job/stop"},
 }
