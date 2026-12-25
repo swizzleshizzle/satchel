@@ -327,7 +327,8 @@ func Diff(root string, base BaseIndex, ex Excludes) ([]Change, error) {
 	}
 	for p := range base {
 		// base may come from a scan with fewer excludes; an excluded path must not be deleted.
-		if _, ok := current[p]; !ok && !ex.Match(p) {
+		// An index from an earlier version also holds "/", which Scan no longer lists.
+		if _, ok := current[p]; !ok && p != "/" && !ex.Match(p) {
 			changes = append(changes, Change{p, Deleted})
 		}
 	}

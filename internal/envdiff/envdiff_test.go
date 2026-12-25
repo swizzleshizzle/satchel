@@ -210,6 +210,15 @@ func TestDiffNeverReportsExcludedBasePaths(t *testing.T) {
 	assert.Empty(t, diff(t, root, base, DefaultExcludes()))
 }
 
+func TestDiffNeverReportsTheRoot(t *testing.T) {
+	// An index stored by an earlier version has an entry for the root.
+	root := t.TempDir()
+	base := scan(t, root, nil)
+	base["/"] = FileStat{Mode: fs.ModeDir | 0o755}
+
+	assert.Empty(t, diff(t, root, base, nil))
+}
+
 func TestScanContinuesAfterExcludedFile(t *testing.T) {
 	root := t.TempDir()
 	put(t, root, "root/.netrc", "secret")
@@ -331,7 +340,7 @@ func TestScanFailsOnBadRoot(t *testing.T) {
 	assert.ErrorContains(t, err, "not a folder")
 }
 
-func TestScanSkipsVanishingEntries(t *testing.T) {
+func TestScanCopesWithVanishingEntries(t *testing.T) {
 	// A session keeps writing while it is scanned.
 	root := t.TempDir()
 	put(t, root, "stable", "x")
@@ -355,14 +364,17 @@ func TestScanSkipsVanishingEntries(t *testing.T) {
 		return err
 	})()
 
+	finished := 0
 	for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); {
 		idx, err := Scan(root, nil)
 		if errors.Is(err, ErrBusy) {
 			continue
 		}
 		require.NoError(t, err)
+		finished++
 		require.Contains(t, idx, "/stable")
 	}
+	assert.Positive(t, finished, "no scan finished, so nothing was checked")
 }
 
 func TestMatchDoesNotAllocate(t *testing.T) {
@@ -548,16 +560,19 @@ func TestScanUnderLinkSwapsNeverEntersTheExcludedFolder(t *testing.T) {
 		return err
 	})()
 
+	finished := 0
 	for deadline := time.Now().Add(1500 * time.Millisecond); time.Now().Before(deadline); {
 		idx, err := Scan(root, Excludes{"/secret/"})
 		if errors.Is(err, ErrBusy) {
 			continue
 		}
 		require.NoError(t, err)
+		finished++
 		for p := range idx {
 			require.NotEqual(t, "key", path.Base(p), p)
 		}
 	}
+	assert.Positive(t, finished, "no scan finished, so nothing was checked")
 }
 
 func TestScanUnderRenamesNeverLosesTheFile(t *testing.T) {
@@ -578,16 +593,19 @@ func TestScanUnderRenamesNeverLosesTheFile(t *testing.T) {
 		return err
 	})()
 
+	finished := 0
 	for deadline := time.Now().Add(1500 * time.Millisecond); time.Now().Before(deadline); {
 		idx, err := Scan(root, nil)
 		if errors.Is(err, ErrBusy) {
 			continue
 		}
 		require.NoError(t, err)
+		finished++
 		_, inA := idx["/a/moving"]
 		_, inB := idx["/b/moving"]
 		require.True(t, inA || inB, "the file is in neither folder")
 	}
+	assert.Positive(t, finished, "no scan finished, so nothing was checked")
 }
 
 func TestDiffReportsAFileReplacedBySpecialFileAsDeleted(t *testing.T) {
