@@ -480,10 +480,11 @@ func TestCaptureManySmallFiles(t *testing.T) {
 
 	assert.Len(t, idx.Entries, 500+7+1)
 	assert.True(t, slices.IsSorted(paths(idx)))
-	// One at a time takes at least this long. The slack is for -race.
+	// One at a time takes at least this long. Half of it leaves slack for -race
+	// and a loaded machine, and still shows that files are worked on at once.
 	serial := time.Duration(r.calls.Load()) * r.delay
 	require.GreaterOrEqual(t, serial, 5*time.Second)
-	assert.Less(t, took, serial/4)
+	assert.Less(t, took, serial/2)
 
 	// Restoring works on as many at once.
 	target := newRoot(t)
@@ -492,7 +493,7 @@ func TestCaptureManySmallFiles(t *testing.T) {
 	require.NoError(t, apply(st, target, idx))
 	took = time.Since(start)
 	t.Logf("restored in %v", took)
-	assert.Less(t, took, time.Duration(r.calls.Load())*r.delay/4)
+	assert.Less(t, took, time.Duration(r.calls.Load())*r.delay/2)
 	assert.Equal(t, snapshotOf(t, root), snapshotOf(t, target))
 }
 

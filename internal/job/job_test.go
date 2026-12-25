@@ -365,6 +365,10 @@ func TestJobDoesNotSeeAgentSecrets(t *testing.T) {
 	t.Setenv("TS_AUTHKEY", secret)
 	t.Setenv("SATCHEL_PASSPHRASE", secret)
 	t.Setenv("SATCHEL_", secret)
+	// tsnet reads the first two, and sets the last in this process itself.
+	t.Setenv("TS_AUTH_KEY", secret)
+	t.Setenv("TS_CLIENT_SECRET", secret)
+	t.Setenv("TS_NO_LOGS_NO_SUPPORT", secret)
 	t.Setenv("JOB_ORDINARY", "kept-value")
 	t.Setenv("PYTHONUNBUFFERED", "0")
 

@@ -326,7 +326,11 @@ func (m *Manager) launch(s Spec) (*run, *os.File, error) {
 
 func isAgentSecret(entry string) bool {
 	name, _, _ := strings.Cut(entry, "=")
-	return name == "TS_AUTHKEY" || strings.HasPrefix(name, "SATCHEL_")
+	switch name {
+	case "TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_NO_LOGS_NO_SUPPORT":
+		return true
+	}
+	return strings.HasPrefix(name, "SATCHEL_")
 }
 
 // monitor reaps the main process, follows what is left of its group until that
