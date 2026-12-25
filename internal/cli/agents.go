@@ -33,7 +33,7 @@ func (h home) find(ctx context.Context, agents func(hostname string) sessionAgen
 // adopt makes up for the promote that a move could not do. The session's lock
 // must be held: the other name is also the one a running move's new agent has.
 func (h home) adopt(ctx context.Context, agents func(hostname string) sessionAgent, name, holder string) error {
-	fmt.Fprintln(h.out, "The session was never given its name on the tailnet; doing that now...")
+	fmt.Fprintln(h.errOut, "The session was never given its name on the tailnet; doing that now...")
 	if err := move.Adopt(ctx, agents, name, holder, h.forget); err != nil {
 		return fmt.Errorf("give the session its name (the agent answers as %s-incoming until then): %w",
 			containerName(name), err)

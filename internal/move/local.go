@@ -208,8 +208,9 @@ func (l *toLocal) moveLease(ctx context.Context) error {
 	}
 	reads := m.reads(ctx, l.name)
 	if reads == "local" {
-		l.stuck = fmt.Errorf("the lease could not be put back to %s and reads local, so the move was completed instead: %w",
-			l.holder, errors.Join(err, back))
+		l.stuck = fmt.Errorf("the lease could not be put back to %s and reads local, so the move was completed instead. "+
+			"A replica that missed the write may still name %s; `satchel up %s --take-over` then sets it right: %w",
+			l.holder, l.holder, l.name, errors.Join(err, back))
 		return nil
 	}
 	l.stranded = true
@@ -256,17 +257,9 @@ func (l *toLocal) handOver(ctx context.Context) error {
 	m, name := l.m, containerName(l.name)
 	p := &patience{}
 	failed := []error{l.stuck}
-	// Through the name that only the container here has: the host may still have
-	// the session's own.
-	if l.wasRunning {
-		if err := m.resume(ctx, p, l.arriving); err != nil {
-			failed = append(failed, fmt.Errorf("start the job again (`satchel run %s` does it): %w", l.name, err))
-		}
-	}
-	deleted := m.forget(ctx, p, name)
-
-	// One try now. More of them go on beside the rest, which should not wait for
-	// them.
+	// First: the machine costs money for as long as it lasts, and nothing on it
+	// is needed any more. One try now; more of them go on beside the rest, which
+	// should not wait for them.
 	destroyed := make(chan error, 1)
 	first, cancel := context.WithTimeout(ctx, cleanupWait)
 	err := m.Provider.Destroy(first, l.instance)
@@ -278,6 +271,14 @@ func (l *toLocal) handOver(ctx context.Context) error {
 		m.say("Instance %d is destroyed.", l.instance)
 		destroyed <- nil
 	}
+	// Through the name that only the container here has: the host may still have
+	// the session's own.
+	if l.wasRunning {
+		if err := m.resume(ctx, p, l.arriving); err != nil {
+			failed = append(failed, fmt.Errorf("start the job again (`satchel run %s` does it): %w", l.name, err))
+		}
+	}
+	deleted := m.forget(ctx, p, name)
 
 	if deleted != nil {
 		failed = append(failed, fmt.Errorf("delete the rented machine's tailnet device: %w", deleted))

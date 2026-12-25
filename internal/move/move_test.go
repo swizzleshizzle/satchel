@@ -482,7 +482,7 @@ func TestToLocalHappyPath(t *testing.T) {
 		"create container " + home + " as " + arriving,
 		arriving + " wait idle", arriving + " configure", arriving + " restore", arriving + " wait ready", arriving + " secrets",
 		"lease local",
-		arriving + " resume", "delete " + home, "destroy 7", arriving + " promote " + home,
+		"destroy 7", arriving + " resume", "delete " + home, arriving + " promote " + home,
 	}, w.events)
 	assert.Equal(t, "local", w.holder())
 	assert.Equal(t, secretBytes, string(w.pushed[arriving][0].Data))

@@ -38,7 +38,9 @@ func TestEveryStepFailingLeavesOneCopy(t *testing.T) {
 			before, after = after, before
 		}
 		steps := events(t, local)
-		require.Greater(t, len(steps), 10)
+		if !local {
+			require.Subset(t, steps, []string{"pause " + home, "readFile " + home, "mint"})
+		}
 		for _, step := range append(steps, "rekey "+home, "list") {
 			t.Run(before+" "+step, func(t *testing.T) {
 				w := newWorld(t)
@@ -93,7 +95,9 @@ func TestCtrlCBeforeTheLeaseMovesBackHomeKeepsTheHost(t *testing.T) {
 func TestAnUnreachableHostIsNotMovedFrom(t *testing.T) {
 	w := newWorld(t).rented()
 	w.cutOff(time.Hour)
-	require.Error(t, w.toLocal())
+	err := w.toLocal()
+	require.Error(t, err)
+	w.oneCopy(err, "vast:7")
 	w.hasNot(home+" stop", "destroy 7", "create container "+home+" as "+arriving)
 }
 

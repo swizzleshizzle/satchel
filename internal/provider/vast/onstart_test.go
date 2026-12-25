@@ -18,12 +18,12 @@ const onstartURL = "https://bin.invalid/satchel?X-Amz-Signature=cafe"
 
 // machine is a rented one that has only the given download tools, each a script.
 // It runs the onstart script and returns what ends up in the log.
-func machine(t *testing.T, shell string, tools map[string]string) string {
+func machine(t *testing.T, shell string, tools map[string]string, url string, real ...string) string {
 	t.Helper()
 	root := t.TempDir()
 	bin := filepath.Join(root, "bin")
 	require.NoError(t, os.Mkdir(bin, 0o755))
-	for _, name := range []string{"mkdir", "mv", "chmod", "nohup", "cat"} {
+	for _, name := range append(real, "mkdir", "mv", "chmod", "nohup", "cat") {
 		path, err := exec.LookPath(name)
 		require.NoError(t, err)
 		require.NoError(t, os.Symlink(path, filepath.Join(bin, name)))
@@ -38,7 +38,7 @@ func machine(t *testing.T, shell string, tools map[string]string) string {
 	sh, err := exec.LookPath(shell)
 	require.NoError(t, err)
 	cmd := exec.Command(sh, "-c", script)
-	cmd.Env = []string{"PATH=" + bin, "SATCHEL_BIN_URL=" + onstartURL}
+	cmd.Env = []string{"PATH=" + bin, "SATCHEL_BIN_URL=" + url}
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", out)
 	assert.NotContains(t, string(out), "Signature")
@@ -65,7 +65,7 @@ func TestOnstartDownloadsWithWhatIsThere(t *testing.T) {
 			"python":  {"python": `out=$3; ` + download},
 		} {
 			t.Run(shell+" "+name, func(t *testing.T) {
-				assert.Equal(t, "started: agent serve\n", machine(t, shell, tools))
+				assert.Equal(t, "started: agent serve\n", machine(t, shell, tools, onstartURL))
 			})
 		}
 	}
@@ -79,10 +79,10 @@ func TestOnstartTriesAgainAndSaysThatItFailed(t *testing.T) {
 		curl := `echo x >> ` + tried + `; [ "$(cat ` + tried + `)" = "x
 x
 x" ] || { ` + fail + `; }; out=$4; ` + download
-		assert.Equal(t, "started: agent serve\n", machine(t, "sh", map[string]string{"curl": curl}))
+		assert.Equal(t, "started: agent serve\n", machine(t, "sh", map[string]string{"curl": curl}, onstartURL))
 	})
 	t.Run("for good", func(t *testing.T) {
-		log := machine(t, "sh", map[string]string{"curl": fail})
+		log := machine(t, "sh", map[string]string{"curl": fail}, onstartURL)
 		assert.Contains(t, log, "could not download")
 		assert.NotContains(t, log, "Signature")
 		assert.NotContains(t, log, "started: ")
@@ -95,4 +95,15 @@ func TestOnstartFitsAndParses(t *testing.T) {
 		out, err := exec.Command(shell, "-n", "-c", Onstart()).CombinedOutput()
 		assert.NoError(t, err, "%s: %s", shell, out)
 	}
+}
+
+// The python fallback for real: the other tests stand a script in for it.
+func TestOnstartDownloadsWithPython(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("no python3")
+	}
+	served := filepath.Join(t.TempDir(), "satchel")
+	require.NoError(t, os.WriteFile(served, []byte("#!/bin/sh\necho \"started: $*\"\n"), 0o600))
+	assert.Equal(t, "started: agent serve\n",
+		machine(t, "sh", map[string]string{}, "file://"+served, "python3"))
 }

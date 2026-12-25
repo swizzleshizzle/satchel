@@ -405,7 +405,7 @@ func TestUpLease(t *testing.T) {
 	r.lease("vast:7")
 	r.save(r.h.config.BaseImage)
 	assert.ErrorContains(t, r.up(false), "vast:7")
-	assert.ErrorContains(t, r.up(true), "vast:7", "--take-over only fills a missing lease")
+	assert.ErrorContains(t, r.up(true), "vast:7", "--take-over takes no session from a machine that cannot be asked about")
 	assert.Empty(t, r.events)
 
 	r = newRig(t)
