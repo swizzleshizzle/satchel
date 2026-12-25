@@ -14,6 +14,7 @@ import (
 	"satchel/internal/backend"
 	"satchel/internal/provider/vast"
 	"satchel/internal/session"
+	"satchel/internal/starts"
 )
 
 // A machine that lost power during a move can leave a rented one behind. It is
@@ -34,10 +35,11 @@ func LabelSession(label string) (name string, ok bool) {
 	return m[1], true
 }
 
-// Held returns the instance each rented session is on, by instance. It fails if
+// Held returns the sessions whose lease names an instance, by instance. They can
+// be several, as a rented host can write any number in its own. It fails if
 // any lease cannot be read: the machine it names must not look left over.
-func Held(ctx context.Context, names []string, leases Leases) (map[int64]string, error) {
-	held := map[int64]string{}
+func Held(ctx context.Context, names []string, leases Leases) (map[int64][]string, error) {
+	held := map[int64][]string{}
 	for _, name := range names {
 		l, err := leases.Get(ctx, name)
 		if errors.Is(err, backend.ErrNotFound) {
@@ -51,7 +53,7 @@ func Held(ctx context.Context, names []string, leases Leases) (map[int64]string,
 			if err != nil {
 				return nil, fmt.Errorf("the lease of %q: %w", name, err)
 			}
-			held[id] = name
+			held[id] = append(held[id], name)
 		}
 	}
 	return held, nil
@@ -61,7 +63,7 @@ var _ Leases = Stored{}
 
 // WarnStrays prints a line for each rented machine of satchel's that no session
 // holds.
-func WarnStrays(w io.Writer, all []vast.Instance, held map[int64]string) {
+func WarnStrays(w io.Writer, all []vast.Instance, held map[int64][]string) {
 	for _, in := range all {
 		if _, ok := held[in.ID]; ok || !strings.HasPrefix(in.Label, labelPrefix) {
 			continue
@@ -79,20 +81,31 @@ func WarnStrays(w io.Writer, all []vast.Instance, held map[int64]string) {
 }
 
 // WayOut says how to end a rented machine that a session is on when nothing else
-// works any more.
-func WayOut(id, name string) string {
+// works any more. holder is who its lease names. That a rented host can have
+// written, so the command that ends a machine is only named for one that home
+// noted as rented for the session.
+func WayOut(known *starts.Store, holder, name string) string {
+	id := strings.TrimPrefix(holder, "vast:")
+	all, err := known.Of(name)
+	if err == nil && slices.ContainsFunc(all, func(st starts.Start) bool { return st.Holder == holder }) {
+		return forceOut(id, name)
+	}
+	return fmt.Sprintf("The lease of %q names instance %s, but satchel has no record of starting that machine for it, so "+
+		"it may be another's: look in the Vast console for the one that the session is on, whose label starts with %s%s-, "+
+		"and end it there if its agent cannot be reached for good", name, id, labelPrefix, name)
+}
+
+func forceOut(id, name string) string {
 	return fmt.Sprintf("If its agent cannot be reached for good, `satchel destroy %s --force` ends the machine and "+
 		"loses the work since the last snapshot; `satchel up %s --take-over` then starts that snapshot here", id, name)
 }
 
 // DestroyStray ends a rented machine of satchel's that no session holds, or with
-// force also one that does.
-func (m *Mover) DestroyStray(ctx context.Context, id int64, held map[int64]string, force bool) error {
-	name, isHeld := held[id]
-	if isHeld && !force {
-		return fmt.Errorf("session %q runs on instance %d: `satchel move %s --to local` brings it back. %s",
-			name, id, name, WayOut(strconv.FormatInt(id, 10), name))
-	}
+// force also one that does. Not even that ends one that was rented for a session
+// if the lease of another names it: the other's host may have written that, to
+// have it ended.
+func (m *Mover) DestroyStray(ctx context.Context, id int64, held map[int64][]string, force bool) error {
+	names := held[id]
 	all, err := m.Provider.List(ctx)
 	if err != nil {
 		return m.clean(err)
@@ -104,13 +117,27 @@ func (m *Mover) DestroyStray(ctx context.Context, id int64, held map[int64]strin
 	case !strings.HasPrefix(all[i].Label, labelPrefix):
 		return fmt.Errorf("instance %d was not rented by satchel: its label is %q", id, all[i].Label)
 	}
-	if isHeld {
+	if owner, ok := LabelSession(all[i].Label); ok {
+		for _, name := range names {
+			if name != owner {
+				return fmt.Errorf("instance %d was rented for session %q, but the lease of session %q names it, which only a "+
+					"mistake or the machine that %[3]q is on can have written. Nothing was destroyed: if instance %[1]d is to go, "+
+					"end it in the Vast console, and look there for the machine labelled %[4]s%[3]s-..., which may be billing",
+					id, owner, name, labelPrefix)
+			}
+		}
+	}
+	if len(names) > 0 && !force {
+		return fmt.Errorf("session %q runs on instance %d: `satchel move %s --to local` brings it back. %s",
+			names[0], id, names[0], forceOut(strconv.FormatInt(id, 10), names[0]))
+	}
+	for _, name := range names {
 		m.say("Session %q is on instance %d: its work since its last snapshot is lost.", name, id)
 	}
 	if err := m.destroy(ctx, id, all[i].Label); err != nil {
 		return m.clean(err)
 	}
-	if isHeld {
+	for _, name := range names {
 		m.say("`satchel up %s --take-over` starts the last snapshot here.", name)
 	}
 	return nil

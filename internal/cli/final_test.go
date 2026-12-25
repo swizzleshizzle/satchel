@@ -17,6 +17,7 @@ import (
 	"satchel/internal/move"
 	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
+	"satchel/internal/session"
 )
 
 // commands are those that ask something of a session's agent.
@@ -145,19 +146,66 @@ func TestDestroyForceEndsAMachineThatHoldsTheSession(t *testing.T) {
 	}
 }
 
+// A rented host can write its session's lease, and could name the machine of
+// another session in it.
+func TestDestroyForceSparesAnotherSessionsMachine(t *testing.T) {
+	for name, otherHolds := range map[string]bool{"held by its own session too": true, "held by no other": false} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.lease("vast:9") // forged: demo was never on it
+			if otherHolds {
+				d, err := r.h.domain("other")
+				require.NoError(t, err)
+				require.NoError(t, session.SetLease(context.Background(), r.h.store, d,
+					session.Lease{Session: "other", Holder: "vast:9"}, ""))
+			}
+			p := &rentals{all: []vast.Instance{{ID: 9, Label: "satchel-other-0011aabb"}}}
+			r.h.rentals = p
+			for _, force := range []bool{false, true} {
+				err := r.destroy(9, force)
+				assert.ErrorContains(t, err, `rented for session "other"`)
+				assert.ErrorContains(t, err, `the lease of session "demo"`)
+				assert.ErrorContains(t, err, "Vast console")
+				assert.NotContains(t, err.Error(), "--force")
+			}
+			assert.Empty(t, p.destroyed)
+		})
+	}
+}
+
 func TestTheWayOutIsNamed(t *testing.T) {
 	const way = "satchel destroy 7 --force"
-	for name, run := range commands(context.Background()) {
-		r := newRig(t)
-		r.lease("vast:7")
-		r.fail["status"] = errors.New("no answer")
-		assert.ErrorContains(t, run(r), way, name)
+	// Without a record of the start the lease may name any machine.
+	for _, known := range []bool{true, false} {
+		check := func(r *rig, name string, run func(*rig) error) {
+			if known {
+				r.started("satchel-demo-0badcafe", "vast:7")
+			} else {
+				r.started("satchel-demo-0badcafe", "vast:5")
+			}
+			err := run(r)
+			if known {
+				assert.ErrorContains(t, err, way, name)
+				return
+			}
+			require.Error(t, err, name)
+			assert.NotContains(t, err.Error(), "satchel destroy", name)
+			assert.ErrorContains(t, err, "no record of starting", name)
+			assert.ErrorContains(t, err, "Vast console", name)
+		}
+		for name, run := range commands(context.Background()) {
+			r := newRig(t)
+			r.lease("vast:7")
+			r.fail["status"] = errors.New("no answer")
+			check(r, name, run)
+		}
+		for _, takeOver := range []bool{false, true} {
+			r := newRig(t)
+			r.lease("vast:7")
+			r.h.rentals = rented{in: vast.Instance{ID: 7, Status: "running"}}
+			check(r, "up", func(r *rig) error { return r.up(takeOver) })
+		}
 	}
-	r := newRig(t)
-	r.lease("vast:7")
-	r.h.rentals = rented{in: vast.Instance{ID: 7, Status: "running"}}
-	assert.ErrorContains(t, r.up(false), way)
-	assert.ErrorContains(t, r.up(true), way)
 }
 
 // Which settings an agent is to have depends on the lease.

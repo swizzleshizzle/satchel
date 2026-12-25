@@ -275,4 +275,11 @@ func TestAnUnreachableHostHasAWayOut(t *testing.T) {
 	w := newWorld(t).rented()
 	delete(w.devices, home)
 	assert.ErrorContains(t, w.toLocal(), "satchel destroy 7 --force")
+
+	w = newWorld(t).rented()
+	w.setHolder("vast:9") // which was never rented for it
+	err := w.toLocal()
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "satchel destroy")
+	assert.ErrorContains(t, err, "Vast console")
 }

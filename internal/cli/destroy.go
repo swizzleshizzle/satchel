@@ -56,8 +56,8 @@ func newDestroyCmd() *cobra.Command {
 	return cmd
 }
 
-// held is which instance each rented session is on.
-func held(ctx context.Context, stored move.Stored) (map[int64]string, error) {
+// held is which sessions' leases name each instance.
+func held(ctx context.Context, stored move.Stored) (map[int64][]string, error) {
 	names, err := session.Sessions(ctx, stored.Store)
 	if err != nil {
 		return nil, err
@@ -76,7 +76,7 @@ func (h home) warnStrays(ctx context.Context, w io.Writer, own string, stored mo
 		name, ok := move.LabelSession(in.Label)
 		return ok && name != own && h.locked(name)
 	})
-	var holders map[int64]string
+	var holders map[int64][]string
 	if err == nil && len(all) > 0 {
 		holders, err = held(ctx, stored)
 	}
@@ -169,7 +169,10 @@ func runDestroy(ctx context.Context, out io.Writer, c config.Config, dir string,
 		fmt.Fprintf(out, "The leases could not be read (%v): if a session is on instance %d, its work since its last "+
 			"snapshot is lost.\n", err, id)
 	}
-	if holder, ok := holders[id]; ok && holder != name {
+	for _, holder := range holders[id] {
+		if holder == name {
+			continue
+		}
 		unlock, err := h.lock(holder)
 		if err != nil {
 			return fmt.Errorf("session %q is on instance %d, so it is left alone: %w", holder, id, err)

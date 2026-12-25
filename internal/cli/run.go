@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -135,7 +134,7 @@ func (h home) reach(ctx context.Context, name string) (a sessionAgent, st agent.
 	default:
 		where = fmt.Sprintf("its lease is held by %s, a rented machine: see in Vast whether that still runs, and "+
 			"if it is gone, `satchel up %s --take-over` starts the last snapshot here. %s", lease.Holder, name,
-			move.WayOut(strings.TrimPrefix(lease.Holder, "vast:"), name))
+			move.WayOut(h.starts, lease.Holder, name))
 	}
 	return nil, none, "", nil, fmt.Errorf("session %q doesn't answer; %s: %w", name, where, err)
 }

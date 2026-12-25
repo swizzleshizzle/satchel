@@ -89,7 +89,7 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 		if !takeOver {
 			return fmt.Errorf("session %q is running on %s: `satchel move %s --to local` brings it back. If that "+
 				"machine is gone, `satchel up %s --take-over` starts the last snapshot here. %s", name, l.Holder, name,
-				name, move.WayOut(strings.TrimPrefix(l.Holder, "vast:"), name))
+				name, move.WayOut(h.starts, l.Holder, name))
 		}
 		if err := h.checkGone(ctx, name, l.Holder); err != nil {
 			return err
@@ -466,7 +466,7 @@ func (h home) checkGone(ctx context.Context, name, holder string) error {
 			"ends it once the session is here.\n", id, in.Status, id)
 	default:
 		return fmt.Errorf("%s: Vast says it is %s. `satchel move %s --to local` brings it back. %s", refuse, in.Status,
-			name, move.WayOut(number, name))
+			name, move.WayOut(h.starts, holder, name))
 	}
 	return nil
 }

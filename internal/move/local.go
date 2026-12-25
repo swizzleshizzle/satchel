@@ -96,7 +96,7 @@ func (l *toLocal) prepare(ctx context.Context) error {
 	}
 	m.say("Asking the rented machine about itself...")
 	if l.remote, err = m.locate(ctx, l.name, l.holder); err != nil {
-		return fmt.Errorf("%w. %s", err, WayOut(number, l.name))
+		return fmt.Errorf("%w. %s", err, WayOut(m.Starts, l.holder, l.name))
 	}
 	host, err := m.facts(ctx, l.remote)
 	if err != nil {

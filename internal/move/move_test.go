@@ -622,6 +622,14 @@ func (unreadableLeases) Get(context.Context, string) (session.Lease, error) {
 	return session.Lease{}, errors.New("replica unreachable")
 }
 
+func TestHeldKeepsEverySession(t *testing.T) {
+	w := newWorld(t)
+	w.setHolder("vast:1")
+	held, err := Held(context.Background(), []string{"demo", "other"}, w.m.Leases)
+	require.NoError(t, err)
+	assert.Equal(t, map[int64][]string{1: {"demo", "other"}}, held)
+}
+
 func TestHeldFailsWhenALeaseCannotBeRead(t *testing.T) {
 	_, err := Held(context.Background(), []string{"demo"}, unreadableLeases{})
 	assert.Error(t, err)
