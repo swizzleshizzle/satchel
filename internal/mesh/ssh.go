@@ -154,6 +154,8 @@ func shellEnv(environ []string) []string {
 		name, _, _ := strings.Cut(entry, "=")
 		switch {
 		case name == "TS_AUTHKEY", name == "TS_AUTH_KEY", name == "TS_CLIENT_SECRET",
+			// Set by disableTailscaleLogs, for this process only.
+			name == "TS_NO_LOGS_NO_SUPPORT",
 			strings.HasPrefix(name, "SATCHEL_"), strings.EqualFold(name, "ALL_PROXY"):
 		default:
 			env = append(env, entry)
@@ -162,13 +164,23 @@ func shellEnv(environ []string) []string {
 	return append(env, "ALL_PROXY=socks5h://"+socksAddr)
 }
 
+// keepShell wraps a command so that bash stays its parent. Given as it is, bash
+// replaces itself with the last program, and a lost connection would then kill
+// that program, nohup job or not, as the shell that stayed. eval reads any
+// command text, and the subshell after it passes the status on; unlike exit, it
+// does not run the logout file.
+func keepShell(command string) string {
+	quoted := "'" + strings.ReplaceAll(command, "'", `'\''`) + "'"
+	return "eval -- " + quoted + "\n(exit $?)"
+}
+
 // runShell runs the session's command, or a login shell, and sends its exit
 // status. gone ends when the session does, which hangs up on the shell. Output
 // goes to raw, because the session's own Write rewrites newlines on a terminal.
 func runShell(gone context.Context, s ssh.Session, raw gossh.Channel) {
 	args := []string{"-l"}
 	if command := s.RawCommand(); command != "" {
-		args = []string{"-lc", command}
+		args = []string{"-lc", keepShell(command)}
 	}
 	cmd := exec.Command(shellPath, args...)
 	cmd.Env = shellEnv(os.Environ())
@@ -231,13 +243,19 @@ func awaitExit(pid int) {
 	}
 }
 
-// hangUp ends a shell whose connection is lost, to the same effect as under
-// sshd: its group gets SIGHUP and its streams are closed, which hangs up a
-// terminal. An interactive shell passes the signal on to its jobs, which have
-// groups of their own. What ignores it, such as tmux or a nohup job, lives on;
-// only the shell itself is killed if it stays.
+// hangUp deals with a lost connection, to the same effect as under sshd. A
+// running shell's group gets SIGHUP; an interactive shell passes it on to its
+// jobs, which have groups of their own. What ignores it, such as tmux or a
+// nohup job, lives on, and only the shell itself is killed if it stays. Once
+// the shell has ended nothing is signalled: what it left behind lives on. The
+// streams are closed either way, which hangs up a terminal.
 func hangUp(pid int, out *shellOutput, exited <-chan struct{}) {
-	// Signalling an exited shell's empty group does nothing.
+	defer out.close()
+	select {
+	case <-exited:
+		return
+	default:
+	}
 	_ = syscall.Kill(-pid, syscall.SIGHUP)
 	// The terminal stays open until the shell has gone: a bash that finds it
 	// hung up can leave without passing the signal to its background jobs.
@@ -246,7 +264,6 @@ func hangUp(pid int, out *shellOutput, exited <-chan struct{}) {
 	case <-time.After(hangupGrace):
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
-	out.close()
 }
 
 // shellOutput is the sending side of a running shell.

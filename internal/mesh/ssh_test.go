@@ -6,10 +6,12 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -154,6 +156,7 @@ func TestSSHEnvironment(t *testing.T) {
 	t.Setenv("TS_AUTHKEY", "tskey-secret")
 	t.Setenv("TS_CLIENT_SECRET", "tskey-client-secret")
 	t.Setenv("SATCHEL_TOKEN", "secret")
+	t.Setenv("TS_NO_LOGS_NO_SUPPORT", "true")
 	t.Setenv("ALL_PROXY", "http://old.example.com")
 	t.Setenv("KEPT_VARIABLE", "kept")
 	c, _ := connect(t)
@@ -168,6 +171,7 @@ func TestSSHEnvironment(t *testing.T) {
 	assert.NotContains(t, string(out), "TS_AUTHKEY")
 	assert.NotContains(t, string(out), "TS_CLIENT_SECRET")
 	assert.NotContains(t, string(out), "SATCHEL_")
+	assert.NotContains(t, string(out), "TS_NO_LOGS_NO_SUPPORT")
 }
 
 // output collects a session's output while a test waits for parts of it.
@@ -281,18 +285,15 @@ func startSleeper(t *testing.T, s *gossh.Session, command string) int {
 
 func TestSSHProcessesEndWithTheConnection(t *testing.T) {
 	const plain = `sleep 300 & echo pid=$!; wait`
-	// The shell has exited but its child still holds the output open.
-	const orphan = `sleep 300 & echo pid=$!`
 	for name, tc := range map[string]struct {
 		command string
 		pty     bool
 		end     func(c *gossh.Client, s *gossh.Session, stop func())
 	}{
-		"client drops":       {command: plain, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
-		"session closes":     {command: plain, end: func(_ *gossh.Client, s *gossh.Session, _ func()) { s.Close() }},
-		"server stops":       {command: plain, end: func(_ *gossh.Client, _ *gossh.Session, stop func()) { stop() }},
-		"shell already gone": {command: orphan, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
-		"terminal drops":     {command: plain, pty: true, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
+		"client drops":   {command: plain, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
+		"session closes": {command: plain, end: func(_ *gossh.Client, s *gossh.Session, _ func()) { s.Close() }},
+		"server stops":   {command: plain, end: func(_ *gossh.Client, _ *gossh.Session, stop func()) { stop() }},
+		"terminal drops": {command: plain, pty: true, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, stop := connect(t)
@@ -505,4 +506,145 @@ func TestSSHCancelRefusesNewConnections(t *testing.T) {
 	assert.Error(t, err)
 	_, err = net.DialTimeout("tcp", addr, wait)
 	assert.Error(t, err)
+}
+
+// findProcess returns the process whose arguments are args, once there is one,
+// and kills it when the test ends.
+func findProcess(t *testing.T, args ...string) int {
+	t.Helper()
+	want := strings.Join(args, "\x00") + "\x00"
+	var pid int
+	require.Eventually(t, func() bool {
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			return false
+		}
+		for _, entry := range entries {
+			n, err := strconv.Atoi(entry.Name())
+			if err != nil {
+				continue
+			}
+			if line, err := os.ReadFile("/proc/" + entry.Name() + "/cmdline"); err == nil && string(line) == want {
+				pid = n
+				return true
+			}
+		}
+		return false
+	}, wait, 10*time.Millisecond, "no process %v", args)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	return pid
+}
+
+// bash would replace itself with a command's last program, which would then be
+// the shell that is killed.
+func TestSSHNohupAsTheWholeCommandSurvives(t *testing.T) {
+	for i, tc := range []struct {
+		name, prefix string
+		pty          bool
+	}{
+		{name: "command"},
+		{name: "terminal", pty: true},
+		{name: "after cd", prefix: "cd / && "},
+		{name: "after cd on a terminal", prefix: "cd / && ", pty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, stop := connect(t)
+			s := session(t, c)
+			if tc.pty {
+				require.NoError(t, s.RequestPty("xterm", 24, 80, nil))
+			}
+			// A duration of its own, to find the process by.
+			duration := fmt.Sprintf("300.%d%d", os.Getpid(), i)
+			require.NoError(t, s.Start(tc.prefix+"nohup sleep "+duration))
+			pid := findProcess(t, "sleep", duration)
+			c.Close()
+			time.Sleep(hangupGrace + time.Second)
+			assert.True(t, alive(pid), "the job was killed")
+			stop() // must not wait for the job
+		})
+	}
+}
+
+func TestSSHCommandTextAndStatus(t *testing.T) {
+	c, _ := connect(t)
+	for name, tc := range map[string]struct {
+		command, out string
+		status       int
+	}{
+		"success":           {command: "true"},
+		"failure":           {command: "sh -c 'exit 7'", status: 7},
+		"exit":              {command: "exit 7", status: 7},
+		"program signalled": {command: "sh -c 'kill -TERM $$'", status: 128 + 15},
+		"shell signalled":   {command: "kill -TERM $$", status: 128 + 15},
+		"several lines":     {command: "echo one\necho two", out: "one\ntwo\n"},
+		"trailing comment":  {command: "echo hi # it's a comment", out: "hi\n"},
+		"here-document":     {command: "cat <<EOF\nbody\nEOF", out: "body\n"},
+		"quotes":            {command: `echo "it's" 'a  b' \\`, out: "it's a  b \\\n"},
+		"no arguments":      {command: `echo "$#:${0##*/}"`, out: "0:bash\n"},
+		"leading dash":      {command: "-no-such-command 2>/dev/null", status: 127},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := session(t, c).Output(tc.command)
+			assert.Equal(t, tc.status, exitStatus(t, err))
+			assert.Equal(t, tc.out, string(out))
+		})
+	}
+}
+
+// holds reports whether this process has the file that link names open.
+func holds(link string) bool {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if got, err := os.Readlink("/proc/self/fd/" + entry.Name()); err == nil && got == link {
+			return true
+		}
+	}
+	return false
+}
+
+// As under sshd, nothing is signalled once the shell has ended, also when a job
+// still holds the output as the connection goes. The session lets go of it.
+func TestSSHShellAlreadyGoneLeavesJob(t *testing.T) {
+	for name, end := range map[string]func(c *gossh.Client, s *gossh.Session, stop func()){
+		"client drops":   func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() },
+		"session closes": func(_ *gossh.Client, s *gossh.Session, _ func()) { s.Close() },
+		"server stops":   func(_ *gossh.Client, _ *gossh.Session, stop func()) { stop() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, stop := connect(t)
+			s := session(t, c)
+			out := &output{}
+			s.Stdout = out
+			require.NoError(t, s.Start(`sleep 300 & echo sh=$$; echo job=$!`))
+			pids := pidsIn(t, out, "sh", "job")
+			assertEnds(t, pids["sh"])
+			pipe, err := os.Readlink("/proc/" + strconv.Itoa(pids["job"]) + "/fd/1")
+			require.NoError(t, err)
+			require.True(t, holds(pipe))
+			end(c, s, stop)
+			assert.Eventually(t, func() bool { return !holds(pipe) && !goroutinesIn("mesh.runShell") },
+				wait, 20*time.Millisecond, "the session was not released")
+			assertStays(t, pids["job"])
+		})
+	}
+}
+
+func goroutinesIn(function string) bool {
+	stacks := make([]byte, 1<<20)
+	return strings.Contains(string(stacks[:runtime.Stack(stacks, true)]), function)
+}
+
+func TestSSHLostConnectionLeavesDisownedJobs(t *testing.T) {
+	c, stop := connect(t)
+	_, out, enter := shell(t, c)
+	enter(`sleep 300 & echo job=$!; disown; echo sh=$$`)
+	pids := pidsIn(t, out, "job", "sh")
+	waitForProgram(t, pids["job"], "sleep")
+	c.Close()
+	stop()
+	assertEnds(t, pids["sh"])
+	assertStays(t, pids["job"])
 }
