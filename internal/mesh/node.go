@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"tailscale.com/client/tailscale/apitype"
+	"tailscale.com/envknob"
+	"tailscale.com/logtail"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tsnet"
 	"tailscale.com/types/logger"
@@ -38,6 +40,7 @@ func Start(ctx context.Context, hostname, authKey, stateDir string) (*Node, erro
 		// tsnet would pick a folder of its own.
 		return nil, errors.New("join tailnet: no state folder")
 	}
+	disableTailscaleLogs()
 	srv := &tsnet.Server{
 		Hostname:  hostname,
 		AuthKey:   authKey,
@@ -61,6 +64,17 @@ func Start(ctx context.Context, hostname, authKey, stateDir string) (*Node, erro
 		whois:  client.WhoIs,
 		close:  srv.Close,
 	}, nil
+}
+
+// disableTailscaleLogs stops tsnet from sending its logs to Tailscale and from
+// buffering them on disk. It lasts for the whole process and must come before
+// the server starts.
+func disableTailscaleLogs() {
+	// Uploads get a transport that drops them, and network flow logs stay off.
+	envknob.SetNoLogsNoSupport()
+	// The first does not stop the buffer files being filled; this drops every
+	// line before it gets there.
+	logtail.Disable()
 }
 
 // startError hides the auth key in an error from tsnet. It does not wrap err,
@@ -116,6 +130,10 @@ func (n *Node) WhoIs(ctx context.Context, remoteAddr string) (Peer, error) {
 // others too, but the connections it makes on the host's network cannot be
 // half-closed, and a name like localhost could be sent to the tailnet's DNS
 // servers.
+//
+// "Tailnet address" means one in Tailscale's own ranges. LAN addresses behind a
+// subnet router are therefore dialled directly and aren't reached through the
+// tailnet.
 func splitDial(
 	lookup func(ctx context.Context, network, host string) ([]netip.Addr, error),
 	tailnet, direct dialFunc,

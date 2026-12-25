@@ -9,14 +9,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/client/tailscale/apitype"
+	"tailscale.com/envknob"
+	"tailscale.com/logtail"
 	"tailscale.com/tailcfg"
 
 	"satchel/internal/config"
@@ -48,11 +53,19 @@ func TestMintKeyRequestShape(t *testing.T) {
 
 func TestMintKeyRejectsBadInput(t *testing.T) {
 	a := testAPI(t, func(w http.ResponseWriter, r *http.Request) { t.Error("request sent") })
-	// Tailscale reads an expiry of 0 as 90 days.
-	_, err := a.MintKey(t.Context(), []string{"tag:satchel"}, 500*time.Millisecond)
+	// Tailscale reads an expiry of 0 as 90 days, and a key that lives long is
+	// worth stealing.
+	for _, ttl := range []time.Duration{-time.Minute, 0, 500 * time.Millisecond, 30*time.Minute + time.Second, 24 * time.Hour} {
+		_, err := a.MintKey(t.Context(), []string{"tag:satchel"}, ttl)
+		assert.Error(t, err, ttl)
+	}
+	_, err := a.MintKey(t.Context(), nil, time.Minute)
 	assert.Error(t, err)
-	_, err = a.MintKey(t.Context(), nil, time.Hour)
-	assert.Error(t, err)
+}
+
+func TestDeleteDeviceRejectsEmptyHostname(t *testing.T) {
+	a := testAPI(t, func(w http.ResponseWriter, r *http.Request) { t.Error("request sent") })
+	assert.Error(t, a.DeleteDeviceByHostname(t.Context(), ""))
 }
 
 func TestAPIEscapesPathSegments(t *testing.T) {
@@ -73,7 +86,7 @@ func TestAPIErrorsCarryMessageButNoSecrets(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 		io.WriteString(w, `{"message":"not allowed for tskey-auth-SECRET123-abc","detail":"RAWBODY"}`)
 	})
-	_, err := a.MintKey(t.Context(), []string{"tag:satchel"}, time.Hour)
+	_, err := a.MintKey(t.Context(), []string{"tag:satchel"}, 30*time.Minute)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "403 Forbidden")
 	assert.Contains(t, err.Error(), "not allowed for")
@@ -108,7 +121,7 @@ func TestNewAPIUsesClientCredentials(t *testing.T) {
 	assert.Equal(t, "-", a.Tailnet)
 	a.BaseURL = srv.URL
 	for range 2 {
-		_, err := a.MintKey(t.Context(), []string{"tag:satchel"}, time.Hour)
+		_, err := a.MintKey(t.Context(), []string{"tag:satchel"}, 30*time.Minute)
 		require.NoError(t, err)
 	}
 	mu.Lock()
@@ -505,4 +518,117 @@ func TestStartErrorHidesAuthKey(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	assert.ErrorIs(t, startError(ctx, errors.New("x"), ""), context.Canceled)
+}
+
+// addrConn is a connection that reports addr as its peer.
+type addrConn struct {
+	net.Conn
+	addr net.Addr
+}
+
+func (c addrConn) RemoteAddr() net.Addr { return c.addr }
+
+// noAddrListener hands out connections like gVisor's after a reset.
+type noAddrListener struct {
+	net.Listener
+	addr net.Addr
+}
+
+func (l noAddrListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return addrConn{Conn: c, addr: l.addr}, nil
+}
+
+// noAddrs are the two shapes of a missing address.
+var noAddrs = map[string]net.Addr{"nil": nil, "nil pointer": (*net.TCPAddr)(nil)}
+
+func TestPeerAddr(t *testing.T) {
+	addr, ok := PeerAddr(addrConn{addr: &net.TCPAddr{IP: net.IPv4(100, 64, 0, 1), Port: 5}})
+	assert.True(t, ok)
+	assert.Equal(t, "100.64.0.1:5", addr)
+	for name, none := range noAddrs {
+		addr, ok := PeerAddr(addrConn{addr: none})
+		assert.False(t, ok, name)
+		assert.Empty(t, addr, name)
+	}
+}
+
+func TestForwardRefusesMissingRemoteAddress(t *testing.T) {
+	for name, none := range noAddrs {
+		t.Run(name, func(t *testing.T) {
+			front := listen(t)
+			var asked atomic.Bool
+			stop := run(t, func(ctx context.Context) error {
+				return Forward(ctx, plainNode(noAddrListener{front, none}), 1, func(string) bool {
+					asked.Store(true)
+					return true
+				})
+			})
+			_, err := dialTCP(t, front.Addr().String()).Read(make([]byte, 1))
+			assert.ErrorIs(t, err, io.EOF)
+			stop()
+			assert.False(t, asked.Load(), "allow was called")
+		})
+	}
+}
+
+// failingListener returns errs before it starts accepting.
+type failingListener struct {
+	net.Listener
+	errs []error
+}
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	if len(l.errs) > 0 {
+		err := l.errs[0]
+		l.errs = l.errs[1:]
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept", err)}
+	}
+	return l.Listener.Accept()
+}
+
+func TestServiceSurvivesTemporaryAcceptErrors(t *testing.T) {
+	backend := replyAfterEOF(t)
+	front := listen(t)
+	flaky := &failingListener{front, []error{syscall.EMFILE, syscall.ENFILE, syscall.ECONNABORTED}}
+	run(t, func(ctx context.Context) error {
+		return Forward(ctx, plainNode(flaky), portOf(backend), func(string) bool { return true })
+	})
+	assert.Equal(t, "got hello", exchange(t, dialTCP(t, front.Addr().String())))
+}
+
+func TestServiceStopsWhileRetryingAccept(t *testing.T) {
+	errs := make([]error, 1000)
+	for i := range errs {
+		errs[i] = syscall.EMFILE
+	}
+	stop := run(t, func(ctx context.Context) error {
+		return serve(ctx, &failingListener{listen(t), errs}, func(context.Context, net.Conn) {})
+	})
+	time.Sleep(50 * time.Millisecond)
+	stop()
+}
+
+func TestServiceEndsOnLastingAcceptError(t *testing.T) {
+	closed := listen(t)
+	require.NoError(t, closed.Close())
+	assert.ErrorIs(t, serve(t.Context(), closed, func(context.Context, net.Conn) {}), net.ErrClosed)
+}
+
+func TestTailscaleLogsAreOff(t *testing.T) {
+	disableTailscaleLogs()
+	assert.True(t, envknob.NoLogsNoSupport(), "logs would be uploaded")
+
+	// What a logger buffers is what tsnet would write to its files.
+	buffer := logtail.NewMemoryBuffer(10)
+	lg := logtail.NewLogger(logtail.Config{Buffer: buffer, Stderr: io.Discard}, t.Logf)
+	defer lg.Shutdown(t.Context())
+	_, err := lg.Write([]byte("a line"))
+	require.NoError(t, err)
+	line, err := buffer.TryReadLine()
+	require.NoError(t, err)
+	assert.Empty(t, line)
 }

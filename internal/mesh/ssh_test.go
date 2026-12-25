@@ -9,9 +9,12 @@ import (
 	"io"
 	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -278,8 +281,6 @@ func startSleeper(t *testing.T, s *gossh.Session, command string) int {
 
 func TestSSHProcessesEndWithTheConnection(t *testing.T) {
 	const plain = `sleep 300 & echo pid=$!; wait`
-	// Ignores the hangup, so only a kill ends it.
-	const stubborn = `trap '' HUP; sleep 300 & echo pid=$!; wait`
 	// The shell has exited but its child still holds the output open.
 	const orphan = `sleep 300 & echo pid=$!`
 	for name, tc := range map[string]struct {
@@ -290,10 +291,8 @@ func TestSSHProcessesEndWithTheConnection(t *testing.T) {
 		"client drops":       {command: plain, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
 		"session closes":     {command: plain, end: func(_ *gossh.Client, s *gossh.Session, _ func()) { s.Close() }},
 		"server stops":       {command: plain, end: func(_ *gossh.Client, _ *gossh.Session, stop func()) { stop() }},
-		"hangup ignored":     {command: stubborn, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
 		"shell already gone": {command: orphan, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
 		"terminal drops":     {command: plain, pty: true, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
-		"terminal ignoring":  {command: stubborn, pty: true, end: func(c *gossh.Client, _ *gossh.Session, _ func()) { c.Close() }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, stop := connect(t)
@@ -303,24 +302,194 @@ func TestSSHProcessesEndWithTheConnection(t *testing.T) {
 			}
 			pid := startSleeper(t, s, tc.command)
 			tc.end(c, s, stop)
-			assert.Eventually(t, func() bool { return !alive(pid) }, 2*wait, 20*time.Millisecond)
+			assertEnds(t, pid)
 		})
 	}
 }
 
-// Work the user detaches, such as a training run, outlives the connection.
+func assertEnds(t *testing.T, pid int) {
+	t.Helper()
+	assert.Eventually(t, func() bool { return !alive(pid) }, 2*wait, 20*time.Millisecond, "process %d lives on", pid)
+}
+
+// assertStays checks that pid lives on, long enough for a signal already sent
+// to have taken effect.
+func assertStays(t *testing.T, pid int) {
+	t.Helper()
+	assert.Never(t, func() bool { return !alive(pid) }, 300*time.Millisecond, 20*time.Millisecond, "process %d ended", pid)
+}
+
+// pidsIn waits until out holds "name=N" for each name and returns the numbers.
+// The processes are killed when the test ends.
+func pidsIn(t *testing.T, out *output, names ...string) map[string]int {
+	t.Helper()
+	pids := map[string]int{}
+	require.Eventually(t, func() bool {
+		for _, name := range names {
+			// The line end shows that the number is whole. A terminal also
+			// echoes the command, which holds no digits there.
+			m := regexp.MustCompile(name + `=(\d+)\r?\n`).FindStringSubmatch(out.String())
+			if m == nil {
+				return false
+			}
+			pids[name], _ = strconv.Atoi(m[1])
+		}
+		return true
+	}, wait, 10*time.Millisecond, "no %v in output", names)
+	for _, pid := range pids {
+		t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	}
+	return pids
+}
+
+// waitForProgram waits until pid runs program, by which time a wrapper such as
+// nohup has set it up.
+func waitForProgram(t *testing.T, pid int, program string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		comm, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
+		return err == nil && strings.TrimSpace(string(comm)) == program
+	}, wait, 10*time.Millisecond)
+}
+
+// shell starts an interactive login shell on a terminal.
+func shell(t *testing.T, c *gossh.Client) (s *gossh.Session, out *output, enter func(string)) {
+	t.Helper()
+	s = session(t, c)
+	out = &output{}
+	s.Stdout = out
+	in, err := s.StdinPipe()
+	require.NoError(t, err)
+	require.NoError(t, s.RequestPty("xterm", 24, 200, nil))
+	require.NoError(t, s.Shell())
+	return s, out, func(line string) {
+		_, err := io.WriteString(in, line+"\n")
+		require.NoError(t, err)
+	}
+}
+
+func TestSSHLostConnectionHangsUpJobs(t *testing.T) {
+	for name, end := range map[string]func(c *gossh.Client, stop func()){
+		"client drops": func(c *gossh.Client, _ func()) { c.Close() },
+		"server stops": func(_ *gossh.Client, stop func()) { stop() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, stop := connect(t)
+			_, out, enter := shell(t, c)
+			enter(`echo sh=$$; sleep 300 & echo bg=$!; sh -c 'echo fg=$$; exec sleep 300'`)
+			pids := pidsIn(t, out, "sh", "bg", "fg")
+			waitForProgram(t, pids["bg"], "sleep")
+			waitForProgram(t, pids["fg"], "sleep")
+			end(c, stop)
+			for _, name := range []string{"sh", "bg", "fg"} {
+				assertEnds(t, pids[name])
+			}
+		})
+	}
+}
+
+func TestSSHLostConnectionLeavesNohupJobs(t *testing.T) {
+	c, stop := connect(t)
+	_, out, enter := shell(t, c)
+	enter(`echo sh=$$; nohup sleep 300 >/dev/null 2>&1 & echo job=$!`)
+	pids := pidsIn(t, out, "sh", "job")
+	waitForProgram(t, pids["job"], "sleep")
+	c.Close()
+	stop() // returns once the session is dealt with
+	assertEnds(t, pids["sh"])
+	assertStays(t, pids["job"])
+}
+
+// The same for a command without a terminal, whose jobs share its group.
+func TestSSHLostConnectionLeavesNohupJobOfCommand(t *testing.T) {
+	c, stop := connect(t)
+	s := session(t, c)
+	out := &output{}
+	s.Stdout = out
+	require.NoError(t, s.Start(`echo sh=$$; nohup sleep 300 >/dev/null 2>&1 & echo job=$!; wait`))
+	pids := pidsIn(t, out, "sh", "job")
+	waitForProgram(t, pids["job"], "sleep")
+	c.Close()
+	stop()
+	assertEnds(t, pids["sh"])
+	assertStays(t, pids["job"])
+}
+
+// A shell that ignores the hangup is killed. What it started, which ignores it
+// too, is left alone.
+func TestSSHKillsOnlyTheShellIfItIgnoresHangup(t *testing.T) {
+	for name, pty := range map[string]bool{"command": false, "terminal": true} {
+		t.Run(name, func(t *testing.T) {
+			c, stop := connect(t)
+			s := session(t, c)
+			out := &output{}
+			s.Stdout = out
+			if pty {
+				require.NoError(t, s.RequestPty("xterm", 24, 80, nil))
+			}
+			require.NoError(t, s.Start(`trap '' HUP; echo sh=$$; sleep 300 & echo job=$!; wait`))
+			pids := pidsIn(t, out, "sh", "job")
+			waitForProgram(t, pids["job"], "sleep")
+			c.Close()
+			stop()
+			assertEnds(t, pids["sh"])
+			assertStays(t, pids["job"])
+		})
+	}
+}
+
+// As under sshd, leaving a shell does not end its background jobs, and one that
+// holds the terminal does not keep the session open.
+func TestSSHExitWithJobHoldingTerminal(t *testing.T) {
+	c, _ := connect(t)
+	s, out, enter := shell(t, c)
+	enter(`sleep 300 & echo job=$!`)
+	pids := pidsIn(t, out, "job")
+	waitForProgram(t, pids["job"], "sleep")
+	enter("exit 4")
+	done := make(chan error, 1)
+	go func() { done <- s.Wait() }()
+	select {
+	case err := <-done:
+		assert.Equal(t, 4, exitStatus(t, err))
+	case <-time.After(wait):
+		t.Fatal("the session stayed open")
+	}
+	assertStays(t, pids["job"])
+}
+
+// Work the user detaches, such as a training run, outlives the session: a
+// command that ends normally signals nothing, and nohup ignores the hangup if
+// the connection is lost first.
 func TestSSHLeavesDetachedWorkRunning(t *testing.T) {
 	c, stop := connect(t)
 	out, err := session(t, c).Output(`nohup sleep 30 >/dev/null 2>&1 & echo $!`)
 	require.NoError(t, err)
 	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
 	require.NoError(t, err)
-	p, err := os.FindProcess(pid)
-	require.NoError(t, err)
-	t.Cleanup(func() { p.Kill() })
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 	c.Close()
 	stop()
-	assert.True(t, alive(pid))
+	assertStays(t, pid)
+}
+
+func TestSSHRefusesMissingRemoteAddress(t *testing.T) {
+	for name, none := range noAddrs {
+		t.Run(name, func(t *testing.T) {
+			ln := listen(t)
+			var asked atomic.Bool
+			stop := run(t, func(ctx context.Context) error {
+				return SSH(ctx, plainNode(noAddrListener{ln, none}), signer(t), func(string) bool {
+					asked.Store(true)
+					return true
+				})
+			})
+			data, _ := io.ReadAll(dialTCP(t, ln.Addr().String()))
+			assert.Empty(t, data)
+			stop()
+			assert.False(t, asked.Load(), "allow was called")
+		})
+	}
 }
 
 func TestSSHCancelRefusesNewConnections(t *testing.T) {

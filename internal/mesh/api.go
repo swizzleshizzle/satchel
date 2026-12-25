@@ -29,6 +29,8 @@ const (
 	defaultBaseURL = "https://api.tailscale.com"
 	apiTimeout     = 30 * time.Second
 	maxReply       = 16 << 20
+	// maxKeyLifetime is short because a leaked key lets anyone join.
+	maxKeyLifetime = 30 * time.Minute
 )
 
 // API calls the part of the Tailscale API that satchel needs. Its errors never
@@ -188,11 +190,11 @@ type createKeyRequest struct {
 }
 
 // MintKey creates a single-use auth key for an ephemeral, preauthorized node
-// with the given tags.
+// with the given tags. The key lasts ttl, at most 30 minutes.
 func (a *API) MintKey(ctx context.Context, tags []string, ttl time.Duration) (string, error) {
 	// Tailscale reads an expiry of 0 as its default of 90 days.
-	if ttl < time.Second {
-		return "", fmt.Errorf("mint tailnet key: lifetime %s is under a second", ttl)
+	if ttl < time.Second || ttl > maxKeyLifetime {
+		return "", fmt.Errorf("mint tailnet key: lifetime %s is not between 1s and %s", ttl, maxKeyLifetime)
 	}
 	if len(tags) == 0 {
 		return "", errors.New("mint tailnet key: no tags")
@@ -223,6 +225,9 @@ type device struct {
 // an error if there are none. A device of that name without the session tag is
 // one of the user's own machines: it is left alone and reported as an error.
 func (a *API) DeleteDeviceByHostname(ctx context.Context, hostname string) error {
+	if hostname == "" {
+		return errors.New("delete tailnet device: no hostname")
+	}
 	var reply struct {
 		Devices []device `json:"devices"`
 	}

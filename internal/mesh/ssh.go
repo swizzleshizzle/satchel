@@ -16,12 +16,13 @@ import (
 	"github.com/creack/pty"
 	"github.com/gliderlabs/ssh"
 	gossh "golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
 )
 
 const (
 	socksAddr = "127.0.0.1:1055"
 	shellPath = "/bin/bash"
-	// hangupGrace is how long processes have to leave after a hangup.
+	// hangupGrace is how long a shell has to leave after a hangup.
 	hangupGrace = 2 * time.Second
 	// drainGrace is how long a terminal's last output may take after its shell
 	// has exited.
@@ -49,7 +50,7 @@ func SSH(ctx context.Context, n *Node, hostKey gossh.Signer, allow func(remoteAd
 		HostSigners: []ssh.Signer{hostKey},
 		// Returning nil closes the connection before the handshake.
 		ConnCallback: func(_ ssh.Context, conn net.Conn) net.Conn {
-			if !allow(conn.RemoteAddr().String()) {
+			if remote, ok := PeerAddr(conn); !ok || !allow(remote) {
 				return nil
 			}
 			return conn
@@ -162,9 +163,8 @@ func shellEnv(environ []string) []string {
 }
 
 // runShell runs the session's command, or a login shell, and sends its exit
-// status. gone ends when the session does, taking the processes with it.
-// Output goes to raw, because the session's own Write rewrites newlines on a
-// terminal.
+// status. gone ends when the session does, which hangs up on the shell. Output
+// goes to raw, because the session's own Write rewrites newlines on a terminal.
 func runShell(gone context.Context, s ssh.Session, raw gossh.Channel) {
 	args := []string{"-l"}
 	if command := s.RawCommand(); command != "" {
@@ -182,35 +182,95 @@ func runShell(gone context.Context, s ssh.Session, raw gossh.Channel) {
 	if _, _, ok := s.Pty(); ok {
 		start = startTerminal
 	}
-	wait, closeOutput, err := start(cmd, s, raw)
+	out, err := start(cmd, s, raw)
 	if err != nil {
 		// The client may already be gone; the status says enough.
 		_, _ = fmt.Fprintf(s.Stderr(), "satchel: cannot start a shell: %v\n", err)
 		_ = s.Exit(255)
 		return
 	}
-	defer closeOutput()
+	defer out.close()
 
+	// The shell is not reaped until the end. Until then its ID, which is also
+	// its group's, cannot be given to another process, so signals are safe.
+	pid := cmd.Process.Pid
 	exited := make(chan struct{})
 	go func() {
 		defer close(exited)
-		wait()
+		awaitExit(pid)
 	}()
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		<-exited
+		out.drain()
+	}()
+
 	select {
-	case <-exited:
+	case <-finished:
+		// The exit status is read from cmd.ProcessState.
+		_ = cmd.Wait()
 		// Both fail only if the client has left.
 		_ = raw.CloseWrite()
 		_ = s.Exit(exitCode(cmd.ProcessState))
 	case <-gone.Done():
-		// Each shell leads its own process group.
-		endGroup(cmd.Process.Pid, closeOutput)
-		<-exited
+		hangUp(pid, out, exited)
+		<-finished
+		_ = cmd.Wait()
 	}
 }
 
-// startTerminal starts cmd on a new terminal. wait returns once the shell has
-// exited and its output is sent; hangUp closes the terminal.
-func startTerminal(cmd *exec.Cmd, s ssh.Session, raw gossh.Channel) (wait, hangUp func(), err error) {
+// awaitExit returns when the process has exited, leaving it to be reaped.
+func awaitExit(pid int) {
+	var info unix.Siginfo
+	for {
+		// Any other error means there is nothing to wait for; Wait reports it.
+		if err := unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT, nil); err != unix.EINTR {
+			return
+		}
+	}
+}
+
+// hangUp ends a shell whose connection is lost, to the same effect as under
+// sshd: its group gets SIGHUP and its streams are closed, which hangs up a
+// terminal. An interactive shell passes the signal on to its jobs, which have
+// groups of their own. What ignores it, such as tmux or a nohup job, lives on;
+// only the shell itself is killed if it stays.
+func hangUp(pid int, out *shellOutput, exited <-chan struct{}) {
+	// Signalling an exited shell's empty group does nothing.
+	_ = syscall.Kill(-pid, syscall.SIGHUP)
+	// The terminal stays open until the shell has gone: a bash that finds it
+	// hung up can leave without passing the signal to its background jobs.
+	select {
+	case <-exited:
+	case <-time.After(hangupGrace):
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+	out.close()
+}
+
+// shellOutput is the sending side of a running shell.
+type shellOutput struct {
+	sent  <-chan struct{} // closed once everything has been passed on
+	grace time.Duration   // how long that may take after the shell; 0 is no limit
+	close func()          // stops passing output on; safe to call twice
+}
+
+// drain waits for the output of an exited shell.
+func (o *shellOutput) drain() {
+	if o.grace > 0 {
+		select {
+		case <-o.sent:
+		case <-time.After(o.grace):
+			o.close()
+		}
+	}
+	<-o.sent
+}
+
+// startTerminal starts cmd on a new terminal. Closing its output closes the
+// terminal.
+func startTerminal(cmd *exec.Cmd, s ssh.Session, raw gossh.Channel) (*shellOutput, error) {
 	terminal, resizes, _ := s.Pty()
 	cmd.Env = append(cmd.Env, "TERM="+terminal.Term)
 	size := func(w ssh.Window) *pty.Winsize {
@@ -223,7 +283,7 @@ func startTerminal(cmd *exec.Cmd, s ssh.Session, raw gossh.Channel) (wait, hangU
 			for range resizes {
 			}
 		}()
-		return nil, nil, fmt.Errorf("open terminal: %w", err)
+		return nil, fmt.Errorf("open terminal: %w", err)
 	}
 	go func() {
 		for w := range resizes {
@@ -239,25 +299,13 @@ func startTerminal(cmd *exec.Cmd, s ssh.Session, raw gossh.Channel) (wait, hangU
 		_, _ = io.Copy(raw, ptmx)
 	}()
 	var once sync.Once
-	hangUp = func() { once.Do(func() { ptmx.Close() }) }
-	wait = func() {
-		// The exit status is read from cmd.ProcessState.
-		_ = cmd.Wait()
-		// A background job may hold the terminal for good.
-		select {
-		case <-sent:
-		case <-time.After(drainGrace):
-			hangUp()
-			<-sent
-		}
-	}
-	return wait, hangUp, nil
+	// A background job may hold the terminal for good, hence the grace.
+	return &shellOutput{sent: sent, grace: drainGrace, close: func() { once.Do(func() { ptmx.Close() }) }}, nil
 }
 
-// startPiped starts cmd with separate pipes for its streams. wait returns once
-// the command has exited and no process holds its output; abandon stops reading
-// the output.
-func startPiped(cmd *exec.Cmd, s ssh.Session, raw gossh.Channel) (wait, abandon func(), err error) {
+// startPiped starts cmd with separate pipes for its streams. All is sent once no
+// process holds them; closing the output stops reading them.
+func startPiped(cmd *exec.Cmd, s ssh.Session, raw gossh.Channel) (*shellOutput, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	// Our own pipes, so that Wait does not depend on the output and reading can
 	// be abandoned if a process escapes the group.
@@ -272,7 +320,7 @@ func startPiped(cmd *exec.Cmd, s ssh.Session, raw gossh.Channel) (wait, abandon 
 		if err != nil {
 			closeAll(readers)
 			closeAll(writers)
-			return nil, nil, fmt.Errorf("open pipe: %w", err)
+			return nil, fmt.Errorf("open pipe: %w", err)
 		}
 		readers, writers = append(readers, r), append(writers, w)
 	}
@@ -285,39 +333,23 @@ func startPiped(cmd *exec.Cmd, s ssh.Session, raw gossh.Channel) (wait, abandon 
 	}
 	if err != nil {
 		closeAll(readers)
-		return nil, nil, err
+		return nil, err
 	}
 	go func() {
 		// Ends at the client's end of input, or when the command stops reading.
 		_, _ = io.Copy(stdin, s)
 		_ = stdin.Close()
 	}()
-	var sent sync.WaitGroup
-	sent.Go(func() { _, _ = io.Copy(raw, readers[0]) })
-	sent.Go(func() { _, _ = io.Copy(s.Stderr(), readers[1]) })
+	var copies sync.WaitGroup
+	copies.Go(func() { _, _ = io.Copy(raw, readers[0]) })
+	copies.Go(func() { _, _ = io.Copy(s.Stderr(), readers[1]) })
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		copies.Wait()
+	}()
 	var once sync.Once
-	abandon = func() { once.Do(func() { closeAll(readers) }) }
-	wait = func() {
-		// Reaped first, so that an exited shell does not count as a member of
-		// its group. The exit status is read from cmd.ProcessState.
-		_ = cmd.Wait()
-		sent.Wait()
-	}
-	return wait, abandon, nil
-}
-
-// endGroup hangs up the process group of a disconnected session and kills what
-// is left of it. Jobs that left the group, such as tmux or a nohup job of an
-// interactive shell, keep running, as under sshd.
-func endGroup(pid int, hangUp func()) {
-	// Signalling fails only once the group is empty.
-	_ = syscall.Kill(-pid, syscall.SIGHUP)
-	hangUp()
-	deadline := time.Now().Add(hangupGrace)
-	for syscall.Kill(-pid, 0) == nil && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	return &shellOutput{sent: sent, close: func() { once.Do(func() { closeAll(readers) }) }}, nil
 }
 
 // exitCode reports a signal the way shells do, as 128 plus its number.
