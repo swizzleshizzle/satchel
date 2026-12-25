@@ -541,6 +541,8 @@ func TestLeftoverKeepsJobRunning(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(work, "quit"), nil, 0o600))
 	waitExited(t, m)
 	assert.Contains(t, read(t, filepath.Join(m.dir, "job.log")), "the last process is gone")
+	require.NoError(t, m.Start(sh(work, "true")), "the job is over once the child is gone")
+	waitExited(t, m)
 	assert.NoFileExists(t, filepath.Join(work, "child-term"))
 }
 
