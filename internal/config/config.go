@@ -1,0 +1,152 @@
+// Package config reads and writes satchel's config file, which holds the
+// user's storage, Vast and Tailscale keys.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/pelletier/go-toml/v2"
+)
+
+const fileName = "config.toml"
+
+// Config is the content of config.toml. The lists use omitzero so that an
+// absent list loads as nil and an empty one as empty; without it a nil list is
+// written as [] and comes back non-nil.
+type Config struct {
+	Replicas      []ReplicaConfig `toml:"replicas,omitzero"`
+	Vast          VastConfig      `toml:"vast"`
+	Tailscale     TailscaleConfig `toml:"tailscale"`
+	BaseImage     string          `toml:"base_image"`
+	DockerBin     string          `toml:"docker_bin"`
+	DockerHost    string          `toml:"docker_host"`
+	DiskGB        int             `toml:"disk_gb"`
+	MemoryGB      int             `toml:"memory_gb"`
+	ShmGB         int             `toml:"shm_gb"`
+	ForwardPorts  []int           `toml:"forward_ports,omitzero"`
+	AllowedLogins []string        `toml:"allowed_logins,omitzero"`
+	SecretFiles   []string        `toml:"secret_files,omitzero"`
+	ChunkerPol    uint64          `toml:"chunker_pol"`
+}
+
+// ReplicaConfig describes one place where session data is stored.
+type ReplicaConfig struct {
+	Name      string `toml:"name"`
+	Kind      string `toml:"kind"` // "s3" or "local"
+	Endpoint  string `toml:"endpoint"`
+	Bucket    string `toml:"bucket"`
+	AccessKey string `toml:"access_key"`
+	SecretKey string `toml:"secret_key"`
+	Region    string `toml:"region"`
+	Path      string `toml:"path"`
+	// LimitGB caps the replica's size. For s3, 0 means 9, never "unlimited";
+	// for local, 0 means no limit.
+	LimitGB float64 `toml:"limit_gb"`
+}
+
+// VastConfig holds Vast.ai access.
+type VastConfig struct {
+	APIKey  string `toml:"api_key"`
+	BaseURL string `toml:"base_url"`
+}
+
+// TailscaleConfig holds the OAuth client used to join machines to the tailnet.
+type TailscaleConfig struct {
+	OAuthClientID     string `toml:"oauth_client_id"`
+	OAuthClientSecret string `toml:"oauth_client_secret"`
+	Tailnet           string `toml:"tailnet"` // "-" is the client's own tailnet
+}
+
+// Default returns the settings a new installation starts with. It has no
+// replicas and no allowed logins: those are specific to the user.
+func Default() Config {
+	return Config{
+		Vast:          VastConfig{BaseURL: "https://console.vast.ai"},
+		Tailscale:     TailscaleConfig{Tailnet: "-"},
+		BaseImage:     "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+		DockerBin:     "/usr/bin/docker",
+		DockerHost:    "unix:///var/run/docker.sock",
+		DiskGB:        100,
+		MemoryGB:      8,
+		ShmGB:         2,
+		ForwardPorts:  []int{8888, 6006},
+		AllowedLogins: []string{},
+		SecretFiles:   []string{"/root/.claude/.credentials.json"},
+	}
+}
+
+// Dir is the folder for config and secrets: $SATCHEL_HOME, else ~/.satchel.
+// It is empty if neither can be determined, which Load and Save reject rather
+// than fall back to the current directory.
+func Dir() string {
+	if d := os.Getenv("SATCHEL_HOME"); d != "" {
+		return d
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".satchel")
+}
+
+var errNoDir = errors.New("no config folder: set SATCHEL_HOME or HOME")
+
+// Load reads dir/config.toml. It does not fill in defaults.
+func Load(dir string) (Config, error) {
+	if dir == "" {
+		return Config{}, errNoDir
+	}
+	path := filepath.Join(dir, fileName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("read config: %w", err)
+	}
+	var c Config
+	if err := toml.Unmarshal(data, &c); err != nil {
+		// The error's short form only: its long form quotes the file.
+		return Config{}, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return c, nil
+}
+
+// Save writes c to dir/config.toml with mode 0600, replacing any previous file
+// in one step so that a crash cannot leave the keys half written.
+func Save(dir string, c Config) (err error) {
+	if dir == "" {
+		return errNoDir
+	}
+	data, err := toml.Marshal(c)
+	if err != nil {
+		return fmt.Errorf("encode config: %w", err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create config folder: %w", err)
+	}
+	// CreateTemp makes the file 0600, whatever mode the old config had.
+	f, err := os.CreateTemp(dir, fileName+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		if rmErr := os.Remove(f.Name()); rmErr != nil {
+			err = errors.Join(err, fmt.Errorf("remove temporary config: %w", rmErr))
+		}
+	}()
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	if err := os.Rename(f.Name(), filepath.Join(dir, fileName)); err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	return nil
+}
