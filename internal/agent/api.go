@@ -205,6 +205,9 @@ type Status struct {
 	Holder       string     `json:"holder,omitempty"` // of the Settings; "" if never told
 	// JobRuns counts the jobs started since the agent did.
 	JobRuns int `json:"jobRuns,omitempty"`
+	// LeftOut says that a restore did not copy to a replica on this machine all
+	// that it lacks, for lack of room.
+	LeftOut bool `json:"leftOut,omitempty"`
 }
 
 // Stopped is the result of a stop.

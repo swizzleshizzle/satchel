@@ -63,9 +63,10 @@ type machine struct {
 // the session ends up. What changes something is recorded, in order, under the
 // name of who did it.
 type world struct {
-	t   *testing.T
-	m   *Mover
-	log bytes.Buffer
+	leftOut bool // what every agent says
+	t       *testing.T
+	m       *Mover
+	log     bytes.Buffer
 
 	mu     sync.Mutex
 	events []string
@@ -769,7 +770,7 @@ func (p *peer) WaitState(ctx context.Context, want string, _ time.Duration) (age
 	if err != nil {
 		return agent.Status{}, err
 	}
-	return agent.Status{State: want, Snapshot: x.snapshot}, nil
+	return agent.Status{State: want, Snapshot: x.snapshot, LeftOut: p.w.leftOut}, nil
 }
 func (p *peer) StopJob(ctx context.Context) (bool, error) {
 	x, err := p.ask(ctx, "stop")

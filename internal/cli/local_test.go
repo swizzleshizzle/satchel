@@ -436,6 +436,15 @@ func TestUpRestoresIntoAFreshContainer(t *testing.T) {
 	assert.Contains(t, r.out.String(), "Restored snapshot "+id)
 }
 
+func TestUpSaysThatCopiesWereLeftOut(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	r.save("img:made-with")
+	r.status = agent.Status{State: "ready", LeftOut: true}
+	require.NoError(t, runUp(context.Background(), r.h, "demo", false, "img:made-with"))
+	assert.Contains(t, r.out.String(), "`satchel check demo`")
+}
+
 func TestUpRemovesItsContainerIfTheRestoreFails(t *testing.T) {
 	for _, step := range []string{"restore", "wait ready"} {
 		r := newRig(t)

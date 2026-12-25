@@ -52,6 +52,9 @@ func NewLocal(name, root string) *Local { return &Local{name: name, root: root} 
 // Name is the replica's configured name.
 func (l *Local) Name() string { return l.name }
 
+// Folder is where the objects are on this machine.
+func (l *Local) Folder() string { return l.root }
+
 // Put writes data to a temporary file beside its destination and renames it
 // into place, so a reader sees the old content or the new, never part of one.
 // When it returns nil the object survives a power cut.

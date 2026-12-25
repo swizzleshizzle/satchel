@@ -524,6 +524,13 @@ func TestToLocalHappyPath(t *testing.T) {
 	assert.Contains(t, w.log.String(), "ssh root@"+home)
 }
 
+func TestToLocalSaysThatCopiesWereLeftOut(t *testing.T) {
+	w := newWorld(t).rented()
+	w.leftOut = true
+	require.NoError(t, w.toLocal())
+	assert.Contains(t, w.log.String(), "`satchel check demo`")
+}
+
 func TestToLocalStorageFull(t *testing.T) {
 	w := newWorld(t).rented()
 	w.fail(home+" wait ready", &store.LimitError{Replica: "r2", Used: 9, Limit: 9, Size: 1})

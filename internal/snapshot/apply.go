@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path"
@@ -40,6 +41,7 @@ var ErrNoSpace = errors.New("not enough disk space")
 type space struct {
 	free, block int64 // block is the size of one
 	inodes      int64
+	size        int64 // of the whole disk, or 0 if it does not say
 }
 
 // diskSpace describes the disk that an open folder is on. Tests replace it.
@@ -55,6 +57,9 @@ var diskSpace = func(folder int) (space, error) {
 	// One without a size, such as a tmpfs that has no limit, does not say.
 	if st.Blocks != 0 && st.Bavail <= uint64(unlimited/s.block) {
 		s.free = int64(st.Bavail) * s.block
+	}
+	if st.Blocks <= uint64(unlimited/s.block) {
+		s.size = int64(st.Blocks) * s.block
 	}
 	// Nor does one that makes inodes as it needs them, such as btrfs.
 	if st.Files != 0 && st.Ffree <= unlimited {
@@ -188,9 +193,11 @@ func Apply(ctx context.Context, st *store.Store, d crypt.Domain, root string, id
 	if err := checkAgainst(t, kept, byPath, ex); err != nil {
 		return err
 	}
-	if err := checkSpace(t, kept, removed, ex); err != nil {
+	disks, err := checkSpace(t, kept, removed, ex)
+	if err != nil {
 		return err
 	}
+	ctx = store.LeaveOut(ctx, copiesWithoutRoom(ctx, st, disks, files))
 
 	// Deletions come first, so that none goes through a link made here, and what
 	// is in a folder goes before the folder.
@@ -297,6 +304,7 @@ type disk struct {
 	replaced amount // what that takes the place of
 	deleted  amount
 	sizes    []int64 // of the files written
+	left     int64   // when all is done; set by checkSpace
 }
 
 type amount struct{ bytes, inodes int64 }
@@ -310,8 +318,8 @@ func (a *amount) add(bytes int64) {
 // it goes to. A few chunks can be named any number of times, and a path names
 // every folder above it, so a small snapshot can ask for any amount. What is
 // replaced or deleted counts as free, though in a container a file of the image
-// goes on taking its space.
-func checkSpace(t tree, kept, removed []Entry, ex envdiff.Excludes) error {
+// goes on taking its space. It returns the disks, with what is left on them.
+func checkSpace(t tree, kept, removed []Entry, ex envdiff.Excludes) ([]*disk, error) {
 	c := counter{t: t, disks: map[uint64]*disk{}}
 	entries := make([]*Entry, len(kept))
 	for i := range kept {
@@ -320,7 +328,7 @@ func checkSpace(t tree, kept, removed []Entry, ex envdiff.Excludes) error {
 	slices.SortFunc(entries, func(a, b *Entry) int { return compareByFolder(a.Path, b.Path) })
 	for _, e := range entries {
 		if err := c.count(e); err != nil {
-			return fmt.Errorf("%s: %w", e.Path, err)
+			return nil, fmt.Errorf("%s: %w", e.Path, err)
 		}
 	}
 	for _, e := range removed {
@@ -328,7 +336,7 @@ func checkSpace(t tree, kept, removed []Entry, ex envdiff.Excludes) error {
 			continue // a file stays
 		}
 		if err := c.credit(e.Path, func(d *disk) *amount { return &d.deleted }); err != nil {
-			return fmt.Errorf("%s: %w", e.Path, err)
+			return nil, fmt.Errorf("%s: %w", e.Path, err)
 		}
 	}
 	for _, d := range c.disks {
@@ -341,13 +349,73 @@ func checkSpace(t tree, kept, removed []Entry, ex envdiff.Excludes) error {
 		}
 		need, free := max(d.added.bytes-d.replaced.bytes, atOnce), d.free+d.deleted.bytes
 		if need > free {
-			return fmt.Errorf("%w: %d bytes more are needed, and %d are free", ErrNoSpace, need, free)
+			return nil, fmt.Errorf("%w: %d bytes more are needed, and %d are free", ErrNoSpace, need, free)
 		}
 		if need, free := d.added.inodes-d.replaced.inodes, d.inodes+d.deleted.inodes; need > free {
-			return fmt.Errorf("%w: it is to hold %d more files and folders, and %d are possible", ErrNoSpace, need, free)
+			return nil, fmt.Errorf("%w: it is to hold %d more files and folders, and %d are possible", ErrNoSpace, need, free)
+		}
+		d.left = d.free + d.deleted.bytes - max(d.added.bytes-d.replaced.bytes, atOnce)
+	}
+	return slices.Collect(maps.Values(c.disks)), nil
+}
+
+// copiesWithoutRoom names the replicas on this machine that are to be left as
+// they are. What a restore reads from elsewhere it also copies to them, so new
+// data takes its space twice if one is on the same disk, and could fill it.
+func copiesWithoutRoom(ctx context.Context, st *store.Store, disks []*disk, files []Entry) []string {
+	var without []string
+	for name, folder := range st.Folders() {
+		fd, err := unix.Open(folder, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			continue // nor can anything be written to it
+		}
+		on, err := diskSpace(fd)
+		closeFD(fd)
+		if err != nil {
+			continue
+		}
+		for _, d := range disks {
+			if !d.sameAs(on) {
+				continue
+			}
+			has, err := st.StoredOn(ctx, name)
+			if err != nil {
+				has = nil // then it may lack them all
+			}
+			if d.left -= lacking(files, has, d.block); d.left < 0 {
+				without = append(without, name)
+			}
+			break
 		}
 	}
-	return nil
+	return without
+}
+
+// sameAs guesses whether both are one disk. In a container its own files and a
+// folder of the host's look like two, but have the same size and free space.
+// Others can be writing between the two looks, so that may differ a little; a
+// wrong guess only leaves copies to be made later.
+func (s space) sameAs(o space) bool {
+	return s.size != 0 && s.size == o.size && max(s.free-o.free, o.free-s.free) <= s.size/1000
+}
+
+// lacking is the most space that the chunks of files take that are not in has.
+func lacking(files []Entry, has map[crypt.ID]bool, block int64) int64 {
+	seen := map[crypt.ID]bool{}
+	var total int64
+	for _, e := range files {
+		var chunks int64
+		for _, id := range e.Chunks {
+			if !has[id] && !seen[id] {
+				seen[id] = true
+				chunks++
+			}
+		}
+		// How large each one is is not known. Sealed and in whole blocks, it takes
+		// up to a block more.
+		total += min(e.Size, chunks*chunker.MaxSize) + chunks*(block+crypt.Overhead)
+	}
+	return total
 }
 
 // compareByFolder orders paths so that all that is in a folder comes right after

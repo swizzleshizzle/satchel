@@ -157,6 +157,12 @@ func (l *toLocal) upToLease(ctx context.Context) error {
 	})
 }
 
+// LeftOut says what a restore here did not do for lack of room.
+func LeftOut(name string) string {
+	return fmt.Sprintf("NOTE: the session's files are all here, but were not copied to the replica on this machine as well: "+
+		"the disk has no room for both. Once it has, `satchel check %s` or the next snapshot makes the copies", name)
+}
+
 func (l *toLocal) setUp(ctx context.Context) error {
 	m, container, a := l.m, containerName(l.name), l.arriving
 	l.step = "wait for the agent here"
@@ -180,6 +186,9 @@ func (l *toLocal) setUp(ctx context.Context) error {
 	}
 	if err := sameSnapshot(l.saved, st.Snapshot); err != nil {
 		return err
+	}
+	if st.LeftOut {
+		m.say("%s", LeftOut(l.name))
 	}
 	l.step = "hand over the secret files"
 	if err := m.pushSecrets(ctx, a, l.secrets); err != nil {

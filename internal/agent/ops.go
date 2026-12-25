@@ -52,6 +52,7 @@ func (s *Server) status() Status {
 		Session: s.session, Hostname: s.hostname, Holder: s.holder, JobRuns: s.jobs.Runs(),
 		// Before configure nothing is known but what a restore left undone.
 		NeedsRestore: s.partial || s.conf != nil && s.mustRestore() != nil,
+		LeftOut:      s.conf != nil && s.conf.store.LeftOut(),
 	}
 	// A stop has no result to show until it is over.
 	if s.state == stateStopping {

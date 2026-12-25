@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"path"
 	"slices"
@@ -115,6 +116,7 @@ type Store struct {
 	slots chan struct{}
 
 	repaired atomic.Int64 // see Repaired
+	leftOut  atomic.Bool  // see LeftOut
 
 	// uploading holds the chunks being stored now, each with a channel that is
 	// closed once that attempt is over, however it went.
@@ -407,6 +409,10 @@ func (s *Store) readValid(ctx context.Context, name string, repair bool, valid f
 				return nil
 			}
 			for _, b := range bad {
+				if isLeftOut(ctx, b.Name()) {
+					s.leftOut.Store(true)
+					continue
+				}
 				// The caller has its data, so a repair that fails or does not fit
 				// is left for Check to report.
 				if s.write(ctx, name, sealed, b) == nil {
@@ -431,6 +437,35 @@ func (s *Store) readValid(ctx context.Context, name string, repair bool, valid f
 // Repaired is how many missing or invalid copies this Store has rewritten, those
 // that a mere read came across included.
 func (s *Store) Repaired() int64 { return s.repaired.Load() }
+
+type leaveOut struct{}
+
+// LeaveOut returns a context with which reads do not repair what the named
+// replicas lack. It is left for Check, or for the next time it is stored.
+func LeaveOut(ctx context.Context, replicas []string) context.Context {
+	return context.WithValue(ctx, leaveOut{}, replicas)
+}
+
+func isLeftOut(ctx context.Context, replica string) bool {
+	names, _ := ctx.Value(leaveOut{}).([]string)
+	return slices.Contains(names, replica)
+}
+
+// LeftOut reports whether a read of this Store's has left a copy bad because of
+// LeaveOut.
+func (s *Store) LeftOut() bool { return s.leftOut.Load() }
+
+// Folders returns the folder of each replica that is one on this machine, by the
+// replica's name.
+func (s *Store) Folders() map[string]string {
+	folders := map[string]string{}
+	for _, r := range s.replicas {
+		if l, ok := r.(interface{ Folder() string }); ok {
+			folders[r.Name()] = l.Folder()
+		}
+	}
+	return folders
+}
 
 // GetChunk returns the chunk's verified plaintext.
 func (s *Store) GetChunk(ctx context.Context, d crypt.Domain, id crypt.ID) ([]byte, error) {
@@ -606,20 +641,12 @@ func (s *Store) Stored(ctx context.Context) (map[crypt.ID]bool, error) {
 		if s.quotas[r.Name()] == nil {
 			continue
 		}
-		names, err := r.List(ctx, "chunks/")
+		on, err := chunksOn(ctx, r)
 		if err != nil {
-			return nil, fmt.Errorf("list stored chunks: %w", err)
+			return nil, err
 		}
-		on := make(map[crypt.ID]bool, len(names))
-		for _, name := range names {
-			id, err := crypt.ParseID(path.Base(name))
-			// Anything else under chunks/ is not a chunk.
-			if err != nil || chunkName(id) != name {
-				continue
-			}
-			if stored == nil || stored[id] {
-				on[id] = true
-			}
+		if stored != nil {
+			maps.DeleteFunc(on, func(id crypt.ID, _ bool) bool { return !stored[id] })
 		}
 		stored = on
 	}
@@ -627,6 +654,32 @@ func (s *Store) Stored(ctx context.Context) (map[crypt.ID]bool, error) {
 		stored = map[crypt.ID]bool{}
 	}
 	return stored, nil
+}
+
+// StoredOn returns the chunks that the named replica has, whether or not they are
+// good.
+func (s *Store) StoredOn(ctx context.Context, replica string) (map[crypt.ID]bool, error) {
+	for _, r := range s.replicas {
+		if r.Name() == replica {
+			return chunksOn(ctx, r)
+		}
+	}
+	return nil, fmt.Errorf("list stored chunks: no replica %q", replica)
+}
+
+func chunksOn(ctx context.Context, r backend.Backend) (map[crypt.ID]bool, error) {
+	names, err := r.List(ctx, "chunks/")
+	if err != nil {
+		return nil, fmt.Errorf("list stored chunks: %w", err)
+	}
+	on := make(map[crypt.ID]bool, len(names))
+	for _, name := range names {
+		// Anything else under chunks/ is not a chunk.
+		if id, err := crypt.ParseID(path.Base(name)); err == nil && chunkName(id) == name {
+			on[id] = true
+		}
+	}
+	return on, nil
 }
 
 // GetBlob writes the chunks' plaintext to w, in order, reading several at once.

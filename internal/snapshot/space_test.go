@@ -11,6 +11,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"satchel/internal/backend"
+	"satchel/internal/crypt"
 	"satchel/internal/envdiff"
 	"satchel/internal/parallel"
 	"satchel/internal/store"
@@ -124,11 +126,12 @@ func TestCountingFoldersTakesLittleMemory(t *testing.T) {
 		entries = append(entries, folder(fmt.Sprintf("/%d%s", i, strings.Repeat("/a", 1000))))
 	}
 	leaveFree(t, 5000*1001*testBlock)
-	peak := peakHeap(func() { err = checkSpace(tr, entries, nil, nil) })
+	peak := peakHeap(func() { _, err = checkSpace(tr, entries, nil, nil) })
 	assert.NoError(t, err)
 	assert.Less(t, peak, uint64(50<<20))
 	leaveFree(t, 5000*1001*testBlock-1)
-	assert.ErrorIs(t, checkSpace(tr, entries, nil, nil), ErrNoSpace)
+	_, err = checkSpace(tr, entries, nil, nil)
+	assert.ErrorIs(t, err, ErrNoSpace)
 }
 
 // A disk can run out of inodes long before it is full.
@@ -213,4 +216,73 @@ func TestDiskSpace(t *testing.T) {
 	assert.Positive(t, s.free)
 	assert.Positive(t, s.block)
 	assert.Positive(t, s.inodes)
+}
+
+// What comes from far away is also written to the replica here. That must not
+// fill the disk, nor keep what fits without it from being restored.
+func TestApplyLeavesOutCopiesThatDoNotFit(t *testing.T) {
+	const files, chunk = 8, 16 * testBlock
+	const need, copied = files * chunk, files * (chunk + testBlock + crypt.Overhead) // the most a sealed chunk can take
+	const size = 1 << 40
+	for name, c := range map[string]struct {
+		free, elsewhere, size int64 // elsewhere is what is free on the replica's disk
+		has                   int   // chunks the replica has already
+		err                   error
+		left                  bool
+	}{
+		"both fit":               {need + copied, need + copied, size, 0, nil, false},
+		"only the files fit":     {need + copied - 1, need + copied - 1, size, 0, nil, true},
+		"others write meanwhile": {need + copied - 1, need + copied + testBlock, size, 0, nil, true},
+		"the files do not fit":   {need - 1, need - 1, size, 0, ErrNoSpace, false},
+		"some are there":         {need + copied/2, need + copied/2, size, files / 2, nil, false},
+		"another disk":           {need, need, size + 1, 0, nil, false},
+		"another disk, emptier":  {need, need + size/100, size, 0, nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			local, far := backend.NewLocal("home", t.TempDir()), newReplica(t, "far")
+			st, all := store.New([]backend.Backend{far}, nil, testPol), store.New([]backend.Backend{local, far}, nil, testPol)
+			var idx Index
+			for i := range files {
+				e := stored(t, st, fmt.Sprintf("/f%d", i), random(t, chunk))
+				if i < c.has {
+					stored(t, all, "/x", contents(t, st, Index{Entries: []Entry{e}})[e.Path])
+				}
+				idx.Entries = append(idx.Entries, e)
+			}
+			root := newRoot(t)
+			was := diskSpace
+			t.Cleanup(func() { diskSpace = was })
+			diskSpace = func(fd int) (space, error) {
+				at, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+				require.NoError(t, err)
+				if at == local.Folder() {
+					return space{free: c.elsewhere, block: testBlock, inodes: unlimited, size: c.size}, nil
+				}
+				return space{free: c.free, block: testBlock, inodes: unlimited, size: size}, nil
+			}
+			err := apply(all, root, idx)
+			assert.Equal(t, c.left, all.LeftOut())
+			if c.err != nil {
+				assert.ErrorIs(t, err, c.err)
+				assert.Empty(t, snapshotOf(t, root))
+				return
+			}
+			require.NoError(t, err)
+			assert.Len(t, snapshotOf(t, root), files)
+			if !c.left {
+				assert.Equal(t, files, objects(t, local))
+				return
+			}
+			assert.Equal(t, c.has, objects(t, local))
+			// A check makes up for it.
+			var ids []crypt.ID
+			for _, e := range idx.Entries {
+				ids = append(ids, e.Chunks...)
+			}
+			health, err := all.Check(ctx, domain, ids)
+			require.NoError(t, err)
+			assert.Equal(t, 2, health.MinCopies)
+			assert.Equal(t, files, objects(t, local))
+		})
+	}
 }

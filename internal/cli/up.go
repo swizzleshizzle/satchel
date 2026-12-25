@@ -182,7 +182,10 @@ func (h home) upFresh(ctx context.Context, name, image string, d crypt.Domain, t
 		if err := a.Restore(ctx); err != nil {
 			return err
 		}
-		_, err := h.waitAgent(ctx, containerName(name), a, "ready", restoreWait)
+		st, err := h.waitAgent(ctx, containerName(name), a, "ready", restoreWait)
+		if err == nil && st.LeftOut {
+			fmt.Fprintln(h.out, move.LeftOut(name))
+		}
 		return err
 	})
 	if err != nil {

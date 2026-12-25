@@ -705,6 +705,30 @@ func TestSnapshotThenRestoreViaAPI(t *testing.T) {
 	assert.Equal(t, "satchel-demo", m.Host)
 }
 
+func TestStatusSaysThatARestoreLeftCopiesOut(t *testing.T) {
+	h := newHarness(t)
+	c := h.serve(allowAll)
+	set := newSettings(t)
+	near := set.Replicas[0]
+	near.Name, near.Path = "near", t.TempDir()
+	configure(t, c, set)
+	far := h.s.configured()
+	id, err := far.store.PutChunk(t.Context(), far.Domain, []byte("x"))
+	require.NoError(t, err)
+
+	set.Replicas = slices.Insert(set.Replicas, 0, near)
+	configure(t, c, set)
+	conf := h.s.configured()
+	st, err := c.Status(t.Context())
+	require.NoError(t, err)
+	assert.False(t, st.LeftOut)
+	_, err = conf.store.GetChunk(store.LeaveOut(t.Context(), []string{"near"}), conf.Domain, id)
+	require.NoError(t, err)
+	st, err = c.Status(t.Context())
+	require.NoError(t, err)
+	assert.True(t, st.LeftOut)
+}
+
 func TestRestoreOtherBaseImage(t *testing.T) {
 	h := newHarness(t)
 	c := h.serve(allowAll)
