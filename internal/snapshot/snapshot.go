@@ -388,6 +388,15 @@ func differences(t tree, root string, base envdiff.BaseIndex, ex envdiff.Exclude
 	var entries []Entry
 	for _, c := range changes {
 		if c.Kind == envdiff.Deleted {
+			// The scan also misses a file that has become a secret since it was
+			// recorded. It is left out, but must not be called deleted.
+			st, there, err := lookUp(t, c.Path)
+			if err != nil {
+				return nil, credentials{}, fmt.Errorf("%s: %w", c.Path, gone(err))
+			}
+			if there && st.Mode&unix.S_IFMT != unix.S_IFDIR {
+				continue
+			}
 			entries = append(entries, Entry{Path: c.Path, Deleted: true})
 			continue
 		}

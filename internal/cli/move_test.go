@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -150,5 +151,44 @@ func TestTheMachineOfARunningMoveIsNoStray(t *testing.T) {
 	assert.NoFileExists(t, r.h.dir+"/locks/other", "a label from Vast makes no file")
 	unlock, err = r.h.lock("demo")
 	require.NoError(t, err, "the look keeps no lock")
+	unlock()
+}
+
+// goneRentals had its instances only when it was first asked.
+type goneRentals struct {
+	rentals
+	asked int
+}
+
+func (g *goneRentals) List(context.Context) ([]vast.Instance, error) {
+	if g.asked++; g.asked == 1 {
+		return g.all, nil
+	}
+	return g.all[1:], nil
+}
+
+// A move home that ends during the look has destroyed its machine by then.
+func TestAMachineThatIsGoneByNowIsNoStray(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	p := &goneRentals{rentals: rentals{all: []vast.Instance{{ID: 2, Label: "satchel-demo-22222222"}, {ID: 3, Label: "satchel-demo-33333333"}}}}
+	var out bytes.Buffer
+	r.h.warnStrays(context.Background(), &out, "", move.Stored{Store: r.h.store, Domain: r.h.domain}, p)
+	assert.NotContains(t, out.String(), "rented machine 2 ")
+	assert.Contains(t, out.String(), "rented machine 3 ")
+}
+
+// The look at a lock holds it for an instant, which must not refuse a command.
+func TestALookAtTheLockRefusesNobody(t *testing.T) {
+	r := newRig(t)
+	unlock, err := r.h.lock("demo")
+	require.NoError(t, err)
+	unlock()
+	f, err := os.Open(r.h.dir + "/locks/demo")
+	require.NoError(t, err)
+	require.NoError(t, syscall.Flock(int(f.Fd()), syscall.LOCK_SH))
+	time.AfterFunc(lockAgain/10, func() { _ = f.Close() })
+	unlock, err = r.h.lock("demo")
+	require.NoError(t, err)
 	unlock()
 }

@@ -67,7 +67,7 @@ func held(ctx context.Context, stored move.Stored) (map[int64]string, error) {
 // caller holds itself, if any.
 func (h home) warnStrays(ctx context.Context, w io.Writer, own string, stored move.Stored, provider move.Provider) {
 	all, err := provider.List(ctx)
-	// Before the leases are read: a move that is over by now has written its own.
+	// Before the leases are read: a move to Vast that is over by now has written its own.
 	all = slices.DeleteFunc(slices.Clone(all), func(in vast.Instance) bool {
 		name, ok := move.LabelSession(in.Label)
 		return ok && name != own && h.locked(name)
@@ -79,6 +79,20 @@ func (h home) warnStrays(ctx context.Context, w io.Writer, own string, stored mo
 	if err != nil {
 		fmt.Fprintln(w, "satchel: could not look for rented machines that no session holds:", err)
 		return
+	}
+	all = slices.DeleteFunc(all, func(in vast.Instance) bool {
+		_, isHeld := holders[in.ID]
+		return isHeld
+	})
+	if len(all) == 0 {
+		return
+	}
+	// A move home, or one that was undone, may have ended its machine since the
+	// list was made. If this fails, a machine too many is better than none.
+	if now, err := provider.List(ctx); err == nil {
+		all = slices.DeleteFunc(all, func(in vast.Instance) bool {
+			return !slices.ContainsFunc(now, func(still vast.Instance) bool { return still.ID == in.ID })
+		})
 	}
 	move.WarnStrays(w, all, holders)
 }

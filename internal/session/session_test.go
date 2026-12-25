@@ -219,3 +219,11 @@ func TestValidNameSaysWhyAHostnameIsTaken(t *testing.T) {
 		assert.NoError(t, ValidName(name), name)
 	}
 }
+
+// Without the list of snapshots, the checked one must not be called an older one.
+func TestHealthWhenTheNewestIsNotKnown(t *testing.T) {
+	h := HealthRecord{Snapshot: "a", Unreadable: true, Checked: time.Now()}
+	assert.Equal(t, "DAMAGED: the snapshot that was checked can't be read · verified just now · whether it is the newest is not known", h.Beside(""))
+	assert.Contains(t, h.Beside("b"), "an older snapshot can't be read")
+	assert.Contains(t, h.Beside("a"), "the newest snapshot can't be read")
+}

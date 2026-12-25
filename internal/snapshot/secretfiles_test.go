@@ -175,3 +175,20 @@ func TestApplyLeavesSecretFilesAlone(t *testing.T) {
 		assert.Equal(t, secret, string(data), name)
 	}
 }
+
+// A restored file counts as changed whatever it is. If it then becomes a copy of
+// a secret, the scan leaves it out, but it is still there.
+func TestFileThatBecameASecretIsNotDeleted(t *testing.T) {
+	st, _ := newStore(t)
+	root := newRoot(t)
+	put(t, root, ownSecret+".old", secret)
+	base := scan(t, root)
+	base[ownSecret+".old"] = envdiff.Differs
+	idx, err := Capture(ctx, st, domain, root, base, nil, []string{ownSecret})
+	require.NoError(t, err)
+	assert.Empty(t, idx.Entries)
+
+	remove(t, root, ownSecret+".old")
+	_, err = Capture(ctx, st, domain, root, base, nil, []string{ownSecret})
+	require.NoError(t, err)
+}

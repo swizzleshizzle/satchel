@@ -74,4 +74,4 @@ Tested 2026-12-25 with the finished code and `examples/finetune` (the real model
 - To Vast took 341 s, about 2.5 minutes of it the host downloading the image. Home took 105 s
 - Files, `pip` and `apt` packages, a tool installed on the rented machine, and a secret renewed there all came home. The packages included `curl`, which Vast's launcher installs too
 - satchel ended the rental itself, and Vast's list confirmed it. The whole test cost about $0.06
-- `satchel check` took 7.5 to 12.5 minutes for 232 MB in 5,000 pieces, because it reads them from R2 one at a time
+- `satchel check` took 7.5 to 12.5 minutes for 232 MB in 5,000 pieces, because it read them from R2 one at a time. It now reads 16 at once: for 600 small files, about 4 s instead of 45 to 80

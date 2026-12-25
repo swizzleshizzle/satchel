@@ -6,7 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 )
+
+// lockAgain is how long lock waits before its second and last try.
+const lockAgain = 50 * time.Millisecond
 
 // lock keeps every other command that changes a session away until unlock is
 // called: each would undo what the other has half done, and a move would lose a
@@ -23,7 +27,13 @@ func (h home) lock(name string) (unlock func(), err error) {
 		return nil, fmt.Errorf("lock session %q: %w", name, err)
 	}
 	// Never removed: a lock on a removed file would keep nobody out.
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		// It may only have been locked, which holds it for an instant.
+		time.Sleep(lockAgain)
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	}
+	if err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			err = errors.New("a move is running on this machine, or another command for this session (`new`, `up`, `run`, `stop`, " +
 				"`snapshot` or `destroy`): try again once it is done")

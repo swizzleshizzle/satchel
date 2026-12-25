@@ -139,10 +139,13 @@ type HealthRecord struct {
 func (h HealthRecord) String() string { return h.line("the newest snapshot") }
 
 // Beside is String for when newest is the ID of the newest snapshot. A result
-// for an older one says nothing of the newer work.
+// for an older one says nothing of the newer work. newest is empty if it is not known.
 func (h HealthRecord) Beside(newest string) string {
 	if h.Snapshot != "" && h.Snapshot == newest {
 		return h.String()
+	}
+	if newest == "" { // the checked one may well be the newest
+		return h.line("the snapshot that was checked") + " · whether it is the newest is not known"
 	}
 	return h.line("an older snapshot") + " · newest snapshot not checked yet"
 }
