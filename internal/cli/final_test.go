@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"satchel/internal/agent"
+	"satchel/internal/config"
 	"satchel/internal/job"
 	"satchel/internal/move"
 	"satchel/internal/provider/vast"
@@ -220,4 +222,29 @@ func TestUpAfterAKilledRollbackSaysThatTheJobIsStopped(t *testing.T) {
 	r, _ := leftover(t)
 	require.NoError(t, r.up(true))
 	assert.Contains(t, r.out.String(), "satchel run demo")
+}
+
+// The free allowance is the account's, and a cap is for one bucket.
+func TestCapsOfOneAccountAreAddedUp(t *testing.T) {
+	s3 := func(name, endpoint string, limit float64) config.ReplicaConfig {
+		return config.ReplicaConfig{Name: name, Kind: "s3", Endpoint: endpoint, LimitGB: limit}
+	}
+	for name, c := range map[string]struct {
+		replicas []config.ReplicaConfig
+		warns    bool
+	}{
+		"one":                 {[]config.ReplicaConfig{s3("a", "x.example.com", 20)}, false},
+		"two defaults":        {[]config.ReplicaConfig{s3("a", "x.example.com", 0), s3("b", "https://X.example.com/", 0)}, true},
+		"two that fit":        {[]config.ReplicaConfig{s3("a", "x.example.com", 4), s3("b", "x.example.com", 5)}, false},
+		"other accounts":      {[]config.ReplicaConfig{s3("a", "x.example.com", 0), s3("b", "y.example.com", 0)}, false},
+		"a local one as well": {[]config.ReplicaConfig{s3("a", "", 9), {Name: "b", Kind: "local", LimitGB: 50}}, false},
+	} {
+		var out bytes.Buffer
+		warnSharedAccount(&out, c.replicas)
+		assert.Equal(t, c.warns, out.Len() > 0, "%s: %s", name, out.String())
+		if c.warns {
+			assert.Contains(t, out.String(), "a and b")
+			assert.Contains(t, out.String(), "18.0 GB")
+		}
+	}
 }

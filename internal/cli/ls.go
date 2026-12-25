@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"satchel/internal/backend"
+	"satchel/internal/config"
 	"satchel/internal/crypt"
 	"satchel/internal/move"
 	"satchel/internal/provider/vast"
@@ -30,6 +32,7 @@ func newListCmd() *cobra.Command {
 			e, err := loadEnv()
 			if err == nil {
 				err = runList(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), e.store, e.domain, time.Now())
+				warnSharedAccount(cmd.ErrOrStderr(), e.config.Replicas)
 				// Without a key nothing can have been rented.
 				if e.config.Vast.APIKey != "" {
 					warnStrays(cmd.Context(), cmd.ErrOrStderr(), move.Stored{Store: e.store, Domain: e.domain},
@@ -116,6 +119,47 @@ func runList(ctx context.Context, out, errOut io.Writer, st *store.Store,
 		return errors.New("some information could not be read, see above")
 	}
 	return nil
+}
+
+// freeGB is what the free allowance of an R2 account is taken to be, less a
+// margin; it is also the default cap of one bucket.
+const freeGB = 9
+
+// warnSharedAccount warns of several buckets at one endpoint, which are most
+// likely one account's, if together they may grow past what is free: a cap is for
+// one bucket, and the allowance for the account.
+func warnSharedAccount(w io.Writer, replicas []config.ReplicaConfig) {
+	type account struct {
+		names []string
+		limit float64
+	}
+	accounts := map[string]account{}
+	var endpoints []string
+	for _, r := range replicas {
+		if r.Kind != "s3" {
+			continue
+		}
+		at := strings.ToLower(strings.TrimSuffix(r.Endpoint, "/"))
+		at = strings.TrimPrefix(strings.TrimPrefix(at, "https://"), "http://")
+		a, known := accounts[at]
+		if !known {
+			endpoints = append(endpoints, at)
+		}
+		a.names = append(a.names, r.Name)
+		if r.LimitGB == 0 {
+			a.limit += freeGB
+		} else {
+			a.limit += r.LimitGB
+		}
+		accounts[at] = a
+	}
+	for _, at := range endpoints {
+		if a := accounts[at]; len(a.names) > 1 && a.limit > freeGB {
+			fmt.Fprintf(w, "WARNING: the replicas %s share an endpoint, and their limits add up to %.1f GB. A provider's "+
+				"free storage (10 GB on R2) is for the whole account: lower limit_gb to stay within it\n",
+				strings.Join(a.names, " and "), a.limit)
+		}
+	}
 }
 
 // printStorage prints a line for each capped replica: to out, or from 80% of its
