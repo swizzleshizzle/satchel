@@ -47,6 +47,8 @@ func (s *Server) status() Status {
 	st := Status{
 		State: s.state, Snapshot: s.snapshot, Error: s.lastError, Job: jobStatus, Stop: s.stopped,
 		Session: s.session, Hostname: s.hostname,
+		// Before configure nothing is known but what a restore left undone.
+		NeedsRestore: s.partial || s.conf != nil && s.mustRestore() != nil,
 	}
 	// A stop has no result to show until it is over.
 	if s.state == stateStopping {
@@ -93,13 +95,9 @@ func (s *Server) configure(set Settings) error {
 		hostKey:  key,
 	}
 
-	s.mu.Lock()
-	if s.conf != nil && s.conf.Domain != set.Domain {
-		s.mu.Unlock()
-		return fmt.Errorf("%w: its keys differ", errOtherSession)
+	if err := s.adopt(c); err != nil {
+		return err
 	}
-	s.conf = c
-	s.mu.Unlock()
 
 	// Only for a new session: before a restore it would make a folder that the
 	// restore may have to replace by a link.
@@ -107,6 +105,31 @@ func (s *Server) configure(set Settings) error {
 		s.keepClaudeHistory()
 	}
 	s.applyAccess()
+	return nil
+}
+
+// adopt takes c into use, unless it is for other keys.
+func (s *Server) adopt(c *configuration) error {
+	// Or two first configures with different keys could both be accepted.
+	s.confMu.Lock()
+	defer s.confMu.Unlock()
+	s.mu.Lock()
+	other := s.conf != nil && s.conf.Domain != c.Domain
+	own := s.own
+	s.mu.Unlock()
+	if other {
+		return fmt.Errorf("%w: its keys differ", errOtherSession)
+	}
+	// Noted before anything can be saved: a first save that half succeeds must
+	// not leave the session looking as if it had to be restored.
+	if c.NewSession && !own {
+		if err := s.recordOwn(); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.conf = c
 	return nil
 }
 
@@ -129,6 +152,9 @@ func (s *Server) begin(state string, fn func(ctx context.Context, c *configurati
 	switch {
 	case s.conf == nil:
 		return ErrNotConfigured
+	// A job may still be stopped by hand while the agent does so itself.
+	case s.closing && state != stateStopping:
+		return errClosing
 	case s.busy():
 		return ErrBusy
 	// A restore would write under the job's feet. opGate keeps one from
@@ -138,7 +164,7 @@ func (s *Server) begin(state string, fn func(ctx context.Context, c *configurati
 	}
 	c := s.conf
 	if state == stateSnapshotting {
-		if err := s.mustRestore(c); err != nil {
+		if err := s.mustRestore(); err != nil {
 			return err
 		}
 	}
@@ -340,7 +366,7 @@ func (s *Server) mayStart() error {
 	case s.busy():
 		return ErrBusy
 	}
-	return s.mustRestore(s.conf)
+	return s.mustRestore()
 }
 
 // rename gives the node, without restarting it, the name it will keep.

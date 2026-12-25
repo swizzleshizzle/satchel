@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"satchel/internal/backend"
+	"satchel/internal/config"
 	"satchel/internal/envdiff"
 	"satchel/internal/job"
 	"satchel/internal/snapshot"
@@ -539,4 +540,148 @@ func TestStopJobOutlastsFailedLookups(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, was)
 	<-mended
+}
+
+// manifestFails is a replica that takes everything but a snapshot's manifest.
+type manifestFails struct{ backend.Backend }
+
+func (r manifestFails) Put(ctx context.Context, name string, data []byte) error {
+	if strings.HasPrefix(name, "snapshots/") {
+		return errors.New("the replica is gone")
+	}
+	return r.Backend.Put(ctx, name, data)
+}
+
+// lockRecord stops the session's record from being written.
+func lockRecord(t *testing.T, h *harness) (unlock func()) {
+	t.Helper()
+	dir := filepath.Dir(h.s.statePath)
+	require.NoError(t, os.Chmod(dir, 0o500))
+	unlock = func() { require.NoError(t, os.Chmod(dir, 0o700)) }
+	// In case the test ends before it has unlocked; the folder may be gone.
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	return unlock
+}
+
+// A first save that half succeeds leaves a snapshot behind, so the home machine
+// no longer calls the session new. Its tree must stay usable all the same.
+func TestOwnSessionStaysOpenAfterAFailedFirstSave(t *testing.T) {
+	for name, fail := range map[string]func(h *harness) (mend func()){
+		"the last manifest write": func(h *harness) func() {
+			c := h.s.configured()
+			replicas, err := backend.Open(c.Replicas)
+			require.NoError(t, err)
+			// The first replica is written last.
+			replicas[0] = manifestFails{replicas[0]}
+			c.store = store.New(replicas, store.LimitsFor(c.Replicas), testPol)
+			return func() {}
+		},
+		"the record write": func(h *harness) func() { return lockRecord(t, h) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.put("etc/os-release", "base")
+			c := h.serve(allowAll)
+			s := newSettings(t)
+			s.Replicas = append(s.Replicas, config.ReplicaConfig{Name: "second", Kind: "local", Path: t.TempDir()})
+			configure(t, c, s)
+			h.put("work/a", "a")
+			mend := fail(h)
+			require.NoError(t, c.Snapshot(t.Context()))
+			_, err := c.WaitState(t.Context(), "ready", wait)
+			require.Error(t, err)
+			mend()
+
+			next := h.restarted()
+			next.s.jobs = h.s.jobs
+			c = next.serve(allowAll)
+			s.NewSession = false
+			configure(t, c, s)
+			assert.False(t, waitState(t, c, "idle").NeedsRestore)
+			require.NoError(t, c.Snapshot(t.Context()))
+			waitState(t, c, "ready")
+			require.NoError(t, c.StartJob(t.Context(), job.Spec{Command: []string{"true"}, Dir: t.TempDir()}))
+			require.Eventually(t, func() bool { return next.s.jobs.Status().State == "exited" }, wait, tick)
+			require.NoError(t, c.ResumeJob(t.Context()))
+		})
+	}
+}
+
+func TestConfigureFailsIfTheSessionCannotBeNoted(t *testing.T) {
+	h := newHarness(t)
+	h.put("etc/os-release", "base")
+	c := h.serve(allowAll)
+	unlock := lockRecord(t, h)
+	require.ErrorContains(t, c.Configure(t.Context(), newSettings(t)), "record")
+	assert.Nil(t, h.s.configured())
+	unlock()
+	configure(t, c, newSettings(t))
+}
+
+func TestStatusSaysWhenARestoreIsNeeded(t *testing.T) {
+	old := newHarness(t)
+	c := old.serve(allowAll)
+	s := newSettings(t)
+	configure(t, c, s)
+	assert.False(t, waitState(t, c, "idle").NeedsRestore, "a new session")
+	old.put("work/a", "a")
+	require.NoError(t, c.Snapshot(t.Context()))
+	waitState(t, c, "ready")
+
+	h := newHarness(t)
+	h.put("etc/os-release", "base")
+	c = h.serve(allowAll)
+	assert.False(t, waitState(t, c, "idle").NeedsRestore, "nothing is known before configure")
+	s.NewSession = false
+	configure(t, c, s)
+	assert.True(t, waitState(t, c, "idle").NeedsRestore)
+
+	h.hookReads(failAfter(2))
+	require.NoError(t, c.Restore(t.Context()))
+	_, err := c.WaitState(t.Context(), "ready", wait)
+	require.Error(t, err)
+	next := h.restarted()
+	c = next.serve(allowAll)
+	st, err := c.WaitState(t.Context(), "idle", wait)
+	require.NoError(t, err)
+	assert.True(t, st.NeedsRestore, "an unfinished restore, before configure")
+
+	configure(t, c, s)
+	require.NoError(t, c.Restore(t.Context()))
+	assert.False(t, waitState(t, c, "ready").NeedsRestore)
+}
+
+// failAfter lets n reads through.
+func failAfter(n int) func() error {
+	var mu sync.Mutex
+	return func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if n == 0 {
+			return errors.New("the replica is gone")
+		}
+		n--
+		return nil
+	}
+}
+
+func TestShutdownRefusesRestoreAndSnapshot(t *testing.T) {
+	h := newHarness(t)
+	h.run()
+	c := h.client()
+	configure(t, c, newSettings(t))
+	dir := startJob(t, c, slowJob, 0)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		h.stop()
+	}()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(filepath.Join(dir, "asked"))
+		return err == nil
+	}, wait, tick)
+	assert.ErrorContains(t, c.Restore(t.Context()), "shutting down")
+	assert.ErrorContains(t, c.Snapshot(t.Context()), "shutting down")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "save"), nil, 0o600))
+	<-stopped
 }

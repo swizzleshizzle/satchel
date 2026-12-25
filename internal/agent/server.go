@@ -95,6 +95,10 @@ type Server struct {
 	stopGate sync.Mutex
 	// accessMu makes reading the settings and applying them one step.
 	accessMu sync.Mutex
+	// recordMu makes changing the session's record one step.
+	recordMu sync.Mutex
+	// confMu makes checking new settings and taking them into use one step.
+	confMu sync.Mutex
 
 	mu        sync.Mutex
 	hostname  string
@@ -104,6 +108,7 @@ type Server struct {
 	state     string
 	snapshot  string
 	partial   bool                // a restore has not finished
+	own       bool                // the tree here is the session's own
 	closing   bool                // no more jobs are started
 	stops     map[string]*Stopped // by request ID; nil while under way
 	stopIDs   []string            // oldest first

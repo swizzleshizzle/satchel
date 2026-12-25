@@ -125,13 +125,14 @@ type promoteRequest struct {
 
 // Status is what an agent is doing.
 type Status struct {
-	State    string     `json:"state"`
-	Snapshot string     `json:"snapshot"` // the one last saved or restored
-	Error    *Failure   `json:"error"`    // why the state is "error"
-	Job      job.Status `json:"job"`
-	Stop     *Stopped   `json:"stop"` // how the last stop ended, once it has
-	Session  string     `json:"session"`
-	Hostname string     `json:"hostname"`
+	NeedsRestore bool       `json:"needsRestore"`
+	State        string     `json:"state"`
+	Snapshot     string     `json:"snapshot"` // the one last saved or restored
+	Error        *Failure   `json:"error"`    // why the state is "error"
+	Job          job.Status `json:"job"`
+	Stop         *Stopped   `json:"stop"` // how the last stop ended, once it has
+	Session      string     `json:"session"`
+	Hostname     string     `json:"hostname"`
 }
 
 // Stopped is the result of a stop.

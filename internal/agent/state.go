@@ -16,6 +16,9 @@ import (
 type sessionRecord struct {
 	Snapshot string `json:"snapshot"`  // the one last saved or restored
 	Partial  bool   `json:"restoring"` // a restore began and has not finished
+	// Own is set once the session was called new here: its tree is then the
+	// session's own, whether or not a save has been noted.
+	Own bool `json:"own"`
 }
 
 var errRestoreNeeded = errors.New("the session has to be restored first")
@@ -46,13 +49,30 @@ func (s *Server) loadSession() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.snapshot, s.partial = rec.Snapshot, rec.Partial
+	s.snapshot, s.partial, s.own = rec.Snapshot, rec.Partial, rec.Own
 	return nil
 }
 
-// record writes the record to disk, and only then takes it as true.
+// record notes the last snapshot and whether a restore is unfinished.
 func (s *Server) record(id string, partial bool) error {
-	data, err := json.Marshal(sessionRecord{Snapshot: id, Partial: partial})
+	return s.writeRecord(func(r *sessionRecord) { r.Snapshot, r.Partial = id, partial })
+}
+
+// recordOwn notes that the tree here is the session's own.
+func (s *Server) recordOwn() error {
+	return s.writeRecord(func(r *sessionRecord) { r.Own = true })
+}
+
+// writeRecord writes the changed record to disk, and only then takes it as true.
+func (s *Server) writeRecord(change func(*sessionRecord)) error {
+	// Or a configure and an operation could each write the other's change away.
+	s.recordMu.Lock()
+	defer s.recordMu.Unlock()
+	s.mu.Lock()
+	rec := sessionRecord{Snapshot: s.snapshot, Partial: s.partial, Own: s.own}
+	s.mu.Unlock()
+	change(&rec)
+	data, err := json.Marshal(rec)
 	if err == nil {
 		err = os.MkdirAll(filepath.Dir(s.statePath), 0o700)
 	}
@@ -64,17 +84,17 @@ func (s *Server) record(id string, partial bool) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.snapshot, s.partial = id, partial
+	s.snapshot, s.partial, s.own = rec.Snapshot, rec.Partial, rec.Own
 	return nil
 }
 
 // mustRestore says why what is on disk may not be saved or run from, if it may
 // not. It is called with mu held.
-func (s *Server) mustRestore(c *configuration) error {
+func (s *Server) mustRestore() error {
 	switch {
 	case s.partial:
 		return fmt.Errorf("%w: a restore did not finish, so restore again", errRestoreNeeded)
-	case !c.NewSession && s.snapshot == "":
+	case !s.own && s.snapshot == "":
 		return fmt.Errorf("%w: nothing has been restored here, so restore it", errRestoreNeeded)
 	}
 	return nil
