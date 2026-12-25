@@ -125,7 +125,9 @@ func Apply(ctx context.Context, st *store.Store, d crypt.Domain, root string, id
 	var removed, folders, files, links []Entry
 	for _, e := range entries {
 		switch {
-		case ex.Match(e.Path):
+		case !e.Deleted && ex.MatchEntry(e.Path, e.Mode.IsDir()):
+		// What a deleted one was is not known, only what is here now.
+		case e.Deleted && ex.MatchEntry(e.Path, true):
 		case e.Deleted:
 			removed = append(removed, e)
 		case e.Mode.IsDir():
@@ -151,7 +153,7 @@ func Apply(ctx context.Context, st *store.Store, d crypt.Domain, root string, id
 	// Deletions come first, so that none goes through a link made here, and what
 	// is in a folder goes before the folder.
 	for _, e := range slices.Backward(removed) {
-		if err := step(ctx, e, func() error { return removeDeleted(t, e.Path) }); err != nil {
+		if err := step(ctx, e, func() error { return removeDeleted(t, e.Path, ex) }); err != nil {
 			return err
 		}
 	}
@@ -278,14 +280,15 @@ func checkEmptied(t tree, p string, byPath map[string]*Entry, ex envdiff.Exclude
 	}
 	for _, name := range names {
 		child := p + "/" + name
-		if e := byPath[child]; e == nil || !e.Deleted || ex.Match(child) {
-			return fmt.Errorf("%q would be left in it", child)
-		}
 		st, found, err := find(t, child)
 		if err != nil {
 			return err
 		}
-		if found && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		folder := found && st.Mode&unix.S_IFMT == unix.S_IFDIR
+		if e := byPath[child]; e == nil || !e.Deleted || ex.MatchEntry(child, folder) {
+			return fmt.Errorf("%q would be left in it", child)
+		}
+		if folder {
 			if err := checkEmptied(t, child, byPath, ex); err != nil {
 				return err
 			}
@@ -295,8 +298,8 @@ func checkEmptied(t tree, p string, byPath map[string]*Entry, ex envdiff.Exclude
 }
 
 // removeDeleted removes what is at p. A folder that is not empty by now stays,
-// since it may hold excluded files.
-func removeDeleted(t tree, p string) error {
+// since it may hold excluded files. So does a file that ex names only as a file.
+func removeDeleted(t tree, p string, ex envdiff.Excludes) error {
 	dir, name, err := t.parent(p, false)
 	// Below something that is gone, or is no folder, there is nothing: a link in
 	// the way is not followed.
@@ -317,6 +320,8 @@ func removeDeleted(t tree, p string) error {
 	flags := 0
 	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
 		flags = unix.AT_REMOVEDIR
+	} else if ex.Match(p) {
+		return nil
 	}
 	err = unix.Unlinkat(dir, name, flags)
 	if errors.Is(err, unix.ENOENT) || flags != 0 && (errors.Is(err, unix.ENOTEMPTY) || errors.Is(err, unix.EEXIST)) {

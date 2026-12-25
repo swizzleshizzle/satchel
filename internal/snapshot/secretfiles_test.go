@@ -33,8 +33,12 @@ func TestSecretFilesNeverCaptured(t *testing.T) {
 			require.NoError(t, os.Link(filepath.Join(root, ownSecret), filepath.Join(root, "work/copy")))
 		},
 		"copies left beside it": func(t *testing.T, root string) {
-			for _, end := range []string{"", "~", ".tmp", ".tmp-123", ".tmp.4", ".bak", ".old", ".orig"} {
+			for _, end := range []string{"", "~", ".tmp", ".tmp-123", ".tmp.4", ".bak", ".old", ".orig",
+				".swp", ".swo", ".new", ".prev", ".1", ".2026-01-02", ".~1~"} {
 				put(t, root, ownSecret+end, secret)
+			}
+			for _, end := range []string{"swp", "swx"} {
+				put(t, root, "work/app/.token."+end, secret)
 			}
 		},
 		"a name that reads as a pattern": func(t *testing.T, root string) { put(t, root, oddName, secret) },
@@ -62,6 +66,41 @@ func TestSecretFilesNeverCaptured(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Only files are copies of a file. A folder that is called so is work, and so is
+// what is in it, however it is reached.
+func TestFoldersNamedLikeCopiesAreCaptured(t *testing.T) {
+	st, _ := newStore(t)
+	root := newRoot(t)
+	base := scan(t, root)
+	mine := map[string]string{}
+	for _, end := range []string{"~", ".tmp", ".bak", ".old", ".orig", ".new", ".prev", ".1", ".swp"} {
+		p := ownSecret + end + "/deep/notes"
+		put(t, root, p, "mine")
+		mine[p] = "mine"
+	}
+	put(t, root, "work/data/set", "mine")
+	mine["/work/data/set"] = "mine"
+	link(t, root, ownSecret+".2", "/work/data")
+	idx, err := Capture(ctx, st, domain, root, base, nil, []string{ownSecret})
+	require.NoError(t, err)
+	assert.Equal(t, mine, contents(t, st, idx))
+
+	fresh := newRoot(t)
+	require.NoError(t, Apply(ctx, st, domain, fresh, idx, nil, []string{ownSecret}))
+	for p := range mine {
+		assert.FileExists(t, filepath.Join(fresh, p))
+	}
+
+	// Removing them is work as well.
+	base = scan(t, root)
+	remove(t, root, ownSecret+".old")
+	idx, err = Capture(ctx, st, domain, root, base, nil, []string{ownSecret})
+	require.NoError(t, err)
+	assert.Equal(t, []string{ownSecret + ".old", ownSecret + ".old/deep", ownSecret + ".old/deep/notes"}, paths(idx))
+	require.NoError(t, Apply(ctx, st, domain, fresh, idx, nil, []string{ownSecret}))
+	assert.NoDirExists(t, filepath.Join(fresh, ownSecret+".old"))
 }
 
 func TestSecretFileNeighboursAreCaptured(t *testing.T) {

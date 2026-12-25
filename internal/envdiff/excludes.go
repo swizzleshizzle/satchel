@@ -10,8 +10,12 @@ import (
 )
 
 // Excludes lists paths that are never captured. A pattern is an exact path, a
-// folder ending in "/", or a path.Match glob on the full path.
+// folder ending in "/", or a path.Match glob on the full path. With OnlyFiles
+// before it, it matches no folder, nor what is in one.
 type Excludes []string
+
+// OnlyFiles starts a pattern that no folder matches.
+const OnlyFiles = "file:"
 
 // Credentials lists the secrets among the default excludes. Excluding them by
 // these names is not enough where they can be reached by other names, through a
@@ -30,15 +34,24 @@ func Credentials() Excludes {
 
 // SecretFiles returns the patterns for the files at paths, which the user has
 // said are secrets, and for the copies that programs leave beside such a file.
-// They are to be used as those of Credentials are. A bare star would take in too
+// They are to be used as those of Credentials are. A folder with the name of a
+// copy is work. A bare star would take in too
 // much here: beside a "token" there may be a token.py.
 func SecretFiles(paths []string) Excludes {
 	var ex Excludes
 	for _, p := range paths {
+		dir, base := path.Split(p)
+		hidden := Literal(dir + "." + base) // as vim names it
 		p = Literal(p)
 		// ".tmp-" is also what the agent writes such a file under at first. A
 		// letter may not follow: a token.tmpl is work.
-		ex = append(ex, p, p+"~", p+".tmp", p+".tmp[^a-z]*", p+".bak*", p+".old", p+".orig")
+		ex = append(ex, p)
+		for _, name := range []string{
+			p + "~", p + ".~*~", p + ".tmp", p + ".tmp[^a-z]*", p + ".bak*", p + ".old", p + ".orig",
+			p + ".new", p + ".prev", p + ".[0-9]*", p + ".sw?", hidden + ".sw?",
+		} {
+			ex = append(ex, OnlyFiles+name)
+		}
 	}
 	return ex
 }
@@ -77,13 +90,35 @@ func DefaultExcludes() Excludes {
 
 // Match reports whether p, or any folder above it, matches a pattern. p is a
 // clean absolute path.
-func (e Excludes) Match(p string) bool {
+func (e Excludes) Match(p string) bool { return e.MatchEntry(p, false) }
+
+// MatchEntry is Match for a path that is known to be a folder or not.
+func (e Excludes) MatchEntry(p string, folder bool) bool {
 	for _, pattern := range e {
+		if name, ok := strings.CutPrefix(pattern, OnlyFiles); ok {
+			if !folder && matchFile(name, p) {
+				return true
+			}
+			continue
+		}
 		if matchPattern(strings.TrimSuffix(pattern, "/"), p) {
 			return true
 		}
 	}
 	return false
+}
+
+func matchFile(pattern, p string) bool {
+	// Most files are elsewhere, and this runs for every one.
+	plain := strings.IndexAny(pattern, `*?[\`)
+	if plain < 0 {
+		return p == pattern
+	}
+	if !strings.HasPrefix(p, pattern[:plain]) {
+		return false
+	}
+	ok, err := path.Match(pattern, p)
+	return err == nil && ok
 }
 
 func matchPattern(pattern, p string) bool {
@@ -110,6 +145,7 @@ func matchPattern(pattern, p string) bool {
 // Validate refuses patterns that would silently match nothing.
 func (e Excludes) Validate() error {
 	for _, pattern := range e {
+		pattern = strings.TrimPrefix(pattern, OnlyFiles)
 		if !strings.HasPrefix(pattern, "/") {
 			return fmt.Errorf("exclude pattern %q must start with /", pattern)
 		}

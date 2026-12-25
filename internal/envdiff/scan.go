@@ -200,7 +200,7 @@ func (w *walker) record(folder *os.File, p string, entries []fs.DirEntry) error 
 	}
 	for _, entry := range entries {
 		child := p + "/" + entry.Name()
-		if w.ex.Match(child) {
+		if w.ex.MatchEntry(child, entry.IsDir()) {
 			continue
 		}
 		if err := w.add(fmt.Sprintf("%s/%d/%s", fdDir, folder.Fd(), entry.Name()), child); err != nil {
@@ -334,10 +334,10 @@ func Diff(root string, base BaseIndex, ex Excludes) ([]Change, error) {
 			changes = append(changes, Change{p, Modified, now.Mode.Type()})
 		}
 	}
-	for p := range base {
+	for p, was := range base {
 		// base may come from a scan with fewer excludes; an excluded path must not be deleted.
 		// An index from an earlier version also holds "/", which Scan no longer lists.
-		if _, ok := current[p]; !ok && p != "/" && !ex.Match(p) {
+		if _, ok := current[p]; !ok && p != "/" && !ex.MatchEntry(p, was.Mode.IsDir()) {
 			changes = append(changes, Change{Path: p, Kind: Deleted})
 		}
 	}

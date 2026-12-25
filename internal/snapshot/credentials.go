@@ -67,13 +67,14 @@ func findCredentials(t tree, secretFiles []string) (credentials, error) {
 		}
 	}
 	for _, pattern := range slices.Concat(envdiff.Credentials(), envdiff.SecretFiles(secretFiles)) {
+		pattern, onlyFiles := strings.CutPrefix(pattern, envdiff.OnlyFiles)
 		name := strings.Trim(pattern, "/")
 		if strings.HasSuffix(pattern, "/") {
 			if err := checkOwnFolder(t, "/"+name); err != nil {
 				return credentials{}, fmt.Errorf("find credentials %s: %w", pattern, err)
 			}
 		}
-		if err := c.resolve(t, nil, parts(name, true), 0); err != nil {
+		if err := c.resolve(t, nil, parts(name, true), 0, onlyFiles); err != nil {
 			return credentials{}, fmt.Errorf("find credentials %s: %w", pattern, err)
 		}
 	}
@@ -112,18 +113,29 @@ func checkFile(t tree, p string) error {
 	return nil
 }
 
-// resolve adds to c what the names in todo lead to from the folder at.
-func (c *credentials) resolve(t tree, at []string, todo []part, links int) error {
+// resolve adds to c what the names in todo lead to from the folder at, or with
+// onlyFiles only if that is no folder.
+func (c *credentials) resolve(t tree, at []string, todo []part, links int, onlyFiles bool) error {
 	at, todo, links, err := walk(t, at, todo, links)
 	if err != nil {
 		return err
 	}
+	kind := ""
+	if onlyFiles {
+		kind = envdiff.OnlyFiles
+	}
 	if len(todo) == 0 {
+		if onlyFiles {
+			st, found, err := lookUp(t, "/"+strings.Join(at, "/"))
+			if err != nil || len(at) == 0 || found && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+				return err
+			}
+		}
 		if len(at) == 0 {
 			return errors.New("it leads to the root, which would leave everything out")
 		}
 		p := "/" + strings.Join(at, "/")
-		c.paths = append(c.paths, envdiff.Literal(p))
+		c.paths = append(c.paths, kind+envdiff.Literal(p))
 		return c.remember(t, p)
 	}
 
@@ -138,7 +150,7 @@ func (c *credentials) resolve(t tree, at []string, todo []part, links int) error
 			pattern += "/" + envdiff.Literal(next.name)
 		}
 	}
-	c.paths = append(c.paths, pattern)
+	c.paths = append(c.paths, kind+pattern)
 
 	names, err := list(t, folder)
 	if err != nil {
@@ -151,7 +163,7 @@ func (c *credentials) resolve(t tree, at []string, todo []part, links int) error
 		}
 		if matched {
 			rest := append([]part{{name: name}}, todo[1:]...)
-			if err := c.resolve(t, slices.Clone(at), rest, links); err != nil {
+			if err := c.resolve(t, slices.Clone(at), rest, links, onlyFiles); err != nil {
 				return err
 			}
 		}
