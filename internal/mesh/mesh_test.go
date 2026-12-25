@@ -618,17 +618,35 @@ func TestServiceEndsOnLastingAcceptError(t *testing.T) {
 	assert.ErrorIs(t, serve(t.Context(), closed, func(context.Context, net.Conn) {}), net.ErrClosed)
 }
 
+// recordingBuffer stands for the files tsnet buffers its log in. It gives the
+// uploader nothing to send.
+type recordingBuffer struct{ writes atomic.Int32 }
+
+func (b *recordingBuffer) Write(p []byte) (int, error) {
+	b.writes.Add(1)
+	return len(p), nil
+}
+
+func (b *recordingBuffer) TryReadLine() ([]byte, error) { return nil, nil }
+
+type noNetwork struct{}
+
+func (noNetwork) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("no network in tests")
+}
+
 func TestTailscaleLogsAreOff(t *testing.T) {
 	disableTailscaleLogs()
 	assert.True(t, envknob.NoLogsNoSupport(), "logs would be uploaded")
 
-	// What a logger buffers is what tsnet would write to its files.
-	buffer := logtail.NewMemoryBuffer(10)
-	lg := logtail.NewLogger(logtail.Config{Buffer: buffer, Stderr: io.Discard}, t.Logf)
-	defer lg.Shutdown(t.Context())
+	buffer := &recordingBuffer{}
+	lg := logtail.NewLogger(logtail.Config{
+		Buffer: buffer, Stderr: io.Discard, HTTPC: &http.Client{Transport: noNetwork{}},
+	}, t.Logf)
 	_, err := lg.Write([]byte("a line"))
 	require.NoError(t, err)
-	line, err := buffer.TryReadLine()
-	require.NoError(t, err)
-	assert.Empty(t, line)
+	assert.Zero(t, buffer.writes.Load(), "the line was buffered")
+	ctx, cancel := context.WithTimeout(t.Context(), wait)
+	defer cancel()
+	require.NoError(t, lg.Shutdown(ctx))
 }
