@@ -3,6 +3,7 @@ package move
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -281,4 +282,25 @@ func TestADeviceThatMayBeInUseIsLeftAlone(t *testing.T) {
 		assert.NotContains(t, w.devices, arriving)
 		assert.Equal(t, []string{"local"}, w.holders())
 	})
+}
+
+// Before the machine that has the files is destroyed.
+func TestMovesWarnOfFilesNotSaved(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		w := newWorld(t)
+		move, last := w.toVast, "pause "+home
+		if local {
+			w = newWorld(t).rented()
+			move, last = w.toLocal, "destroy 7"
+		}
+		w.notSaved = []string{"/root/.bashrc"}
+		warned := false
+		w.on[last] = func(context.Context) error {
+			warned = strings.Contains(w.log.String(), "WARNING") && strings.Contains(w.log.String(), "/root/.bashrc")
+			return nil
+		}
+		require.NoError(t, move())
+		w.has(last)
+		assert.True(t, warned, "local: %v", local)
+	}
 }

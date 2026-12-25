@@ -59,6 +59,9 @@ func runSnapshot(ctx context.Context, h home, name string) error {
 		return err
 	}
 	fmt.Fprintln(h.out, st.Snapshot)
+	if warning := st.NotSavedWarning(); warning != "" {
+		fmt.Fprintln(h.errOut, warning)
+	}
 	if before.Job.State == "running" || st.Job.State == "running" {
 		fmt.Fprintln(h.errOut, "WARNING: a job was running, so the newest checkpoint in this snapshot may be incomplete.")
 	}

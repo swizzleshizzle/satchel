@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -21,22 +22,25 @@ const maxVariables = 1 << 20
 // snapshot an earlier host of the session could read it, and pass as this agent.
 //
 // They are looked for where images are known to write such things: anywhere in /etc,
-// and among the files right in / and /root. A file that cannot be read is taken for
-// one.
-func (s *Server) variableFiles() envdiff.Excludes {
-	var found envdiff.Excludes
+// and among the files right in / and /root. One that cannot be read is an error: it
+// may be one of these, and may as well be the user's work.
+func (s *Server) variableFiles() (found []string, err error) {
+	ex := envdiff.DefaultExcludes()
+	var failed []error
 	look := func(path string) {
-		holds, err := s.holdsVariables(path)
-		if errors.Is(err, fs.ErrNotExist) || err == nil && !holds {
-			return
-		}
 		p := "/" + strings.TrimPrefix(strings.TrimPrefix(path, s.Root), "/")
-		if err != nil {
-			log.Printf("not saved: %s, as it cannot be checked for this agent's secrets: %v", clean(p), err)
-		} else {
-			log.Printf("not saved: %s, as it holds a secret of this agent. Put variables of your own in another file", clean(p))
+		if ex.MatchEntry(p, false) {
+			return // it is not saved anyway
 		}
-		found = append(found, envdiff.OnlyFiles+envdiff.Literal(p))
+		holds, err := s.holdsVariables(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			failed = append(failed, fmt.Errorf("check %s for this agent's secrets: %w", clean(p), err))
+		case holds:
+			log.Printf("not saved: %s, as it holds a secret of this agent", clean(p))
+			found = append(found, p)
+		}
 	}
 	// A folder that cannot be read ends the capture, which says so.
 	_ = filepath.WalkDir(filepath.Join(s.Root, "etc"), func(path string, e fs.DirEntry, err error) error {
@@ -53,7 +57,7 @@ func (s *Server) variableFiles() envdiff.Excludes {
 			}
 		}
 	}
-	return found
+	return found, errors.Join(failed...)
 }
 
 func (s *Server) holdsVariables(path string) (bool, error) {

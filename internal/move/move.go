@@ -210,6 +210,9 @@ func (m *Mover) save(ctx context.Context, a AgentAPI) (string, error) {
 	st, err := a.WaitState(ctx, "ready", snapshotWait)
 	// After a failure too: a full replica is a likely cause.
 	m.Data.WarnStorage(ctx)
+	if warning := st.NotSavedWarning(); err == nil && warning != "" {
+		m.say("%s", warning)
+	}
 	return st.Snapshot, err
 }
 

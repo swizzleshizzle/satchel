@@ -1,8 +1,13 @@
 package agent
 
 import (
+	"encoding/json"
 	"io"
 	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -63,4 +68,59 @@ func TestFilesWithTheAgentsVariablesAreNotSaved(t *testing.T) {
 	assert.Contains(t, entries, "/etc/other")
 	assert.Contains(t, entries, "/work/a")
 	assert.NotContains(t, logged.String(), string(testProof))
+}
+
+func TestTheStatusNamesTheFilesNotSaved(t *testing.T) {
+	h := newHarness(t)
+	h.put("etc/os", "x")
+	c := h.serve(allowAll)
+	s := settings(t)
+	s.NewSession = true
+	configure(t, c, s)
+	h.put("root/.bashrc", "alias a=b\nexport SATCHEL_PROOF="+string(testProof))
+	require.NoError(t, c.Snapshot(t.Context()))
+	assert.Equal(t, []string{"/root/.bashrc"}, waitState(t, c, stateReady).NotSaved)
+
+	h.put("root/.bashrc", "alias a=b")
+	require.NoError(t, c.Snapshot(t.Context()))
+	assert.Empty(t, waitState(t, c, stateReady).NotSaved, "it is about the last snapshot")
+}
+
+func TestAFileThatCannotBeReadFailsTheSnapshot(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can read everything")
+	}
+	h := newHarness(t)
+	h.put("etc/os", "x")
+	c := h.serve(allowAll)
+	s := settings(t)
+	s.NewSession = true
+	configure(t, c, s)
+	h.put("root/.bashrc", "alias a=b")
+	require.NoError(t, os.Chmod(filepath.Join(h.root, "root/.bashrc"), 0))
+	require.NoError(t, c.Snapshot(t.Context()))
+	_, err := c.WaitState(t.Context(), stateReady, wait)
+	assert.ErrorContains(t, err, "/root/.bashrc")
+}
+
+// A rented host can answer anything.
+func TestTheFilesNotSavedAreFitToPrint(t *testing.T) {
+	answer, err := json.Marshal(map[string]any{"state": "ready", "notSaved": slices.Repeat([]string{"/a\x1b[2J"}, 500)})
+	require.NoError(t, err)
+	c := newTestClient(at(startAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == provePath {
+			var req proofRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mac, _ := testProof.Answer(req.Nonce, testPeer)
+			writeReply(w, http.StatusOK, proofReply{mac})
+			return
+		}
+		_, _ = w.Write(answer)
+	}))))
+	st, err := c.Status(t.Context())
+	require.NoError(t, err)
+	assert.NotContains(t, st.NotSavedWarning(), "\x1b")
+	assert.Less(t, len(st.NotSavedWarning()), 2000)
+	assert.Contains(t, st.NotSavedWarning(), "480 more")
+	assert.Empty(t, Status{}.NotSavedWarning())
 }

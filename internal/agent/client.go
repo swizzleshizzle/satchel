@@ -323,6 +323,9 @@ func (c *Client) status(ctx context.Context) (Status, error) {
 	}
 	st.Session, st.Hostname, st.Job.State = clean(st.Session), clean(st.Hostname), clean(st.Job.State)
 	st.Holder = clean(st.Holder)
+	for i := range st.NotSaved {
+		st.NotSaved[i] = clean(st.NotSaved[i])
+	}
 	if st.Error != nil {
 		st.Error.Message = clean(st.Error.Message)
 	}

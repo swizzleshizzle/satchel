@@ -67,6 +67,8 @@ type world struct {
 	m   *Mover
 	log bytes.Buffer
 
+	notSaved []string // what the agents say that a snapshot lacks
+
 	mu     sync.Mutex
 	events []string
 	// on replaces what an event returns; the event then changes nothing if it
@@ -775,7 +777,7 @@ func (p *peer) WaitState(ctx context.Context, want string, _ time.Duration) (age
 	if err != nil {
 		return agent.Status{}, err
 	}
-	return agent.Status{State: want, Snapshot: x.snapshot}, nil
+	return agent.Status{State: want, Snapshot: x.snapshot, NotSaved: p.w.notSaved}, nil
 }
 func (p *peer) StopJob(ctx context.Context) (bool, error) {
 	x, err := p.ask(ctx, "stop")
