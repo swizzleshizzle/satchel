@@ -168,3 +168,11 @@ func TestFilesThatAreNoRecordsAreSkipped(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, all, 1)
 }
+
+func TestTheLossOfARentedMachinesRecordSaysWhatStillWorks(t *testing.T) {
+	s := New(t.TempDir())
+	_, err := s.Known("demo", "vast:7").Secrets()
+	assert.ErrorContains(t, err, "your own ssh into the session still works")
+	_, err = s.Known("demo", Local).Secrets()
+	assert.NotContains(t, err.Error(), "ssh")
+}

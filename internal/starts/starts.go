@@ -279,11 +279,15 @@ func (k known) Secrets() (map[string]proof.Secret, error) {
 	if len(secrets) > 0 {
 		return secrets, nil
 	}
-	where := k.holder
-	if where == "" {
+	where, still := k.holder, ""
+	switch k.holder {
+	case Local:
+	case "":
 		where = "any machine"
+	default:
+		still = ". While that machine runs, your own ssh into the session still works, so copy your work out before you destroy it"
 	}
-	return nil, fmt.Errorf("%w (session %q on %s, looked for in %s)", proof.ErrUnknown, k.name, where, k.store.dir)
+	return nil, fmt.Errorf("%w (session %q on %s, looked for in %s)%s", proof.ErrUnknown, k.name, where, k.store.dir, still)
 }
 
 func (k known) Proven(id, device string) error {
