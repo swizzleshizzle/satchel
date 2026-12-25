@@ -265,6 +265,17 @@ func (s *Store) All() (map[string][]Start, error) {
 	return all, errors.Join(failed...)
 }
 
+// HasDevice reports whether an agent of any session has proved itself from device.
+func (s *Store) HasDevice(device string) (bool, error) {
+	all, err := s.All()
+	for _, of := range all {
+		if slices.ContainsFunc(of, func(st Start) bool { return slices.Contains(st.Devices, device) }) {
+			return true, nil
+		}
+	}
+	return false, err
+}
+
 // Known is the session's agents on holder, for a client that is to talk to no
 // other. A holder of "" means that it is unknown: then it is the only one that is
 // noted, and none if there are more, as one of them may be an earlier host. It

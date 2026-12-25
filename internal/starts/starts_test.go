@@ -191,3 +191,17 @@ func TestLeftoversOfAKillAreRemoved(t *testing.T) {
 		assert.NoFileExists(t, left, what)
 	}
 }
+
+func TestDevicesOnRecord(t *testing.T) {
+	s := New(t.TempDir())
+	require.NoError(t, s.Add("demo", Start{ID: "a", Secret: proof.New(), Devices: []string{"n1", "n2"}}))
+	require.NoError(t, s.Add("other", Start{ID: "b", Secret: proof.New(), Devices: []string{"n3"}}))
+	for device, want := range map[string]bool{"n1": true, "n2": true, "n3": true, "n4": false} {
+		got, err := s.HasDevice(device)
+		require.NoError(t, err)
+		assert.Equal(t, want, got, device)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(s.dir, "demo", "a"), []byte("{}"), 0o600))
+	_, err := s.HasDevice("n1")
+	assert.Error(t, err)
+}

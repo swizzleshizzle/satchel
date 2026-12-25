@@ -51,6 +51,10 @@ type API struct {
 	BaseURL string
 	Tailnet string
 	HTTP    *http.Client
+	// OnRecord reports whether the device with this ID has proved to be an agent
+	// that home started. Without it DeleteDeviceByHostname finds a device only by
+	// the very hostname.
+	OnRecord func(id string) (bool, error)
 }
 
 // NewAPI returns an API authenticated as the OAuth client in tc. It contacts
@@ -296,6 +300,11 @@ func (a *API) SessionDevices(ctx context.Context) ([]SessionDevice, error) {
 // DeleteDeviceByHostname removes the session devices called hostname; it is not
 // an error if there are none. A device of that name without the session tag is
 // one of the user's own machines: it is left alone and reported as an error.
+//
+// Tailscale makes a device's name from a cleaned form of its hostname, so one that
+// spells it differently keeps the name from an agent too. Such a session device is
+// removed as well, unless it is on record: it may be another agent's, and is
+// deleted by its ID when that is given up.
 func (a *API) DeleteDeviceByHostname(ctx context.Context, hostname string) error {
 	if hostname == "" {
 		return errors.New("delete tailnet device: no hostname")
@@ -306,7 +315,7 @@ func (a *API) DeleteDeviceByHostname(ctx context.Context, hostname string) error
 	}
 	var errs []error
 	for _, d := range devices {
-		if d.Hostname != hostname {
+		if d.Hostname != hostname && !a.squats(d, hostname) {
 			continue
 		}
 		if !slices.Contains(d.Tags, tagSession) {
@@ -326,6 +335,18 @@ func (a *API) DeleteDeviceByHostname(ctx context.Context, hostname string) error
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// squats reports whether d is a session device that nobody knows and that has the
+// name of hostname in the tailnet.
+func (a *API) squats(d device, hostname string) bool {
+	name, _, _ := strings.Cut(d.Name, ".")
+	if a.OnRecord == nil || d.NodeID == "" || !strings.EqualFold(name, hostname) || !slices.Contains(d.Tags, tagSession) {
+		return false
+	}
+	known, err := a.OnRecord(d.NodeID)
+	// If that cannot be told, the device may be an agent's.
+	return err == nil && !known
 }
 
 // deleteDevice removes the device with this ID, which must be a session's. One

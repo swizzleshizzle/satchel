@@ -741,3 +741,40 @@ func TestATokenIsNotWaitedForPastTheContext(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(start), 2*time.Second)
 }
+
+// Tailscale makes the name in the tailnet from a cleaned form of the hostname, so
+// another spelling holds the same name.
+func TestDeleteDeviceByHostnameFindsOtherSpellings(t *testing.T) {
+	for what, c := range map[string]struct {
+		device  string
+		onFile  string
+		unread  bool
+		deleted bool
+	}{
+		"another spelling":   {`"hostname":"Satchel_Demo","name":"satchel-demo.example.ts.net","tags":["tag:satchel"]`, "", false, true},
+		"on record":          {`"hostname":"Satchel_Demo","name":"satchel-demo.example.ts.net","tags":["tag:satchel"]`, "n1", false, false},
+		"records unreadable": {`"hostname":"Satchel_Demo","name":"satchel-demo.example.ts.net","tags":["tag:satchel"]`, "", true, false},
+		"the user's":         {`"hostname":"Satchel_Demo","name":"satchel-demo.example.ts.net"`, "", false, false},
+		"another name":       {`"hostname":"Satchel_Demo","name":"satchel-demo-1.example.ts.net","tags":["tag:satchel"]`, "", false, false},
+		"the very hostname":  {`"hostname":"satchel-demo","name":"satchel-demo-1.example.ts.net","tags":["tag:satchel"]`, "n1", true, true},
+	} {
+		t.Run(what, func(t *testing.T) {
+			deleted := false
+			a := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					deleted = true
+					return
+				}
+				io.WriteString(w, `{"devices":[{"nodeId":"n1",`+c.device+`}]}`)
+			})
+			a.OnRecord = func(id string) (bool, error) {
+				if c.unread {
+					return false, errors.New("damaged")
+				}
+				return id == c.onFile, nil
+			}
+			require.NoError(t, a.DeleteDeviceByHostname(t.Context(), "satchel-demo"))
+			assert.Equal(t, c.deleted, deleted)
+		})
+	}
+}
