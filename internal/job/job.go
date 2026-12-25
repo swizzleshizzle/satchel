@@ -25,8 +25,9 @@ const (
 	defaultWorkDir     = "/work"
 	defaultStopTimeout = 10 * time.Minute
 
-	// defaultGrace is how long processes left behind by a main process that
-	// exited on its own terms get to finish saving before Stop signals them.
+	// defaultGrace is how long Stop waits before it signals an orphan that may
+	// still be saving: one left by a main process that exited on its own terms,
+	// or one orphaned later.
 	defaultGrace = 30 * time.Second
 	// pollInterval is how often leftover processes are looked for.
 	pollInterval = 50 * time.Millisecond
