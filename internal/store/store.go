@@ -374,6 +374,16 @@ func (s *Store) PutChunk(ctx context.Context, d crypt.Domain, plain []byte) (cry
 	return id, nil
 }
 
+// readCopy is r.Get, but that a copy too large to be satchel's is returned as an
+// empty one, which is not valid either: the replica did answer.
+func readCopy(ctx context.Context, r backend.Backend, name string) ([]byte, error) {
+	sealed, err := r.Get(ctx, name)
+	if errors.Is(err, backend.ErrTooLarge) {
+		return nil, nil
+	}
+	return sealed, err
+}
+
 // readValid tries the replicas in order until valid accepts a copy, then, if
 // repair is set, rewrites the missing and invalid copies on the replicas before
 // it. Only an object that is never rewritten may be repaired: a newer value can
@@ -386,7 +396,7 @@ func (s *Store) readValid(ctx context.Context, name string, repair bool, valid f
 	var unanswered error
 	invalid := false
 	for _, r := range s.replicas {
-		sealed, err := r.Get(ctx, name)
+		sealed, err := readCopy(ctx, r, name)
 		switch {
 		case errors.Is(err, backend.ErrNotFound):
 			bad = append(bad, r)
@@ -686,9 +696,13 @@ func (s *Store) PutSealed(ctx context.Context, d crypt.Domain, name string, v an
 	if err != nil {
 		return fmt.Errorf("encode %q: %w", name, err)
 	}
+	sealed := d.Seal(crypt.ObjectPlace(name), data)
+	if len(sealed) > backend.MaxObject {
+		return fmt.Errorf("write %q: %w", name, backend.ErrTooLarge) // and could not be read again
+	}
 	targets := slices.Clone(s.replicas)
 	slices.Reverse(targets)
-	return s.write(ctx, name, d.Seal(crypt.ObjectPlace(name), data), targets...)
+	return s.write(ctx, name, sealed, targets...)
 }
 
 // GetSealed decodes into v what PutSealed stored under name. It returns
@@ -729,7 +743,7 @@ func (s *Store) CheckSealed(ctx context.Context, d crypt.Domain, name string) (S
 	var good []byte
 	var bad []backend.Backend
 	for _, r := range s.replicas {
-		sealed, err := r.Get(ctx, name)
+		sealed, err := readCopy(ctx, r, name)
 		if errors.Is(err, backend.ErrNotFound) {
 			bad = append(bad, r)
 			continue
@@ -877,7 +891,7 @@ func (c *checker) chunk(ctx context.Context, d crypt.Domain, id crypt.ID) (lost 
 	var good []byte
 	var missing, corrupt []backend.Backend
 	for _, r := range c.store.replicas {
-		sealed, err := r.Get(ctx, name)
+		sealed, err := readCopy(ctx, r, name)
 		if errors.Is(err, backend.ErrNotFound) {
 			missing = append(missing, r)
 			continue

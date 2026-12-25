@@ -199,17 +199,30 @@ func writeAtomic(ctx context.Context, path string, data []byte, own func(*os.Fil
 	return os.Rename(f.Name(), path)
 }
 
-// Get returns the content of the object, or ErrNotFound.
+// Get returns the content of the object, or ErrNotFound or ErrTooLarge.
 func (l *Local) Get(ctx context.Context, name string) ([]byte, error) {
 	path, err := l.stat(ctx, name)
 	if err != nil {
 		return nil, l.fail("get", name, err)
 	}
-	data, err := os.ReadFile(path)
+	data, err := readFile(path)
 	if err != nil {
 		return nil, l.fail("get", name, err)
 	}
 	return data, nil
+}
+
+func readFile(path string) (data []byte, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return readObject(f, info.Size())
 }
 
 // Exists reports whether there is an object with this name.

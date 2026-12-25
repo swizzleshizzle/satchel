@@ -1541,3 +1541,51 @@ func TestASealedObjectIsNoChunk(t *testing.T) {
 	_, err := s.GetChunk(ctx, domain, id)
 	assert.ErrorIs(t, err, ErrCorrupt)
 }
+
+// One planted on a replica must not keep the good copy from being read, nor the
+// check from repairing it.
+func TestAnOversizedCopyIsABadCopy(t *testing.T) {
+	s, home, cloud := pair(t, -1)
+	id, err := s.PutChunk(ctx, domain, []byte("precious"))
+	require.NoError(t, err)
+	const manifest = "snapshots/demo/a"
+	require.NoError(t, s.PutSealed(ctx, domain, manifest, "value"))
+	good := stored(t, cloud)
+	plant := func() {
+		for name := range good {
+			raw(t, home, name, make([]byte, backend.MaxObject+1))
+		}
+	}
+
+	plant()
+	got, err := s.GetChunk(ctx, domain, id)
+	require.NoError(t, err)
+	assert.Equal(t, "precious", string(got))
+	var value string
+	require.NoError(t, s.GetSealed(ctx, domain, manifest, &value))
+	assert.Equal(t, "value", value)
+	assert.Equal(t, good, stored(t, home))
+
+	plant()
+	health, err := s.Check(ctx, domain, []crypt.ID{id})
+	require.NoError(t, err)
+	assert.Equal(t, Health{Replicas: 2, Chunks: 1, FullyReplicated: 1, Repaired: 1, MinCopies: 2}, health)
+	copies, err := s.CheckSealed(ctx, domain, manifest)
+	require.NoError(t, err)
+	assert.Equal(t, SealedCopies{Valid: 2}, copies)
+	assert.Equal(t, good, stored(t, home))
+
+	for _, f := range []*fake{home, cloud} {
+		raw(t, f, chunkName(id), make([]byte, backend.MaxObject+1))
+	}
+	_, err = s.GetChunk(ctx, domain, id)
+	assert.ErrorIs(t, err, ErrCorrupt)
+}
+
+func TestPutSealedRefusesWhatCouldNotBeReadAgain(t *testing.T) {
+	s, home, cloud := pair(t, -1)
+	err := s.PutSealed(ctx, domain, "snapshots/demo/a", strings.Repeat("x", backend.MaxObject))
+	assert.ErrorIs(t, err, backend.ErrTooLarge)
+	assert.Empty(t, stored(t, home))
+	assert.Empty(t, stored(t, cloud))
+}

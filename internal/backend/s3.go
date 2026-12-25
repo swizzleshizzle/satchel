@@ -104,7 +104,7 @@ func (s *S3) Put(ctx context.Context, name string, data []byte) error {
 	return nil
 }
 
-// Get returns the content of the object, or ErrNotFound.
+// Get returns the content of the object, or ErrNotFound or ErrTooLarge.
 func (s *S3) Get(ctx context.Context, name string) (data []byte, err error) {
 	body, size, err := s.open(ctx, name)
 	if err != nil {
@@ -115,12 +115,8 @@ func (s *S3) Get(ctx context.Context, name string) (data []byte, err error) {
 			data, err = nil, s.fail("get", name, closeErr)
 		}
 	}()
-	data, err = io.ReadAll(body)
 	// A size of -1 means the server did not give one.
-	if err == nil && size >= 0 && int64(len(data)) != size {
-		err = fmt.Errorf("got %d of %d bytes: %w", len(data), size, io.ErrUnexpectedEOF)
-	}
-	if err != nil {
+	if data, err = readObject(body, size); err != nil {
 		return nil, s.fail("get", name, err)
 	}
 	return data, nil

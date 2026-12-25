@@ -726,6 +726,69 @@ func TestS3GetSizedReadsNoMoreThanItHasTo(t *testing.T) {
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
 
+// Any rented machine so far may have put something there.
+func TestGetReadsNoMoreThanAnObjectCanBe(t *testing.T) {
+	ctx := context.Background()
+	for name, open := range map[string]func(*testing.T) Backend{
+		"local": func(t *testing.T) Backend { return NewLocal("home", t.TempDir()) },
+		"s3":    func(t *testing.T) Backend { return newTestS3(t, newFake(t, nil)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := open(t)
+			require.NoError(t, b.Put(ctx, "chunks/ab/most", make([]byte, MaxObject)))
+			got, err := b.Get(ctx, "chunks/ab/most")
+			require.NoError(t, err)
+			assert.Len(t, got, MaxObject)
+
+			require.NoError(t, b.Put(ctx, "chunks/ab/more", make([]byte, MaxObject+1)))
+			got, err = b.Get(ctx, "chunks/ab/more")
+			assert.ErrorIs(t, err, ErrTooLarge)
+			assert.NotErrorIs(t, err, ErrNotFound)
+			assert.Zero(t, len(got))
+		})
+	}
+
+	const huge = 128 << 20
+	for name, declared := range map[string]bool{"declared": true, "not declared": false} {
+		var sent atomic.Int64
+		url := newFake(t, func(http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if declared {
+					w.Header().Set("Content-Length", strconv.Itoa(huge))
+				}
+				w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+				for range huge >> 20 {
+					n, err := w.Write(make([]byte, 1<<20))
+					sent.Add(int64(n))
+					if err != nil {
+						return
+					}
+				}
+			})
+		})
+		got, err := newTestS3(t, url).Get(ctx, "chunks/ab/abcd")
+		assert.ErrorIs(t, err, ErrTooLarge, name)
+		assert.Zero(t, len(got), name)
+		// What the network's buffers take is sent all the same.
+		assert.Less(t, sent.Load(), int64(huge/2), name)
+	}
+}
+
+func TestS3GetWithoutADeclaredSize(t *testing.T) {
+	url := newFake(t, func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+			for range 2 {
+				io.WriteString(w, "half")
+				w.(http.Flusher).Flush()
+			}
+		})
+	})
+	got, err := newTestS3(t, url).Get(context.Background(), "chunks/ab/abcd")
+	require.NoError(t, err)
+	assert.Equal(t, "halfhalf", string(got))
+}
+
 func TestS3PresignGet(t *testing.T) {
 	ctx := context.Background()
 	b := newTestS3(t, newFake(t, nil))

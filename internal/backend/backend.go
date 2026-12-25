@@ -5,8 +5,22 @@ package backend
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"time"
+
+	"github.com/restic/chunker"
+
+	"satchel/internal/crypt"
 )
+
+// MaxObject is the most bytes that Get reads: the largest chunk, sealed. No other
+// sealed object comes near it, and satchel's own binary is not read with Get.
+const MaxObject = chunker.MaxSize + crypt.Overhead
+
+// ErrTooLarge reports an object of more than MaxObject bytes, which satchel
+// cannot have written.
+var ErrTooLarge = errors.New("object is larger than any of satchel's")
 
 // ErrNotFound reports that no object has the requested name. Any other failure,
 // such as a refused request, is a different error.
@@ -21,6 +35,8 @@ var ErrOtherSize = errors.New("object has another size")
 type Backend interface {
 	Name() string
 	Put(ctx context.Context, name string, data []byte) error
+	// Get returns ErrTooLarge for an object larger than MaxObject, having read no
+	// more than that.
 	Get(ctx context.Context, name string) ([]byte, error)
 	Exists(ctx context.Context, name string) (bool, error)
 	// List returns, sorted, the names that start with prefix. The prefix is a
@@ -42,3 +58,21 @@ var (
 	_ Backend   = (*S3)(nil)
 	_ Presigner = (*S3)(nil)
 )
+
+// readObject reads all of r, which says that it holds size bytes, or -1 if it
+// does not say. What it says is not relied on.
+func readObject(r io.Reader, size int64) ([]byte, error) {
+	if size > MaxObject {
+		return nil, ErrTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(r, MaxObject+1))
+	switch {
+	case err != nil:
+		return nil, err
+	case len(data) > MaxObject:
+		return nil, ErrTooLarge
+	case size >= 0 && int64(len(data)) != size:
+		return nil, fmt.Errorf("got %d of %d bytes: %w", len(data), size, io.ErrUnexpectedEOF)
+	}
+	return data, nil
+}
