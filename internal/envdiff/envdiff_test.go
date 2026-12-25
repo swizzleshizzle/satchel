@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -265,6 +266,13 @@ func TestScanSurvivesJSONRoundTrip(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &back))
 
 	assert.Equal(t, idx, back)
+	// Ordinary names are stored exactly as the default encoding would store them.
+	plain := BaseIndex{"/a": {Mode: 0o644, Size: 1, Link: "b"}}
+	want, err := json.Marshal(map[string]FileStat(plain))
+	require.NoError(t, err)
+	got, err := json.Marshal(plain)
+	require.NoError(t, err)
+	assert.Equal(t, string(want), string(got))
 	assert.Empty(t, diff(t, root, back, nil))
 }
 
@@ -306,4 +314,60 @@ func TestScanFailsOnBadRoot(t *testing.T) {
 	assert.ErrorIs(t, err, fs.ErrNotExist)
 	_, err = Scan(filepath.Join(dir, "file"), nil)
 	assert.ErrorContains(t, err, "not a folder")
+}
+
+func TestScanSkipsVanishingEntries(t *testing.T) {
+	// A session keeps writing while it is scanned.
+	root := t.TempDir()
+	put(t, root, "stable", "x")
+	churn := filepath.Join(root, "churn")
+
+	stop, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		// Each name keeps its type, so "not found" is the only error the scan can meet.
+		cycle := func() error {
+			for i := range 20 {
+				dir := filepath.Join(churn, strconv.Itoa(i))
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					return err
+				}
+				if err := os.WriteFile(filepath.Join(dir, "f"), nil, 0o644); err != nil {
+					return err
+				}
+				if err := os.Symlink("f", filepath.Join(dir, "l")); err != nil {
+					return err
+				}
+			}
+			return os.RemoveAll(churn)
+		}
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			if err := cycle(); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		assert.NoError(t, <-done)
+	}()
+
+	for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); {
+		idx, err := Scan(root, nil)
+		require.NoError(t, err)
+		require.Contains(t, idx, "/stable")
+	}
+}
+
+func TestMatchDoesNotAllocate(t *testing.T) {
+	ex := DefaultExcludes()
+	assert.Zero(t, testing.AllocsPerRun(100, func() {
+		ex.Match("/usr/lib/python3/dist-packages/pkg/module.py")
+	}))
 }
