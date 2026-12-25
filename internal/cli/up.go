@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -456,7 +457,23 @@ func (h home) checkGone(ctx context.Context, name, holder string) error {
 	if h.rentals == nil {
 		return fmt.Errorf("%s: there is no api_key under [vast] in the config, so it cannot be asked about", refuse)
 	}
-	switch in, err := h.rentals.Get(ctx, id); {
+	known, err := h.checkOthersGone(ctx, name, holder, refuse)
+	if err != nil {
+		return err
+	}
+	in, err := h.rentals.Get(ctx, id)
+	if !known && (err == nil || errors.Is(err, vast.ErrNoInstance)) {
+		owner, ok := move.LabelSession(in.Label)
+		if anothers := ok && owner != name; anothers || err != nil {
+			fmt.Fprintf(h.out, "WARNING: satchel has no record of starting instance %d for %q, though the lease names it. If the "+
+				"session was on another machine, that may still be billing: look in the Vast console for one labelled "+
+				"satchel-%s-...\n", id, name, name)
+			if anothers {
+				return nil // whatever it does, it does not run this session
+			}
+		}
+	}
+	switch {
 	case errors.Is(err, vast.ErrNoInstance):
 		fmt.Fprintf(h.out, "Instance %d is gone. Work done on it since its last snapshot is lost.\n", id)
 	case err != nil:
@@ -469,6 +486,33 @@ func (h home) checkGone(ctx context.Context, name, holder string) error {
 			name, move.WayOut(h.starts, holder, name))
 	}
 	return nil
+}
+
+// checkOthersGone refuses if a machine that home started for the session is still
+// there, but for the one that the lease names: a rented host can have written
+// another's number into it. known is whether home started the one named.
+func (h home) checkOthersGone(ctx context.Context, name, holder, refuse string) (known bool, err error) {
+	all, err := h.starts.Of(name)
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", refuse, err)
+	}
+	named := func(st starts.Start) bool { return st.Holder == holder }
+	known = slices.ContainsFunc(all, named)
+	others := slices.DeleteFunc(all, func(st starts.Start) bool { return named(st) || starts.Here(st) })
+	if len(others) == 0 {
+		return known, nil
+	}
+	there, err := h.rentals.List(ctx)
+	if err != nil {
+		return false, fmt.Errorf("%s: could not ask Vast about the machines started for it: %w", refuse, err)
+	}
+	for _, in := range there {
+		if !in.Dead() && slices.ContainsFunc(others, starts.Rented(in.ID, in.Label)) {
+			return false, fmt.Errorf("%s: satchel also started instance %d for it, which is still there and may be the one that "+
+				"has the session. If nothing on it is needed, `satchel destroy %d` ends it; then run this again", refuse, in.ID, in.ID)
+		}
+	}
+	return known, nil
 }
 
 // takeBack makes sure of the lease for a container that is here, as after a move

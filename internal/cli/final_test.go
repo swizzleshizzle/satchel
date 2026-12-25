@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -318,5 +319,63 @@ func TestCapsOfOneAccountAreAddedUp(t *testing.T) {
 			assert.Contains(t, out.String(), "a and b")
 			assert.Contains(t, out.String(), "18.0 GB")
 		}
+	}
+}
+
+// fleet is the machines on a Vast account.
+type fleet struct {
+	move.Provider
+	all []vast.Instance
+}
+
+func (f fleet) List(context.Context) ([]vast.Instance, error) { return f.all, nil }
+func (f fleet) Get(_ context.Context, id int64) (vast.Instance, error) {
+	for _, in := range f.all {
+		if in.ID == id {
+			return in, nil
+		}
+	}
+	return vast.Instance{}, vast.ErrNoInstance
+}
+
+// The host can have written the number of a machine that is gone into the lease,
+// or of another session's, while the one that it is runs on.
+func TestTakeOverLooksForTheMachineThatHomeStarted(t *testing.T) {
+	ours := vast.Instance{ID: 7, Label: "satchel-demo-0badcafe", Status: "running"}
+	others := vast.Instance{ID: 9, Label: "satchel-other-0011aabb", Status: "running"}
+	for name, c := range map[string]struct {
+		lease   string
+		there   []vast.Instance
+		unknown bool // home has no record of a start
+		refusal string
+		warned  bool
+	}{
+		"ours runs on":            {"vast:999", []vast.Instance{ours}, false, "instance 7", false},
+		"beside another's":        {"vast:9", []vast.Instance{ours, others}, false, "instance 7", false},
+		"ours is gone":            {"vast:999", nil, false, "", true},
+		"only another's is there": {"vast:9", []vast.Instance{others}, false, "", true},
+		"no record":               {"vast:999", nil, true, "", true},
+		"no record, but ours":     {"vast:7", []vast.Instance{ours}, true, "running", false},
+		"as it should be":         {"vast:7", nil, false, "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.lease(c.lease)
+			r.save(r.h.config.BaseImage)
+			r.h.rentals = fleet{all: c.there}
+			if !c.unknown {
+				r.started("satchel-demo-0badcafe", "vast:7")
+			}
+			err := r.up(true)
+			if c.refusal != "" {
+				assert.ErrorContains(t, err, c.refusal)
+				assert.ErrorContains(t, err, "not taken over")
+				assert.Equal(t, c.lease, r.holder())
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "local", r.holder())
+			assert.Equal(t, c.warned, strings.Contains(r.out.String(), "WARNING: satchel has no record of starting"), r.out.String())
+		})
 	}
 }
