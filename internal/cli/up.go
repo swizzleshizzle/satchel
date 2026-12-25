@@ -482,7 +482,7 @@ func (h home) checkGone(ctx context.Context, name, holder string) error {
 		fmt.Fprintf(h.out, "Instance %d is %s. Work done on it since its last snapshot is lost; `satchel destroy %d` "+
 			"ends it once the session is here.\n", id, in.Status, id)
 	default:
-		return fmt.Errorf("%s: Vast says it is %s. `satchel move %s --to local` brings it back. %s", refuse, in.Status,
+		return fmt.Errorf("%s: Vast says it is %q. `satchel move %s --to local` brings it back. %s", refuse, in.Status,
 			name, move.WayOut(h.starts, holder, name))
 	}
 	return nil

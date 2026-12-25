@@ -379,3 +379,12 @@ func TestTakeOverLooksForTheMachineThatHomeStarted(t *testing.T) {
 		})
 	}
 }
+
+func TestAStatusFromVastCannotSteerTheTerminal(t *testing.T) {
+	r := newRig(t)
+	r.lease("vast:7")
+	r.h.rentals = rented{in: vast.Instance{ID: 7, Status: "run\x1b[2Jning\nReady"}}
+	err := r.up(true)
+	assert.ErrorContains(t, err, `run\x1b[2Jning\nReady`)
+	assert.NotContains(t, err.Error(), "\x1b")
+}
