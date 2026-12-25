@@ -59,7 +59,7 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 **What moves and what doesn't**
 
 - Hard links become separate files, sparse files come back at full size, and extended attributes are lost.
-- Files that hold another tool's credentials never travel: `/root/.ssh`, `.netrc`, `.git-credentials`, the Hugging Face token and SSH host keys. Log in again after a move. Claude Code's login is the exception: it is sent separately and kept in memory.
+- Files that hold another tool's credentials never travel: `/root/.ssh`, `.netrc`, `.git-credentials`, the Hugging Face token and SSH host keys. Log in again after a move. Claude Code's login is the exception, with any file you add to `secret_files`: these never enter a snapshot. A move sends them separately. A rented machine keeps them in memory only, and your home machine on disk.
 - `/tmp`, `/var/tmp`, `/mnt`, `/media`, the apt package cache and the Hugging Face download cache (`/root/.cache/huggingface/hub`) are not saved. Models and dataset files in it are downloaded again on the new machine.
 
 **Jobs**
@@ -74,7 +74,7 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 - A session with a very busy home folder may fail to save with `filesystem kept changing during the scan`. Try again when it's quieter.
 - `satchel move` was tested end to end against a stand-in for Vast on the home server, not yet with a paid rental.
 - One home machine per store. Two home machines sharing a bucket are not protected from each other.
-- Sessions' SSH offers a shell and commands only: no `scp`, `sftp` or port forwarding.
+- Sessions' SSH forwards ports only to the session's own `localhost`. Remote (`-R`), agent and X11 forwarding are refused. VS Code Remote-SSH should work, but has not been tried with a real VS Code yet.
 
 **Security**
 

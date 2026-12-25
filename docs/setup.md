@@ -113,7 +113,7 @@ Other settings you may want to change:
 | `shm_gb` | 2 | shared memory of a session on the home machine |
 | `disk_gb` | 100 | disk to rent on Vast |
 | `forward_ports` | `[8888, 6006]` | ports of a session you can reach (Jupyter, TensorBoard) |
-| `secret_files` | Claude Code's login | files that a move sends separately and keeps in memory on the new machine. Adding a file here does **not** keep it out of your stored snapshots |
+| `secret_files` | Claude Code's login | secrets, by full path, that never enter a snapshot. A move sends them separately; a rented machine keeps them in memory only. List files, not folders. Copies beside such a file that end in `~`, `.old` or `.orig`, or go on with `.tmp` or `.bak`, are left out too. If you set this, repeat Claude Code's login (`/root/.claude/.credentials.json`) to keep it in the list |
 | `limit_gb` (per replica) | 9 for `s3`, none for `local` | storage cap, see the [README](../README.md#how-your-data-is-kept) |
 
 ## 5. The client PC
@@ -148,15 +148,23 @@ The first `new` can take a while: the image may have to be downloaded, and the s
 
 Work in `/work`. Programs you install and files you change anywhere in the session are saved with it, except the [ones listed in the README](../README.md#limits-of-this-first-version).
 
-The session's SSH gives you a shell and runs commands. It has **no `scp`, `sftp` or port forwarding**, so editors that connect over SSH forwarding, such as VS Code Remote-SSH, do not work with it. To copy a folder in, send it through `tar`. From a bash shell that can reach the session:
+To copy files in and out, use `scp` or `sftp`:
 
 ```bash
-tar -C examples -cf - finetune | ssh root@satchel-demo tar -C /work -xf -
+scp -r examples/finetune root@satchel-demo:/work/
 ```
 
-In Windows, run that line in Command Prompt (`cmd`), not PowerShell, which can damage binary data in a pipe.
+This needs `scp` from OpenSSH 9.0 or newer (`ssh -V` shows the version). An older one needs an `scp` program in the session too, which the default image doesn't have: use `sftp`, or run `apt-get update && apt-get install -y openssh-client` in the session.
 
-Ports 8888 and 6006 are reached by name, for example `http://satchel-demo:8888`.
+Ports 8888 and 6006 are reached by name, for example `http://satchel-demo:8888`. For any other port, forward it over SSH: with `ssh -L 5000:localhost:5000 root@satchel-demo`, the session's port 5000 is at `localhost:5000` on your PC. Only the session's own `localhost` can be forwarded to.
+
+### VS Code
+
+1. Install the Remote - SSH extension.
+2. Run "Remote-SSH: Connect to Host..." from the command palette and enter `root@satchel-demo`.
+3. Open the folder `/work`.
+
+**This hasn't been tried with a real VS Code yet.** The default image has neither `curl` nor `wget`, so VS Code has to copy its server into the session from your PC. If that fails, run `apt-get update && apt-get install -y wget openssh-client` in the session and connect again.
 
 ### Claude Code
 
@@ -213,7 +221,7 @@ A move that fails by itself rolls back the same way. If it could not finish the 
 
 If `satchel ls` shows `vast:<id>` as the holder, the session lives on that machine: `satchel move demo --to local` brings it back. If a command refuses because of a leftover container, its message says what to do.
 
-**`satchel up demo --take-over`** is for a rented machine that is gone. satchel asks Vast first, and refuses while the machine still exists and can run. It starts the last snapshot here, and **you lose the work done since that snapshot**.
+**`satchel up demo --take-over`** is for a rented machine that is gone. satchel asks Vast first, and refuses while the machine still exists and can run. It starts the last snapshot here, and **you lose the work done since that snapshot**. You also have to log in to Claude Code again.
 
 ## After a reboot
 
@@ -224,4 +232,4 @@ satchel up demo     # starts the stopped container; nothing is restored
 satchel run demo    # starts the job again
 ```
 
-If the session has been moved before, its Claude Code login was held in memory, so log in again.
+Your Claude Code login is still there, also after a move home.
