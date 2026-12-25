@@ -385,6 +385,10 @@ func TestCreateUnclear(t *testing.T) {
 	}{
 		{status: 410, gone: true},
 		{status: 404, body: `{"success": false, "msg": "error 404: no_such_ask"}`, gone: true},
+		// A taken offer. Status and message seen live on 2026-12-25; the rest of
+		// the body is assumed to be shaped like Vast's other errors.
+		{status: 400, body: `{"success": false, "error": "invalid_args", "msg": "error 404/3603: no_such_ask  Instance type by id 1 is not available."}`, gone: true},
+		{status: 400, body: `{"success": false, "error": "auth_error", "msg": "no_such_ask"}`, auth: true},
 		{status: 404, body: revoked, auth: true},
 		{status: 404, body: `{"success": false, "error": "auth_error", "msg": "no_such_ask"}`, auth: true},
 		{status: 403, body: noLogin, auth: true},

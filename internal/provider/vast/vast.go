@@ -421,8 +421,9 @@ func (c *Client) Create(ctx context.Context, offerID int64, r CreateRequest) (in
 	req.GetBody = nil
 
 	status, data, err := c.send(req)
-	// Any other 404 says nothing about the offer: a revoked key gets one too.
-	noSuchAsk := status == http.StatusNotFound && !authRefused(data) &&
+	// A taken offer is answered with a 400. The message decides, not the status:
+	// a revoked key gets a 404, which says nothing about the offer.
+	noSuchAsk := status >= 400 && status < 500 && !authRefused(data) &&
 		strings.Contains(parseRefusal(data).Msg, "no_such_ask")
 	switch {
 	case status == http.StatusGone || noSuchAsk:
