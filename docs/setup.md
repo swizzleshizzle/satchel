@@ -66,7 +66,7 @@ This creates three things in `~/.satchel`:
 
 `init` never overwrites an existing `root.key` or `config.toml`. Set `SATCHEL_HOME` to use a folder other than `~/.satchel`.
 
-Now open `~/.satchel/config.toml`. Add the R2 replica, and fill in the `[vast]` and `[tailscale]` tables that are already there:
+Now open `~/.satchel/config.toml`. Add the R2 replica at the end:
 
 ```toml
 [[replicas]]
@@ -76,7 +76,11 @@ endpoint = 'ACCOUNT_ID.r2.cloudflarestorage.com'
 bucket = 'satchel-sessions'
 access_key = '...'
 secret_key = '...'
+```
 
+Then fill in the `[vast]` and `[tailscale]` tables that are already in the file. Don't add them a second time.
+
+```toml
 [vast]
 api_key = '...'
 base_url = 'https://console.vast.ai'
@@ -131,7 +135,7 @@ Other settings you may want to change:
 
    On macOS or Linux, use `ssh home '~/.satchel/bin/satchel' ...` or an alias.
 
-   If `satchel run` answers `put -- between the session's name and the command`, PowerShell removed the `--`. Write `'--'`, with the quotes.
+   PowerShell may remove the `--` that `satchel run` needs before the job's command. satchel then answers `unknown flag: ...` or `put -- between the session's name and the command`. Write `'--'`, with the quotes.
 
 ## 6. Your first session
 
