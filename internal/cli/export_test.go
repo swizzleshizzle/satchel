@@ -13,4 +13,5 @@ var (
 	RunCheck      = runCheck
 	RunDebugIndex = runDebugIndex
 	PrintStorage  = printStorage
+	PrintablePath = printablePath
 )

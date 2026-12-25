@@ -52,6 +52,9 @@ const (
 	// capBytesPerGB holds 5% of the user's limit back, for what a count misses:
 	// see Store.
 	capBytesPerGB = 950_000_000
+	// maxUncapped is the largest sealed lease or health record written without
+	// regard to the cap: see write.
+	maxUncapped = 4096
 	// rereadAfter is how much may be written before a replica is measured again,
 	// so that what other programs write is noticed.
 	rereadAfter = 100_000_000
@@ -82,7 +85,7 @@ func LimitsFor(rcs []config.ReplicaConfig) map[string]int64 {
 // It is safe for concurrent use.
 //
 // One Store never starts a write that its count says would take a replica past
-// its cap. The count is the last reading plus what this Store has written since,
+// its cap, but for the small records that write lets through. The count is the last reading plus what this Store has written since,
 // so it misses what others, such as satchel on another machine, have written
 // since that reading, and a write that failed here but was committed after it.
 // The part of the user's limit that LimitsFor holds back is for those; it makes
@@ -221,12 +224,18 @@ func (s *Store) reserve(ctx context.Context, size int64, targets []backend.Backe
 
 // write is the only way anything is stored. It puts data on the targets in
 // order, stopping at the first failure, after reserving room on all of them.
+//
+// Small objects under sessions/ are written without that: each replaces itself,
+// so they cannot add up, and a full replica must not stop a session coming home
+// or leave an old health record standing. Usage still counts them.
 func (s *Store) write(ctx context.Context, name string, data []byte, targets ...backend.Backend) error {
-	release, err := s.reserve(ctx, int64(len(data)), targets)
-	if err != nil {
-		return fmt.Errorf("write %q: %w", name, err)
+	if !strings.HasPrefix(name, "sessions/") || len(data) > maxUncapped {
+		release, err := s.reserve(ctx, int64(len(data)), targets)
+		if err != nil {
+			return fmt.Errorf("write %q: %w", name, err)
+		}
+		defer release()
 	}
-	defer release()
 	for _, r := range targets {
 		if err := r.Put(ctx, name, data); err != nil {
 			return fmt.Errorf("write %q: %w", name, err)
@@ -595,17 +604,9 @@ func (s *Store) PutSealed(ctx context.Context, d crypt.Domain, name string, v an
 // one over a newer one, even one written by another process.
 func (s *Store) GetSealed(ctx context.Context, d crypt.Domain, name string, v any) error {
 	var value json.RawMessage
-	err := s.readValid(ctx, name, strings.HasPrefix(name, "snapshots/"), func(sealed []byte) bool {
-		data, err := d.Open(sealed)
-		if err != nil {
-			return false
-		}
-		var object sealedObject
-		if json.Unmarshal(data, &object) != nil || object.Name != name {
-			return false
-		}
-		value = object.Value
-		return true
+	err := s.readValid(ctx, name, strings.HasPrefix(name, "snapshots/"), func(sealed []byte) (ok bool) {
+		value, ok = openSealed(d, name, sealed)
+		return ok
 	})
 	if err != nil {
 		return fmt.Errorf("read %q: %w", name, err)
@@ -614,6 +615,69 @@ func (s *Store) GetSealed(ctx context.Context, d crypt.Domain, name string, v an
 		return fmt.Errorf("decode %q: %w", name, err)
 	}
 	return nil
+}
+
+// SealedCopies is what CheckSealed found of one object.
+type SealedCopies struct {
+	Valid int // after repairs
+	// Full is the replicas that still lack it, having refused it for lack of
+	// room. Without any valid copy there is nothing to give them.
+	Full []string
+}
+
+// CheckSealed is CheckDetail for one object stored by PutSealed. Only a name
+// under snapshots/ is accepted: those are never rewritten, while copying an old
+// lease or record could put it over a newer one.
+func (s *Store) CheckSealed(ctx context.Context, d crypt.Domain, name string) (SealedCopies, error) {
+	if !strings.HasPrefix(name, "snapshots/") {
+		return SealedCopies{}, fmt.Errorf("check %q: only objects under snapshots/ can be repaired", name)
+	}
+	var found SealedCopies
+	var good []byte
+	var bad []backend.Backend
+	for _, r := range s.replicas {
+		sealed, err := r.Get(ctx, name)
+		if errors.Is(err, backend.ErrNotFound) {
+			bad = append(bad, r)
+			continue
+		}
+		if err != nil {
+			return SealedCopies{}, fmt.Errorf("check %q: %w", name, err)
+		}
+		if _, ok := openSealed(d, name, sealed); ok {
+			good = sealed
+			found.Valid++
+		} else {
+			bad = append(bad, r)
+		}
+	}
+	if good == nil {
+		return found, nil
+	}
+	for _, r := range bad {
+		switch err := s.write(ctx, name, good, r); {
+		case err == nil:
+			found.Valid++
+		case errors.Is(err, ErrStorageLimit):
+			found.Full = append(found.Full, r.Name())
+		default:
+			return SealedCopies{}, fmt.Errorf("repair %q: %w", name, err)
+		}
+	}
+	return found, nil
+}
+
+// openSealed returns the value if sealed really is the object called name.
+func openSealed(d crypt.Domain, name string, sealed []byte) (json.RawMessage, bool) {
+	data, err := d.Open(sealed)
+	if err != nil {
+		return nil, false
+	}
+	var object sealedObject
+	if json.Unmarshal(data, &object) != nil || object.Name != name {
+		return nil, false
+	}
+	return object.Value, true
 }
 
 // List returns, sorted, the names under prefix on any replica. It fails if one

@@ -107,10 +107,10 @@ func row(t *testing.T, table, name string) string {
 
 func TestList(t *testing.T) {
 	f := newFixture(t, nil)
-	f.save(t, "healthy", time.Now().Add(-3*time.Hour), map[string]string{"/a": "one"})
+	healthyAt := f.save(t, "healthy", time.Now().Add(-3*time.Hour), map[string]string{"/a": "one"})
 	require.NoError(t, session.SetLease(ctx, f.st, domain(t, "healthy"), session.Lease{Session: "healthy", Holder: "local"}, ""))
 	require.NoError(t, session.SetHealth(ctx, f.st, domain(t, "healthy"), "healthy", session.HealthRecord{
-		Health: store.Health{Replicas: 2, Chunks: 2, FullyReplicated: 2, MinCopies: 2}, Checked: time.Now().Add(-2 * time.Hour),
+		Health: store.Health{Replicas: 2, Chunks: 2, FullyReplicated: 2, MinCopies: 2}, Snapshot: healthyAt.ID, Checked: time.Now().Add(-2 * time.Hour),
 	}))
 	require.NoError(t, session.SetLease(ctx, f.st, domain(t, "fresh"), session.Lease{Session: "fresh", Holder: "vast:7"}, ""))
 	f.save(t, "no-lease", time.Now(), map[string]string{"/a": "one"})

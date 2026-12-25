@@ -60,10 +60,10 @@ func runDebugIndex(ctx context.Context, out io.Writer, st *store.Store, d crypt.
 	return nil
 }
 
-// printablePath quotes a path that would not be one plain line on a terminal.
-// File names are whatever the session's programs made them.
+// printablePath quotes a path that would not be one plain line on a terminal,
+// or that would look like a quoted one. File names are whatever the session's programs made them.
 func printablePath(p string) string {
-	if !utf8.ValidString(p) || strings.ContainsFunc(p, func(r rune) bool { return !unicode.IsPrint(r) }) {
+	if strings.HasPrefix(p, `"`) || !utf8.ValidString(p) || strings.ContainsFunc(p, func(r rune) bool { return !unicode.IsPrint(r) }) {
 		return strconv.Quote(p)
 	}
 	return p

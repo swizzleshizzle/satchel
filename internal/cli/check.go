@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -53,7 +54,16 @@ func runCheck(ctx context.Context, out, errOut io.Writer, st *store.Store, d cry
 	if errors.Is(err, store.ErrCorrupt) {
 		// The index itself may be what is damaged: its chunks are still checked,
 		// so that the damage is counted and recorded.
+		id, _, listErr := snapshot.LatestTime(ctx, st, name)
+		if listErr != nil {
+			return listErr
+		}
 		m, err = snapshot.LatestManifest(ctx, st, d, name)
+		// Every replica answered and none has a manifest that can be read. One
+		// that did not answer gives another error, which is not damage.
+		if errors.Is(err, store.ErrCorrupt) {
+			return errors.Join(err, saveRecord(ctx, out, st, d, name, session.HealthRecord{Snapshot: id, Unreadable: true}))
+		}
 	}
 	if err != nil {
 		return err
@@ -71,19 +81,20 @@ func runCheck(ctx context.Context, out, errOut io.Writer, st *store.Store, d cry
 	if indexErr != nil && health.Lost == 0 {
 		return indexErr
 	}
-
-	record := session.HealthRecord{Health: health, Checked: time.Now()}
-	saveErr := session.SetHealth(ctx, st, d, name, record)
-	if saveErr != nil {
-		saveErr = fmt.Errorf("could not save the result, so `satchel ls` does not show it: %w", saveErr)
+	// A replica that lacks the manifest can restore nothing, whatever chunks it
+	// has, so its copies count too.
+	manifest, err := st.CheckSealed(ctx, d, "snapshots/"+name+"/"+m.ID)
+	if err != nil {
+		return err
 	}
-	fmt.Fprintf(out, "%s: %s\n", name, record)
-
-	for _, replica := range slices.Sorted(maps.Keys(found.Full)) {
-		fmt.Fprintf(errOut, "WARNING: replica %q is full, so %d chunk(s) could not be copied back to it. "+
-			"To make room, raise limit_gb for %q in %s (storage beyond your provider's free allowance may cost money), "+
-			"then run `satchel check %s` again.\n", replica, found.Full[replica], replica, configPath, name)
+	if manifest.Valid == 0 {
+		return errors.Join(fmt.Errorf("read snapshot %s of %q: %w", m.ID, name, store.ErrCorrupt),
+			saveRecord(ctx, out, st, d, name, session.HealthRecord{Snapshot: m.ID, Unreadable: true}))
 	}
+	health.MinCopies = min(health.MinCopies, manifest.Valid)
+
+	saveErr := saveRecord(ctx, out, st, d, name, session.HealthRecord{Health: health, Snapshot: m.ID})
+	printFull(errOut, found.Full, manifest.Full, configPath, name)
 	if health.Lost == 0 {
 		return saveErr
 	}
@@ -94,6 +105,36 @@ func runCheck(ctx context.Context, out, errOut io.Writer, st *store.Store, d cry
 	}
 	return errors.Join(fmt.Errorf("%d of %d chunks are lost: the latest snapshot of %q cannot be fully restored",
 		health.Lost, health.Chunks, name), saveErr)
+}
+
+// saveRecord dates a result, keeps it and prints it. It is printed even if it
+// cannot be kept.
+func saveRecord(ctx context.Context, out io.Writer, st *store.Store, d crypt.Domain, name string, record session.HealthRecord) error {
+	record.Checked = time.Now()
+	err := session.SetHealth(ctx, st, d, name, record)
+	fmt.Fprintf(out, "%s: %s\n", name, record)
+	if err != nil {
+		return fmt.Errorf("could not save the result, so `satchel ls` may still show an older result: %w", err)
+	}
+	return nil
+}
+
+// printFull says what each full replica still lacks, and how to make room.
+func printFull(w io.Writer, chunks map[string]int, manifest []string, configPath, name string) {
+	replicas := slices.Concat(slices.Collect(maps.Keys(chunks)), manifest)
+	slices.Sort(replicas)
+	for _, replica := range slices.Compact(replicas) {
+		var lacks []string
+		if n := chunks[replica]; n > 0 {
+			lacks = append(lacks, fmt.Sprintf("%d chunk(s)", n))
+		}
+		if slices.Contains(manifest, replica) {
+			lacks = append(lacks, "the snapshot's manifest")
+		}
+		fmt.Fprintf(w, "WARNING: replica %q is full, so it still lacks %s. "+
+			"To make room, raise limit_gb for %q in %s (storage beyond your provider's free allowance may cost money), "+
+			"then run `satchel check %s` again.\n", replica, strings.Join(lacks, " and "), replica, configPath, name)
+	}
 }
 
 func printLostFiles(w io.Writer, idx snapshot.Index, lost []crypt.ID) {

@@ -137,6 +137,54 @@ func TestHealthRoundTrip(t *testing.T) {
 	assert.Error(t, SetHealth(ctx, st, domain, "Bad_Name", want))
 }
 
+func TestUnreadableSnapshotString(t *testing.T) {
+	h := HealthRecord{Unreadable: true, Checked: time.Now().Add(-2 * time.Hour)}
+	assert.Equal(t, "DAMAGED: the newest snapshot can't be read · verified 2h ago", h.String())
+}
+
+// A rented host can write a record, so one that no check would have made is not
+// believed: a zero record would read "0 copies".
+func TestGetHealthRejectsNonsense(t *testing.T) {
+	st, _ := newStore(t)
+	const id = "20260101T000000Z-00000000"
+	ok := store.Health{Replicas: 2, Chunks: 3, MinCopies: 2}
+	good := []HealthRecord{
+		{Health: ok},
+		{Health: ok, Snapshot: id},
+		{Health: store.Health{Replicas: 2, Chunks: 3, Lost: 1}, Snapshot: id},
+		{Unreadable: true, Snapshot: id},
+	}
+	for _, h := range good {
+		require.NoError(t, SetHealth(ctx, st, domain, "demo", h))
+		got, err := GetHealth(ctx, st, domain, "demo")
+		require.NoError(t, err, "%+v", h)
+		assert.Equal(t, h, got)
+	}
+	for name, h := range map[string]HealthRecord{
+		"zero":             {},
+		"no chunks":        {Health: store.Health{Replicas: 2, MinCopies: 2}},
+		"no copies":        {Health: store.Health{Replicas: 2, Chunks: 3}},
+		"negative copies":  {Health: store.Health{Replicas: 2, Chunks: 3, Lost: 1, MinCopies: -1}},
+		"negative lost":    {Health: store.Health{Replicas: 2, Chunks: 3, Lost: -1, MinCopies: 2}},
+		"negative, unread": {Health: store.Health{MinCopies: -1}, Unreadable: true},
+		"odd snapshot":     {Health: ok, Snapshot: "\x1b[2J"},
+	} {
+		require.NoError(t, st.PutSealed(ctx, domain, "sessions/demo/health", h))
+		_, err := GetHealth(ctx, st, domain, "demo")
+		assert.Error(t, err, name)
+	}
+}
+
+// Without this a session could not come home once a replica is full.
+func TestLeaseIsWrittenWhenAReplicaIsFull(t *testing.T) {
+	_, replicas := newStore(t)
+	st := store.New(replicas, map[string]int64{"cloud": 0}, chunker.Pol(0x3DA3358B4DC173))
+	require.NoError(t, SetLease(ctx, st, domain, Lease{Session: "demo", Holder: "local"}, ""))
+	got, err := replicas[1].Get(ctx, "sessions/demo/lease")
+	require.NoError(t, err)
+	assert.NotEmpty(t, got)
+}
+
 func TestSessionsListed(t *testing.T) {
 	st, replicas := newStore(t)
 	got, err := Sessions(ctx, st)

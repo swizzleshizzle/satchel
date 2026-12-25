@@ -1134,3 +1134,99 @@ func TestPutChunkWaitEndsWithTheContext(t *testing.T) {
 	release <- nil
 	assert.NoError(t, <-first)
 }
+
+func TestCheckSealedRestoresMissingAndCorruptCopies(t *testing.T) {
+	s, home, cloud := pair(t, -1)
+	const name = "snapshots/demo/a"
+	require.NoError(t, s.PutSealed(ctx, domain, name, "value"))
+	good := stored(t, home)[name]
+
+	for _, damage := range []func(){
+		func() { cloud.Backend = backend.NewLocal("cloud", t.TempDir()) },
+		func() { raw(t, cloud, name, []byte("garbage")) },
+		// Sealed with the right key, but another object's.
+		func() {
+			require.NoError(t, New([]backend.Backend{cloud}, nil, testPol).PutSealed(ctx, domain, "snapshots/demo/b", "other"))
+			raw(t, cloud, name, []byte(stored(t, cloud)["snapshots/demo/b"]))
+		},
+	} {
+		damage()
+		got, err := s.CheckSealed(ctx, domain, name)
+		require.NoError(t, err)
+		assert.Equal(t, SealedCopies{Valid: 2}, got)
+		assert.Equal(t, good, stored(t, cloud)[name])
+	}
+}
+
+func TestCheckSealedSaysWhichReplicaIsFull(t *testing.T) {
+	s, home, cloud := pair(t, 0)
+	const name = "snapshots/demo/a"
+	require.NoError(t, New([]backend.Backend{home}, nil, testPol).PutSealed(ctx, domain, name, "value"))
+	got, err := s.CheckSealed(ctx, domain, name)
+	require.NoError(t, err)
+	assert.Equal(t, SealedCopies{Valid: 1, Full: []string{"cloud"}}, got)
+	assert.Empty(t, stored(t, cloud))
+}
+
+func TestCheckSealedWithoutAValidCopy(t *testing.T) {
+	s, home, _ := pair(t, -1)
+	const name = "snapshots/demo/a"
+	raw(t, home, name, []byte("garbage"))
+	got, err := s.CheckSealed(ctx, domain, name)
+	require.NoError(t, err)
+	assert.Zero(t, got)
+}
+
+func TestCheckSealedFailures(t *testing.T) {
+	s, home, cloud := pair(t, -1)
+	const name = "snapshots/demo/a"
+	require.NoError(t, New([]backend.Backend{home}, nil, testPol).PutSealed(ctx, domain, name, "value"))
+
+	cloud.getErr = errNet
+	_, err := s.CheckSealed(ctx, domain, name)
+	assert.ErrorIs(t, err, errNet)
+	cloud.getErr, cloud.putErr = nil, errNet
+	_, err = s.CheckSealed(ctx, domain, name)
+	assert.ErrorIs(t, err, errNet)
+
+	// An old lease must never be copied over a newer one.
+	require.NoError(t, New([]backend.Backend{home}, nil, testPol).PutSealed(ctx, domain, "sessions/demo/lease", "old"))
+	cloud.putErr = nil
+	_, err = s.CheckSealed(ctx, domain, "sessions/demo/lease")
+	assert.Error(t, err)
+	assert.NotContains(t, stored(t, cloud), "sessions/demo/lease")
+}
+
+// A lease and a health record replace themselves, so they cannot add up, and
+// without them a full replica would keep a session from coming home.
+func TestSmallSessionRecordsIgnoreTheCap(t *testing.T) {
+	s, home, cloud := pair(t, 0)
+	require.NoError(t, s.PutSealed(ctx, domain, "sessions/demo/lease", "local"))
+	assert.Contains(t, stored(t, home), "sessions/demo/lease")
+	assert.Contains(t, stored(t, cloud), "sessions/demo/lease")
+
+	// The largest value that still fits, and one byte more.
+	sealed := func(n int) int {
+		open := New([]backend.Backend{newFake(t, "open")}, nil, testPol)
+		require.NoError(t, open.PutSealed(ctx, domain, "sessions/demo/health", strings.Repeat("x", n)))
+		return len(stored(t, open.replicas[0])["sessions/demo/health"])
+	}
+	most := 4096 - sealed(0)
+	require.Equal(t, 4096, sealed(most))
+	require.NoError(t, s.PutSealed(ctx, domain, "sessions/demo/health", strings.Repeat("x", most)))
+	for name, n := range map[string]int{
+		"sessions/demo/health": most + 1,
+		"sessions/demo/lease":  5 * 1024,
+		"snapshots/demo/a":     1,
+	} {
+		err := s.PutSealed(ctx, domain, name, strings.Repeat("x", n))
+		assert.ErrorIs(t, err, ErrStorageLimit, "%s, %d", name, n)
+	}
+	_, err := s.PutChunk(ctx, domain, []byte("chunk"))
+	assert.ErrorIs(t, err, ErrStorageLimit)
+
+	usage, err := s.Usage(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, size(t, cloud), usage[1].Used)
+	assert.Positive(t, usage[1].Used)
+}

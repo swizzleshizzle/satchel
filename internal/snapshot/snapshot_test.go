@@ -42,6 +42,7 @@ var (
 // replica is a local replica that can be slow or start failing.
 type replica struct {
 	backend.Backend
+	root      string
 	delay     time.Duration // of every call
 	putsLeft  atomic.Int64  // puts that still work, if limitPuts
 	limitPuts bool
@@ -52,7 +53,8 @@ type replica struct {
 }
 
 func newReplica(t *testing.T, name string) *replica {
-	return &replica{Backend: backend.NewLocal(name, t.TempDir())}
+	root := t.TempDir()
+	return &replica{Backend: backend.NewLocal(name, root), root: root}
 }
 
 func (r *replica) call() {
@@ -1381,5 +1383,53 @@ func TestCredentialLinkReplacedWhileFollowed(t *testing.T) {
 	for _, p := range []string{"/file", "/gone", "/file/below"} {
 		_, err := targetOf(tr, p)
 		assert.ErrorIs(t, err, errChanged, p)
+	}
+}
+
+func TestLatestManifestReadsNoIndex(t *testing.T) {
+	st, r := newStore(t)
+	_, err := LatestManifest(ctx, st, domain, "demo")
+	assert.ErrorIs(t, err, ErrNoSnapshot)
+
+	saved := save(t, st, "", Index{})
+	m, err := LatestManifest(ctx, st, domain, "demo")
+	require.NoError(t, err)
+	require.Equal(t, saved.ID, m.ID)
+	require.NotEmpty(t, m.Index)
+	for _, id := range m.Index {
+		require.NoError(t, os.Remove(filepath.Join(r.root, "chunks", id.String()[:2], id.String())))
+	}
+	got, err := LatestManifest(ctx, st, domain, "demo")
+	require.NoError(t, err)
+	assert.Equal(t, m.ID, got.ID)
+	assert.Equal(t, m.Index, got.Index)
+	_, _, err = Latest(ctx, st, domain, "demo")
+	assert.ErrorIs(t, err, store.ErrCorrupt)
+
+	require.NoError(t, r.Backend.Put(ctx, "snapshots/demo/"+m.ID, []byte("damaged")))
+	_, err = LatestManifest(ctx, st, domain, "demo")
+	assert.ErrorIs(t, err, store.ErrCorrupt)
+}
+
+func TestLatestTime(t *testing.T) {
+	st, r := newStore(t)
+	_, _, err := LatestTime(ctx, st, "demo")
+	assert.ErrorIs(t, err, ErrNoSnapshot)
+
+	old := NewID(baseTime, "")
+	newest := NewID(baseTime.Add(time.Hour), "")
+	// Only the names are read, and what is not a snapshot ID is passed over.
+	for _, name := range []string{old, newest, "zz"} {
+		require.NoError(t, r.Backend.Put(ctx, "snapshots/demo/"+name, []byte("junk")))
+	}
+	id, at, err := LatestTime(ctx, st, "demo")
+	require.NoError(t, err)
+	assert.Equal(t, newest, id)
+	assert.Equal(t, baseTime.Add(time.Hour).Truncate(time.Second), at)
+
+	assert.True(t, ValidID(newest))
+	// Fixed, so that it has letters to get wrong.
+	for _, bad := range []string{"", "zz", newest + "0", "20200102T030405Z-ABCDEF01"} {
+		assert.False(t, ValidID(bad), "%q", bad)
 	}
 }

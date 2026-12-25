@@ -216,13 +216,19 @@ func LatestManifest(ctx context.Context, st *store.Store, d crypt.Domain, sessio
 // LatestTime returns when the session's newest snapshot was taken, or
 // ErrNoSnapshot. It reads only the names, so it says nothing about whether the
 // snapshot can be read.
-func LatestTime(ctx context.Context, st *store.Store, session string) (time.Time, error) {
+func LatestTime(ctx context.Context, st *store.Store, session string) (string, time.Time, error) {
 	id, err := latestID(ctx, st, session)
 	if err != nil {
-		return time.Time{}, err
+		return "", time.Time{}, err
 	}
 	at, _ := idTime(id) // latestID returns only IDs
-	return at, nil
+	return id, at, nil
+}
+
+// ValidID reports whether id is a snapshot ID.
+func ValidID(id string) bool {
+	_, ok := idTime(id)
+	return ok
 }
 
 func latestID(ctx context.Context, st *store.Store, session string) (string, error) {

@@ -70,14 +70,14 @@ func runList(ctx context.Context, out, errOut io.Writer, st *store.Store,
 			holder = l.Holder
 		}
 
-		var last string
-		switch at, err := snapshot.LatestTime(ctx, st, name); {
+		var newest, last string
+		switch id, at, err := snapshot.LatestTime(ctx, st, name); {
 		case errors.Is(err, snapshot.ErrNoSnapshot):
 			last = "none"
 		case err != nil:
 			last = problem(err)
 		default:
-			last = session.Ago(now, at)
+			newest, last = id, session.Ago(now, at)
 		}
 
 		var health string
@@ -88,6 +88,10 @@ func runList(ctx context.Context, out, errOut io.Writer, st *store.Store,
 			health = problem(err)
 		default:
 			health = h.String()
+			// A line about an older snapshot says nothing of the newer work.
+			if h.Snapshot == "" || h.Snapshot != newest {
+				health += " · newest snapshot not checked yet"
+			}
 		}
 
 		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", name, holder, last, health)

@@ -14,6 +14,7 @@ import (
 
 	"satchel/internal/backend"
 	"satchel/internal/crypt"
+	"satchel/internal/snapshot"
 	"satchel/internal/store"
 )
 
@@ -122,12 +123,17 @@ func Sessions(ctx context.Context, st *store.Store) ([]string, error) {
 // HealthRecord is what the last check of a session found, and when.
 type HealthRecord struct {
 	store.Health
-	Checked time.Time
+	Snapshot   string // the ID that was checked
+	Unreadable bool   // that snapshot could not be read, so no chunk was counted
+	Checked    time.Time
 }
 
 // String is the one line that tells the user whether their work is safe.
 func (h HealthRecord) String() string {
 	verified := Ago(time.Now(), h.Checked)
+	if h.Unreadable {
+		return "DAMAGED: the newest snapshot can't be read · verified " + verified
+	}
 	if h.Lost > 0 {
 		return fmt.Sprintf("DAMAGED: %d of %d chunks have no valid copy · verified %s", h.Lost, h.Chunks, verified)
 	}
@@ -160,7 +166,23 @@ func GetHealth(ctx context.Context, st *store.Store, d crypt.Domain, session str
 	if err := st.GetSealed(ctx, d, name, &h); err != nil {
 		return HealthRecord{}, fmt.Errorf("read health of %q: %w", session, err)
 	}
+	// As with a lease, what a rented host may have sealed is checked: a record
+	// that no check would make could read as safe.
+	if !h.plausible() {
+		return HealthRecord{}, fmt.Errorf("read health of %q: its content is not a health record", session)
+	}
 	return h, nil
+}
+
+func (h HealthRecord) plausible() bool {
+	if h.Snapshot != "" && !snapshot.ValidID(h.Snapshot) {
+		return false
+	}
+	if h.MinCopies < 0 || h.Lost < 0 {
+		return false
+	}
+	// An unreadable snapshot has no chunks or copies to count.
+	return h.Unreadable || h.Chunks >= 1 && (h.Lost > 0 || h.MinCopies >= 1)
 }
 
 // SetHealth replaces the session's health record.
