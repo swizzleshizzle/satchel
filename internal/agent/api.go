@@ -56,6 +56,9 @@ type Settings struct {
 	// ForwardPorts are the tailnet ports passed on to localhost. nil means the
 	// default ones, an empty list none.
 	ForwardPorts []int
+	// SecretFiles are the user's own secrets, by clean absolute path, which are
+	// kept out of snapshots as the built-in credentials are.
+	SecretFiles []string
 }
 
 // Format keeps the keys out of logs and error messages.
@@ -76,6 +79,7 @@ type wireSettings struct {
 	NewSession    bool                   `json:"newSession"`
 	ForwardPorts  []int                  `json:"forwardPorts"`
 	Holder        string                 `json:"holder,omitempty"`
+	SecretFiles   []string               `json:"secretFiles"`
 }
 
 func (s Settings) wire() wireSettings {
@@ -84,6 +88,7 @@ func (s Settings) wire() wireSettings {
 		Domain:     wireDomain{Enc: s.Domain.Enc[:], ID: s.Domain.IDKey[:]},
 		ChunkerPol: s.ChunkerPol, Replicas: s.Replicas, BaseImage: s.BaseImage,
 		AllowedLogins: s.AllowedLogins, NewSession: s.NewSession, ForwardPorts: s.ForwardPorts, Holder: s.Holder,
+		SecretFiles: s.SecretFiles,
 	}
 }
 
@@ -91,6 +96,7 @@ func (w wireSettings) settings() (Settings, error) {
 	s := Settings{
 		Session: w.Session, ChunkerPol: w.ChunkerPol, Replicas: w.Replicas, BaseImage: w.BaseImage,
 		AllowedLogins: w.AllowedLogins, NewSession: w.NewSession, ForwardPorts: w.ForwardPorts, Holder: w.Holder,
+		SecretFiles: w.SecretFiles,
 	}
 	if len(w.Domain.Enc) != len(s.Domain.Enc) || len(w.Domain.ID) != len(s.Domain.IDKey) {
 		return Settings{}, errors.New("domain: each key must be 32 bytes")

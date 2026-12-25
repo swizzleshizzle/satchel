@@ -463,6 +463,22 @@ func TestHostGetsOnlyS3Replicas(t *testing.T) {
 	assert.Equal(t, []string{"local", "r2"}, names(w.settings[arriving]))
 }
 
+// An agent that is not told of them would save them.
+func TestEveryAgentIsToldTheSecretFiles(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		w := newWorld(t)
+		move := w.toVast
+		if local {
+			move = w.rented().toLocal
+		}
+		w.m.Cfg.SecretFiles = append(w.m.Cfg.SecretFiles, "/work/.env")
+		require.NoError(t, move())
+		for _, name := range []string{home, arriving} {
+			assert.Equal(t, w.m.Cfg.SecretFiles, w.settings[name].SecretFiles, name)
+		}
+	}
+}
+
 func TestSecretsNeverInCreateRequest(t *testing.T) {
 	w := newWorld(t)
 	require.NoError(t, w.toVast())

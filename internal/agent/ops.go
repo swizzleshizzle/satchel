@@ -84,6 +84,12 @@ func (s *Server) configure(set Settings) error {
 			return fmt.Errorf("port %d cannot be forwarded", port)
 		}
 	}
+	// One that names nothing would leave the user's secret unprotected.
+	for _, p := range set.SecretFiles {
+		if err := checkSecretPath(s.ShmDir, p); err != nil {
+			return err
+		}
+	}
 	replicas, err := backend.Open(set.Replicas)
 	if err != nil {
 		return fmt.Errorf("open replicas: %w", err)
@@ -261,7 +267,7 @@ func (s *Server) applyLatest(ctx context.Context, c *configuration) error {
 	if err := s.record(before, true); err != nil {
 		return err
 	}
-	if err := snapshot.Apply(ctx, c.store, c.Domain, s.Root, idx, envdiff.DefaultExcludes()); err != nil {
+	if err := snapshot.Apply(ctx, c.store, c.Domain, s.Root, idx, envdiff.DefaultExcludes(), c.SecretFiles); err != nil {
 		return err
 	}
 	if err := s.record(m.ID, false); err != nil {
@@ -289,7 +295,7 @@ func (s *Server) save(ctx context.Context, c *configuration) error {
 		}
 		parent = id
 	}
-	idx, err := snapshot.Capture(ctx, c.store, c.Domain, s.Root, s.base, envdiff.DefaultExcludes())
+	idx, err := snapshot.Capture(ctx, c.store, c.Domain, s.Root, s.base, envdiff.DefaultExcludes(), c.SecretFiles)
 	if err != nil {
 		return err
 	}

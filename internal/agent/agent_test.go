@@ -348,6 +348,7 @@ func settings(t *testing.T) Settings {
 		BaseImage:     "image:1",
 		AllowedLogins: []string{"you@example.com"},
 		ForwardPorts:  []int{8888},
+		SecretFiles:   []string{"/root/.claude/.credentials.json", "/root/.claude/token", "/root/.netrc"},
 	}
 }
 
@@ -578,7 +579,12 @@ func TestSecretThroughSymlinkedFolder(t *testing.T) {
 func TestBadSecretsWriteNothing(t *testing.T) {
 	h := newHarness(t)
 	c := h.serve(allowAll)
-	configure(t, c, settings(t))
+	s := settings(t)
+	s.SecretFiles = append(s.SecretFiles, "/root/good", "/root/folder", "/root/big")
+	for i := range 17 {
+		s.SecretFiles = append(s.SecretFiles, "/root/f"+strconv.Itoa(i))
+	}
+	configure(t, c, s)
 	h.put("root/folder/x", "x")
 
 	many := make([]SecretFile, 17)
@@ -594,6 +600,7 @@ func TestBadSecretsWriteNothing(t *testing.T) {
 		"a folder":   {good, secretFile("/root/folder", "x")},
 		"too large":  {good, secretFile("/root/big", strings.Repeat("x", 1<<20+1))},
 		"too many":   many,
+		"not listed": {good, secretFile("/root/other", "x")},
 		"in the shm": {good, secretFile(h.s.ShmDir+"/x", "x")},
 	} {
 		assert.ErrorContains(t, c.PushSecrets(t.Context(), files), "400", name)

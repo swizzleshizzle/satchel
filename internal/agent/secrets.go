@@ -9,21 +9,35 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
+// checkSecretPath refuses a path that a secret file cannot have.
+func checkSecretPath(shm, p string) error {
+	switch {
+	case !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" || strings.ContainsRune(p, 0):
+		return fmt.Errorf("secret file %q: not a clean absolute path below the root", p)
+	case p == shm || strings.HasPrefix(p, shm+"/"):
+		return fmt.Errorf("secret file %q: that is where secrets are kept", p)
+	}
+	return nil
+}
+
 // checkSecrets refuses the whole request if any of its files cannot be written.
-func checkSecrets(root, shm string, files []SecretFile) error {
+func checkSecrets(root, shm string, configured []string, files []SecretFile) error {
 	if len(files) > maxSecretFiles {
 		return fmt.Errorf("%d secret files: at most %d are allowed", len(files), maxSecretFiles)
 	}
 	for _, f := range files {
 		p := f.Path
+		if err := checkSecretPath(shm, p); err != nil {
+			return err
+		}
 		switch {
-		case !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" || strings.ContainsRune(p, 0):
-			return fmt.Errorf("secret file %q: not a clean absolute path below the root", p)
-		case p == shm || strings.HasPrefix(p, shm+"/"):
-			return fmt.Errorf("secret file %q: that is where secrets are kept", p)
+		// It would be in the next snapshot.
+		case !slices.Contains(configured, p):
+			return fmt.Errorf("secret file %q: the settings do not list it", p)
 		case len(f.Data) > maxSecretSize:
 			return fmt.Errorf("secret file %q: larger than %d bytes", p, maxSecretSize)
 		}

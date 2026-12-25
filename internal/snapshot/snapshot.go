@@ -296,21 +296,22 @@ func startingOver[T any](fn func() (T, error)) (T, error) {
 // changing type. A file that shrinks while it is read is stored as read; one
 // that grows is read up to the size it had when opened.
 //
-// The credentials that envdiff.Credentials names are left out, whatever ex holds
-// and under whatever name they are found.
-func Capture(ctx context.Context, st *store.Store, d crypt.Domain, root string, base envdiff.BaseIndex, ex envdiff.Excludes) (Index, error) {
+// The credentials that envdiff.Credentials names, and those in secretFiles, which
+// are clean absolute paths, are left out, whatever ex holds and under whatever
+// name they are found.
+func Capture(ctx context.Context, st *store.Store, d crypt.Domain, root string, base envdiff.BaseIndex, ex envdiff.Excludes, secretFiles []string) (Index, error) {
 	// Every credential file seen by any try. One that is moved makes a try start
 	// over, and the next must still know it under its new name.
 	seen := map[version]bool{}
-	idx, err := startingOver(func() (Index, error) { return captureOnce(ctx, st, d, root, base, ex, seen) })
+	idx, err := startingOver(func() (Index, error) { return captureOnce(ctx, st, d, root, base, ex, secretFiles, seen) })
 	if err != nil {
 		return Index{}, fmt.Errorf("capture %s: %w", root, err)
 	}
 	return idx, nil
 }
 
-func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root string, base envdiff.BaseIndex, ex envdiff.Excludes, seen map[version]bool) (Index, error) {
-	t, entries, first, err := changed(root, base, ex, seen)
+func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root string, base envdiff.BaseIndex, ex envdiff.Excludes, secretFiles []string, seen map[version]bool) (Index, error) {
+	t, entries, first, err := changed(root, base, ex, secretFiles, seen)
 	if err != nil {
 		return Index{}, err
 	}
@@ -335,7 +336,7 @@ func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root stri
 	}
 	// A file that was read under another name may have been renamed onto a
 	// credential's since: a program's temporary file.
-	now, err := findCredentials(t)
+	now, err := findCredentials(t, secretFiles)
 	if err != nil {
 		return Index{}, err
 	}
@@ -357,12 +358,12 @@ func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root stri
 // changed opens root and describes what differs from base, sorted by path and
 // without content, leaving out credentials under whatever name. The caller
 // closes the tree.
-func changed(root string, base envdiff.BaseIndex, ex envdiff.Excludes, seen map[version]bool) (tree, []Entry, credentials, error) {
+func changed(root string, base envdiff.BaseIndex, ex envdiff.Excludes, secretFiles []string, seen map[version]bool) (tree, []Entry, credentials, error) {
 	t, err := openTree(root)
 	if err != nil {
 		return tree{}, nil, credentials{}, err
 	}
-	entries, secrets, err := differences(t, root, base, ex, seen)
+	entries, secrets, err := differences(t, root, base, ex, secretFiles, seen)
 	if err != nil {
 		t.close()
 		return tree{}, nil, credentials{}, err
@@ -370,13 +371,13 @@ func changed(root string, base envdiff.BaseIndex, ex envdiff.Excludes, seen map[
 	return t, entries, secrets, nil
 }
 
-func differences(t tree, root string, base envdiff.BaseIndex, ex envdiff.Excludes, seen map[version]bool) ([]Entry, credentials, error) {
-	secrets, err := findCredentials(t)
+func differences(t tree, root string, base envdiff.BaseIndex, ex envdiff.Excludes, secretFiles []string, seen map[version]bool) ([]Entry, credentials, error) {
+	secrets, err := findCredentials(t, secretFiles)
 	if err != nil {
 		return nil, credentials{}, err
 	}
 	maps.Copy(seen, secrets.versions)
-	changes, err := envdiff.Diff(root, base, slices.Concat(ex, secrets.paths))
+	changes, err := envdiff.Diff(root, base, slices.Concat(ex, envdiff.SecretFiles(secretFiles), secrets.paths))
 	if err != nil {
 		return nil, credentials{}, err
 	}
@@ -567,9 +568,9 @@ func checkRoom(ctx context.Context, st *store.Store, d crypt.Domain, t tree, ent
 // Estimate returns how many bytes of file content Capture would add to a capped
 // replica: the sealed size of each chunk that is not stored yet, counted once.
 // The index and manifest come on top. It uploads nothing.
-func Estimate(ctx context.Context, st *store.Store, d crypt.Domain, root string, base envdiff.BaseIndex, ex envdiff.Excludes) (int64, error) {
+func Estimate(ctx context.Context, st *store.Store, d crypt.Domain, root string, base envdiff.BaseIndex, ex envdiff.Excludes, secretFiles []string) (int64, error) {
 	n, err := startingOver(func() (int64, error) {
-		t, entries, _, err := changed(root, base, ex, map[version]bool{})
+		t, entries, _, err := changed(root, base, ex, secretFiles, map[version]bool{})
 		if err != nil {
 			return 0, err
 		}

@@ -223,7 +223,7 @@ func (h home) settings(name string, d crypt.Domain, image string, newSession boo
 	return agent.Settings{
 		Session: name, Domain: d, ChunkerPol: h.config.ChunkerPol, Replicas: replicas,
 		BaseImage: image, AllowedLogins: h.config.AllowedLogins, NewSession: newSession,
-		ForwardPorts: h.config.ForwardPorts,
+		ForwardPorts: h.config.ForwardPorts, SecretFiles: h.config.SecretFiles,
 		// The commands that make or start a container do so for this machine.
 		Holder: "local",
 	}

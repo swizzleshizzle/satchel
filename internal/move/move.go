@@ -216,6 +216,7 @@ func (m *Mover) settings(name string, d crypt.Domain, image, holder string, repl
 	return agent.Settings{
 		Session: name, Domain: d, ChunkerPol: m.Cfg.ChunkerPol, Replicas: replicas,
 		BaseImage: image, AllowedLogins: m.Cfg.AllowedLogins, ForwardPorts: m.Cfg.ForwardPorts, Holder: holder,
+		SecretFiles: m.Cfg.SecretFiles,
 	}
 }
 

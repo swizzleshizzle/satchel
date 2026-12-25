@@ -143,7 +143,7 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, http.StatusConflict, ErrBusy)
 		return
 	}
-	if err := checkSecrets(s.Root, s.ShmDir, req.Files); err != nil {
+	if err := checkSecrets(s.Root, s.ShmDir, s.configured().SecretFiles, req.Files); err != nil {
 		s.refuse(w, http.StatusBadRequest, err)
 		return
 	}

@@ -28,6 +28,28 @@ func Credentials() Excludes {
 	}
 }
 
+// SecretFiles returns the patterns for the files at paths, which the user has
+// said are secrets, and for the copies that programs leave beside such a file.
+// They are to be used as those of Credentials are. A bare star would take in too
+// much here: beside a "token" there may be a token.py.
+func SecretFiles(paths []string) Excludes {
+	var ex Excludes
+	for _, p := range paths {
+		p = Literal(p)
+		// ".tmp-" is also what the agent writes such a file under at first.
+		ex = append(ex, p, p+"~", p+".tmp*", p+".bak*", p+".old", p+".orig")
+	}
+	return ex
+}
+
+// Literal returns the pattern that matches p and nothing else.
+func Literal(p string) string {
+	if !strings.ContainsAny(p, `*?[\`) {
+		return p
+	}
+	return strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`).Replace(p)
+}
+
 // DefaultExcludes keeps out kernel and scratch filesystems, host-specific files,
 // the host's GPU driver, credentials and satchel's own files.
 func DefaultExcludes() Excludes {

@@ -97,19 +97,21 @@ func checkEntry(e *Entry) error {
 }
 
 // Apply makes what is under root match idx: it writes what the index holds and
-// removes what it lists as deleted, leaving alone everything that matches ex.
+// removes what it lists as deleted, leaving alone everything that matches ex and
+// the files in secretFiles.
 // The whole index is checked, against root too, before anything is changed. No
 // symlink under root is ever followed.
 //
 // Each file and link is made beside its destination and renamed into place, so a
 // failure leaves the old one or the new, though a whole restore is not atomic
 // and can be run again.
-func Apply(ctx context.Context, st *store.Store, d crypt.Domain, root string, idx Index, ex envdiff.Excludes) (err error) {
+func Apply(ctx context.Context, st *store.Store, d crypt.Domain, root string, idx Index, ex envdiff.Excludes, secretFiles []string) (err error) {
 	defer func() {
 		if err != nil {
 			err = fmt.Errorf("restore into %s: %w", root, err)
 		}
 	}()
+	ex = slices.Concat(ex, envdiff.SecretFiles(secretFiles))
 	if err := ex.Validate(); err != nil {
 		return err
 	}

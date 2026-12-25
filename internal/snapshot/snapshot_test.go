@@ -208,13 +208,13 @@ func scan(t *testing.T, root string) envdiff.BaseIndex {
 
 func capture(t *testing.T, st *store.Store, root string, base envdiff.BaseIndex) Index {
 	t.Helper()
-	idx, err := Capture(ctx, st, domain, root, base, envdiff.DefaultExcludes())
+	idx, err := Capture(ctx, st, domain, root, base, envdiff.DefaultExcludes(), nil)
 	require.NoError(t, err)
 	return idx
 }
 
 func apply(st *store.Store, root string, idx Index) error {
-	return Apply(ctx, st, domain, root, idx, envdiff.DefaultExcludes())
+	return Apply(ctx, st, domain, root, idx, envdiff.DefaultExcludes(), nil)
 }
 
 func paths(idx Index) []string {
@@ -340,7 +340,7 @@ func TestCaptureRefusesBeforeUploading(t *testing.T) {
 	put(t, root, "work/small", "x")
 	put(t, root, "work/weights", random(t, 3<<20))
 
-	_, err := Capture(ctx, limited(r, 1<<20), domain, root, base, nil)
+	_, err := Capture(ctx, limited(r, 1<<20), domain, root, base, nil, nil)
 	require.ErrorIs(t, err, store.ErrStorageLimit)
 	assert.Regexp(t, `needs \d{7} bytes, 1048576 are left`, err.Error())
 	assert.Zero(t, objects(t, r))
@@ -376,7 +376,7 @@ func TestEstimateCountsEachNewChunkOnce(t *testing.T) {
 	mkdir(t, root, "work/d", 0o755)
 
 	estimate := func() int64 {
-		n, err := Estimate(ctx, st, domain, root, base, nil)
+		n, err := Estimate(ctx, st, domain, root, base, nil, nil)
 		require.NoError(t, err)
 		return n
 	}
@@ -507,7 +507,7 @@ func TestCaptureStopsAtTheFirstError(t *testing.T) {
 	}
 	r.limitPuts = true
 
-	_, err := Capture(ctx, st, domain, root, base, nil)
+	_, err := Capture(ctx, st, domain, root, base, nil, nil)
 	assert.ErrorIs(t, err, errNet)
 	assert.Less(t, r.calls.Load(), int64(200))
 }
@@ -589,7 +589,7 @@ func TestCaptureGivesUpWhenBusy(t *testing.T) {
 		moves++
 	})
 
-	_, err := Capture(ctx, st, domain, root, base, nil)
+	_, err := Capture(ctx, st, domain, root, base, nil, nil)
 	assert.ErrorIs(t, err, envdiff.ErrBusy)
 	assert.Equal(t, 3, moves)
 }
@@ -609,9 +609,9 @@ func TestCaptureReadsAFileThatGrows(t *testing.T) {
 func TestCaptureAndApplyRefuseAnEmptyRoot(t *testing.T) {
 	st, _ := newStore(t)
 	t.Chdir(t.TempDir())
-	_, err := Capture(ctx, st, domain, "", envdiff.BaseIndex{}, nil)
+	_, err := Capture(ctx, st, domain, "", envdiff.BaseIndex{}, nil, nil)
 	assert.Error(t, err)
-	assert.ErrorContains(t, Apply(ctx, st, domain, "", Index{}, nil), "empty path")
+	assert.ErrorContains(t, Apply(ctx, st, domain, "", Index{}, nil, nil), "empty path")
 }
 
 func TestCrashBeforeManifestKeepsPrevious(t *testing.T) {
@@ -632,7 +632,7 @@ func TestCrashBeforeManifestKeepsPrevious(t *testing.T) {
 		broken := store.New([]backend.Backend{&sharedFailure{home, &left}, &sharedFailure{cloud, &left}}, nil, testPol)
 		put(t, root, "work/a", "second")
 		second := Manifest{ID: NewID(time.Now(), first.ID), Session: "demo", Parent: first.ID}
-		idx, err := Capture(ctx, broken, domain, root, base, nil)
+		idx, err := Capture(ctx, broken, domain, root, base, nil, nil)
 		if err == nil {
 			err = Save(ctx, broken, domain, second, idx)
 		}
@@ -833,7 +833,7 @@ func TestApplySkipsExcluded(t *testing.T) {
 	assert.Equal(t, before, snapshotOf(t, root))
 
 	// A pattern that matches nothing would let through what it should keep out.
-	assert.Error(t, Apply(ctx, st, domain, root, Index{}, envdiff.Excludes{"/root/[x"}))
+	assert.Error(t, Apply(ctx, st, domain, root, Index{}, envdiff.Excludes{"/root/[x"}, nil))
 }
 
 func TestApplyKeepsExcludedContents(t *testing.T) {
@@ -1063,7 +1063,7 @@ func TestCredentialsNeverCaptured(t *testing.T) {
 
 			// Whatever the caller's excludes hold.
 			for _, ex := range []envdiff.Excludes{nil, envdiff.DefaultExcludes()} {
-				idx, err := Capture(ctx, st, domain, root, base, ex)
+				idx, err := Capture(ctx, st, domain, root, base, ex, nil)
 				require.NoError(t, err)
 				got := contents(t, st, idx)
 				assert.Equal(t, "mine", got["/work/mine"])
@@ -1082,7 +1082,7 @@ func TestEstimateLeavesCredentialsOut(t *testing.T) {
 	link(t, root, "root/.cache", "/work/cache")
 	put(t, root, "work/cache/huggingface/token", secret)
 
-	n, err := Estimate(ctx, st, domain, root, base, nil)
+	n, err := Estimate(ctx, st, domain, root, base, nil, nil)
 	require.NoError(t, err)
 	assert.Zero(t, n)
 }
@@ -1147,7 +1147,7 @@ func TestCredentialLinkToTheRoot(t *testing.T) {
 	for name, at := range map[string]string{"a folder": "root/.ssh", "a file": "root/.netrc"} {
 		root := newRoot(t)
 		link(t, root, at, "/")
-		_, err := Capture(ctx, st, domain, root, envdiff.BaseIndex{}, nil)
+		_, err := Capture(ctx, st, domain, root, envdiff.BaseIndex{}, nil, nil)
 		assert.ErrorContains(t, err, "the root", name)
 	}
 }
@@ -1335,8 +1335,8 @@ func TestCredentialFolderLinkedToAWorkFolder(t *testing.T) {
 	put(t, root, "work/model", "weights")
 
 	for _, ex := range []envdiff.Excludes{nil, envdiff.DefaultExcludes()} {
-		_, captured := Capture(ctx, st, domain, root, base, ex)
-		_, estimated := Estimate(ctx, st, domain, root, base, ex)
+		_, captured := Capture(ctx, st, domain, root, base, ex, nil)
+		_, estimated := Estimate(ctx, st, domain, root, base, ex, nil)
 		for _, err := range []error{captured, estimated} {
 			assert.ErrorContains(t, err, "/root/.ssh leads to /work")
 			assert.ErrorContains(t, err, "a folder of their own")

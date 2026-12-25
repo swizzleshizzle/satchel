@@ -16,8 +16,8 @@ import (
 // An exclude pattern names one place, but a secret can be reached by others:
 // through a link, such as a cache folder moved to a larger disk, through a hard
 // link, or because a program writes it under a temporary name first. So the
-// patterns of envdiff.Credentials are followed to where they lead, and the files
-// there are known by identity too. No other exclude is followed: a link from
+// patterns of envdiff.Credentials, and of envdiff.SecretFiles for the user's own,
+// are followed to where they lead, and the files there are known by identity too. No other exclude is followed: a link from
 // /mnt to the work folder must not leave the work out.
 
 // identity is what a file is, whatever it is called.
@@ -58,9 +58,14 @@ func parts(p string, pattern bool) []part {
 	return all
 }
 
-func findCredentials(t tree) (credentials, error) {
+func findCredentials(t tree, secretFiles []string) (credentials, error) {
 	c := credentials{files: map[identity]bool{}, versions: map[version]bool{}}
-	for _, pattern := range envdiff.Credentials() {
+	for _, p := range secretFiles {
+		if err := checkFile(t, p); err != nil {
+			return credentials{}, fmt.Errorf("find secret file %s: %w", p, err)
+		}
+	}
+	for _, pattern := range slices.Concat(envdiff.Credentials(), envdiff.SecretFiles(secretFiles)) {
 		name := strings.Trim(pattern, "/")
 		if strings.HasSuffix(pattern, "/") {
 			if err := checkOwnFolder(t, "/"+name); err != nil {
@@ -89,6 +94,23 @@ func checkOwnFolder(t tree, p string) error {
 	return fmt.Errorf("%s leads to /%s, all of which would be left out of the snapshot: move the keys into a folder of their own", p, at[0])
 }
 
+// checkFile refuses a path that the user has called a secret file and that leads
+// to a folder: all that is in it would be left out, and nothing would say so.
+func checkFile(t tree, p string) error {
+	at, _, _, err := walk(t, nil, parts(p, false), 0)
+	if err != nil {
+		return err
+	}
+	st, found, err := lookUp(t, "/"+strings.Join(at, "/"))
+	if err != nil {
+		return err
+	}
+	if len(at) == 0 || found && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		return fmt.Errorf("%s is a folder: list the files in it instead", p)
+	}
+	return nil
+}
+
 // resolve adds to c what the names in todo lead to from the folder at.
 func (c *credentials) resolve(t tree, at []string, todo []part, links int) error {
 	at, todo, links, err := walk(t, at, todo, links)
@@ -100,19 +122,19 @@ func (c *credentials) resolve(t tree, at []string, todo []part, links int) error
 			return errors.New("it leads to the root, which would leave everything out")
 		}
 		p := "/" + strings.Join(at, "/")
-		c.paths = append(c.paths, literal(p))
+		c.paths = append(c.paths, envdiff.Literal(p))
 		return c.remember(t, p)
 	}
 
 	// A pattern: it stays one, for files that do not exist yet, and each file
 	// that matches it now may be a link to somewhere else.
 	folder := "/" + strings.Join(at, "/")
-	pattern := literal(strings.TrimSuffix(folder, "/"))
+	pattern := envdiff.Literal(strings.TrimSuffix(folder, "/"))
 	for _, next := range todo {
 		if next.glob {
 			pattern += "/" + next.name
 		} else {
-			pattern += "/" + literal(next.name)
+			pattern += "/" + envdiff.Literal(next.name)
 		}
 	}
 	c.paths = append(c.paths, pattern)
@@ -213,14 +235,6 @@ func (c *credentials) remember(t tree, p string) error {
 func (c *credentials) add(st unix.Stat_t) {
 	c.files[identityOf(st)] = true
 	c.versions[version{identityOf(st), st.Mtim.Nano(), st.Size}] = true
-}
-
-// literal returns the pattern that matches p and nothing else.
-func literal(p string) string {
-	if !strings.ContainsAny(p, `*?[\`) {
-		return p
-	}
-	return strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`).Replace(p)
 }
 
 // missing reports errors that mean there is nothing at a path.

@@ -275,6 +275,8 @@ func TestNew(t *testing.T) {
 	assert.Equal(t, image, s.BaseImage)
 	assert.Equal(t, r.h.config.ForwardPorts, s.ForwardPorts)
 	assert.Equal(t, r.h.config.AllowedLogins, s.AllowedLogins)
+	assert.Equal(t, r.h.config.SecretFiles, s.SecretFiles)
+	assert.NotEmpty(t, s.SecretFiles)
 	d, err := r.h.domain("demo")
 	require.NoError(t, err)
 	assert.Equal(t, d, s.Domain)
