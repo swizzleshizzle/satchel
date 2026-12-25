@@ -725,3 +725,19 @@ func TestRefusalsThatAreForGood(t *testing.T) {
 		assert.Equal(t, forGood, errors.Is(err, ErrRefused), "%d", code)
 	}
 }
+
+// `ls` always needs a new token, and must not wait for it longer than it wants to.
+func TestATokenIsNotWaitedForPastTheContext(t *testing.T) {
+	over := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-over }))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(over) })
+	a := NewAPI(t.Context(), config.TailscaleConfig{OAuthClientID: "my-id", OAuthClientSecret: "my-secret"})
+	a.BaseURL = srv.URL
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := a.SessionDevices(ctx)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 2*time.Second)
+}

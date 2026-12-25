@@ -64,12 +64,35 @@ func NewAPI(ctx context.Context, tc config.TailscaleConfig) *API {
 	// The source outlives this call, so it must not end with ctx. Its client's
 	// timeout bounds each token request instead.
 	ctx = context.WithValue(context.WithoutCancel(ctx), oauth2.HTTPClient, &http.Client{Timeout: apiTimeout})
-	source := &tokenSource{ctx: ctx, api: a, id: tc.OAuthClientID, secret: tc.OAuthClientSecret}
-	a.HTTP = &http.Client{
-		Timeout:   apiTimeout,
-		Transport: &oauth2.Transport{Source: oauth2.ReuseTokenSource(nil, source)},
-	}
+	source := oauth2.ReuseTokenSource(nil, &tokenSource{ctx: ctx, api: a, id: tc.OAuthClientID, secret: tc.OAuthClientSecret})
+	a.HTTP = &http.Client{Timeout: apiTimeout, Transport: &signedIn{&oauth2.Transport{Source: source}}}
 	return a
+}
+
+// signedIn waits for a token no longer than for the request that needs it, which
+// oauth2.Transport by itself does not.
+type signedIn struct{ next *oauth2.Transport }
+
+func (t *signedIn) RoundTrip(req *http.Request) (*http.Response, error) {
+	// A token that comes too late is there for the next request.
+	got := make(chan error, 1)
+	go func() {
+		_, err := t.next.Source.Token()
+		got <- err
+	}()
+	var err error
+	select {
+	case err = <-got:
+	case <-req.Context().Done():
+		err = req.Context().Err()
+	}
+	if err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	return t.next.RoundTrip(req)
 }
 
 // tokenSource fetches client-credentials tokens.
