@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"satchel/internal/crypt"
 	"satchel/internal/envdiff"
 )
 
@@ -62,7 +63,7 @@ func TestSecretFilesNeverCaptured(t *testing.T) {
 
 				n, err := Estimate(ctx, st, domain, root, base, ex, []string{ownSecret, oddName})
 				require.NoError(t, err)
-				assert.EqualValues(t, len("mine")+sealOverhead, n)
+				assert.EqualValues(t, len("mine")+crypt.Overhead, n)
 			}
 		})
 	}

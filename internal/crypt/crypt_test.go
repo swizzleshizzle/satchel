@@ -25,16 +25,19 @@ func testRoot() (k Key) {
 
 func testDomain() Domain { return SessionDomain(testRoot(), "example") }
 
+var testPlace = ObjectPlace("sessions/example/lease")
+
 func TestSealOpenRoundTrip(t *testing.T) {
 	d := testDomain()
 	for _, size := range []int{0, 1, 1000, 4 << 20} {
 		plain := bytes.Repeat([]byte{0xa5}, size)
-		sealed := d.Seal(plain)
+		sealed := d.Seal(testPlace, plain)
 		// Stored layout: 24-byte nonce, ciphertext, 16-byte tag.
 		require.Len(t, sealed, 24+size+16)
+		require.Equal(t, Overhead, len(sealed)-size)
 
 		kept := bytes.Clone(sealed)
-		got, err := d.Open(sealed)
+		got, err := d.Open(testPlace, sealed)
 		require.NoError(t, err)
 		require.True(t, bytes.Equal(plain, got), "size %d", size)
 		require.True(t, bytes.Equal(kept, sealed), "Open changed its input")
@@ -44,18 +47,18 @@ func TestSealOpenRoundTrip(t *testing.T) {
 
 func TestOpenTamperedFails(t *testing.T) {
 	d := testDomain()
-	sealed := d.Seal([]byte("some chunk"))
+	sealed := d.Seal(testPlace, []byte("some chunk"))
 	for i := range sealed {
 		bad := bytes.Clone(sealed)
 		bad[i] ^= 1
-		_, err := d.Open(bad)
+		_, err := d.Open(testPlace, bad)
 		require.ErrorIs(t, err, ErrDecrypt, "flipped byte %d", i)
 	}
 }
 
 func TestOpenBadInputFails(t *testing.T) {
 	d := testDomain()
-	sealed := d.Seal([]byte("some chunk"))
+	sealed := d.Seal(testPlace, []byte("some chunk"))
 	for name, bad := range map[string][]byte{
 		"nil":            nil,
 		"empty":          {},
@@ -65,15 +68,15 @@ func TestOpenBadInputFails(t *testing.T) {
 		"truncated":      sealed[:len(sealed)-1],
 		"extended":       append(bytes.Clone(sealed), 0),
 	} {
-		got, err := d.Open(bad)
+		got, err := d.Open(testPlace, bad)
 		require.ErrorIs(t, err, ErrDecrypt, name)
 		require.Nil(t, got, name)
 	}
 }
 
 func TestOpenWithOtherDomainFails(t *testing.T) {
-	sealed := testDomain().Seal([]byte("some chunk"))
-	_, err := SessionDomain(testRoot(), "other").Open(sealed)
+	sealed := testDomain().Seal(testPlace, []byte("some chunk"))
+	_, err := SessionDomain(testRoot(), "other").Open(testPlace, sealed)
 	require.ErrorIs(t, err, ErrDecrypt)
 }
 
@@ -96,29 +99,81 @@ func TestChunkIDDeterministic(t *testing.T) {
 
 func TestSealNonceRandom(t *testing.T) {
 	d := testDomain()
-	a, b := d.Seal([]byte("same")), d.Seal([]byte("same"))
+	a, b := d.Seal(testPlace, []byte("same")), d.Seal(testPlace, []byte("same"))
 	require.NotEqual(t, a[:24], b[:24])
 	require.NotEqual(t, a[24:], b[24:])
 }
 
+// What an object was sealed as is part of the encryption, so the storage cannot
+// pass it off as another.
+func TestOpenInAnotherPlaceFails(t *testing.T) {
+	d := testDomain()
+	id := d.ChunkID([]byte("x"))
+	other := id
+	other[31] ^= 1
+	places := []Place{
+		ChunkPlace(id), ChunkPlace(other),
+		ObjectPlace("sessions/example/lease"), ObjectPlace("sessions/example/leas"), ObjectPlace("sessions/example/lease\x00"),
+		ObjectPlace(""),
+		// Names that look like the ID or like the encoding of a place.
+		ObjectPlace(string(id[:])), ObjectPlace(id.String()), ObjectPlace("chunks/" + id.String()[:2] + "/" + id.String()),
+		ObjectPlace(ChunkPlace(id).data), ObjectPlace(ObjectPlace("sessions/example/lease").data),
+	}
+	for i, sealedAt := range places {
+		sealed := d.Seal(sealedAt, []byte("text"))
+		for j, openedAt := range places {
+			got, err := d.Open(openedAt, sealed)
+			if i == j {
+				require.NoError(t, err)
+				require.Equal(t, "text", string(got))
+				continue
+			}
+			require.ErrorIs(t, err, ErrDecrypt, "%q opened as %q", sealedAt, openedAt)
+			require.Nil(t, got)
+		}
+		_, err := d.Open(Place{}, sealed)
+		require.ErrorIs(t, err, ErrDecrypt)
+	}
+	require.Panics(t, func() { d.Seal(Place{}, []byte("text")) })
+}
+
 // Stored data depends on these formats. The expected values were computed
 // outside this package, so never update them to match a code change. The keys
-// and the chunk ID come from Python's hmac and hashlib. The sealed blob, with
-// the bytes 0x00..0x17 as its nonce, comes from a from-the-spec Python
+// and the chunk ID come from Python's hmac and hashlib. The sealed blobs, with
+// the bytes 0x00..0x17 as their nonce, come from a from-the-spec Python
 // implementation checked against the published draft-irtf-cfrg-xchacha test
-// vector.
+// vector, which has associated data too. Theirs is "satchel/v1/chunk", a zero
+// byte and the 32 bytes of the ID, or "satchel/v1/object", a zero byte and the
+// object's name.
 func TestStoredFormatsNeverChange(t *testing.T) {
 	d := testDomain()
 	assert.Equal(t, "ec6eea3faad56ae35e47e476ee4beaa153146686ed01ff84f7594a12315edcf4", hex.EncodeToString(d.Enc[:]))
 	assert.Equal(t, "b5a905692aa5461e112810be24b6a658d00f48ee558cc4c9a86d661723479a04", hex.EncodeToString(d.IDKey[:]))
-	assert.Equal(t, "ec303009aeeb7da6402e072408705532685559284da88b3f056f0e1492a31838", d.ChunkID([]byte("hello satchel")).String())
+	id := d.ChunkID([]byte("hello satchel"))
+	assert.Equal(t, "ec303009aeeb7da6402e072408705532685559284da88b3f056f0e1492a31838", id.String())
 
-	sealed, err := hex.DecodeString("000102030405060708090a0b0c0d0e0f1011121314151617" +
-		"d18ec58019e43238c37c5fdc3cdd6338034093e8506fbe8124723d8fa3")
+	const sameStart = "000102030405060708090a0b0c0d0e0f1011121314151617" + "d18ec58019e43238c37c5fdc3c"
+	for _, c := range []struct {
+		at  Place
+		tag string
+	}{
+		{ChunkPlace(id), "d99bc2e2ca44eaadc6d0a868534f8eb3"},
+		{ObjectPlace("sessions/example/lease"), "c96e603a6d5a16d0da2a092898aac927"},
+	} {
+		sealed, err := hex.DecodeString(sameStart + c.tag)
+		require.NoError(t, err)
+		plain, err := d.Open(c.at, sealed)
+		require.NoError(t, err)
+		assert.Equal(t, "hello satchel", string(plain))
+	}
+
+	// Sealed before places were bound in: it opens as nothing.
+	old, err := hex.DecodeString(sameStart + "dd6338034093e8506fbe8124723d8fa3")
 	require.NoError(t, err)
-	plain, err := d.Open(sealed)
-	require.NoError(t, err)
-	assert.Equal(t, "hello satchel", string(plain))
+	for _, at := range []Place{ChunkPlace(id), ObjectPlace("sessions/example/lease"), {}} {
+		_, err := d.Open(at, old)
+		assert.ErrorIs(t, err, ErrDecrypt)
+	}
 }
 
 func TestParseID(t *testing.T) {
@@ -232,7 +287,7 @@ func TestDomainConcurrentUse(t *testing.T) {
 	for i := range 8 {
 		wg.Go(func() {
 			plain := bytes.Repeat([]byte{byte(i)}, 1<<16)
-			got, err := d.Open(d.Seal(plain))
+			got, err := d.Open(testPlace, d.Seal(testPlace, plain))
 			assert.NoError(t, err)
 			assert.True(t, bytes.Equal(plain, got))
 			assert.Equal(t, testDomain().ChunkID(plain), d.ChunkID(plain))

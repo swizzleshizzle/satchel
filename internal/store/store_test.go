@@ -258,9 +258,9 @@ func TestSealedRoundTrip(t *testing.T) {
 	require.NoError(t, s.GetSealed(ctx, domain, "snapshots/demo/a", &got))
 	assert.Equal(t, note{Text: "one", N: 1}, got)
 	assert.Equal(t, stored(t, home), stored(t, cloud))
-	opened, err := domain.Open([]byte(stored(t, home)["snapshots/demo/a"]))
+	opened, err := domain.Open(crypt.ObjectPlace("snapshots/demo/a"), []byte(stored(t, home)["snapshots/demo/a"]))
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"name":"snapshots/demo/a","value":{"text":"one","n":1}}`, string(opened))
+	assert.JSONEq(t, `{"text":"one","n":1}`, string(opened))
 }
 
 func TestGetSealedDetectsSwap(t *testing.T) {
@@ -934,7 +934,7 @@ func TestStorageLimitConcurrent(t *testing.T) {
 func TestStorageLimitNoFalseRefusal(t *testing.T) {
 	s, _, cloud := pair(t, 1000)
 	const name = "sessions/demo/health"
-	value := strings.Repeat("a", 400-sealOverhead-len(`{"name":"","value":""}`)-len(name))
+	value := strings.Repeat("a", 400-sealOverhead-len(`""`))
 	for i := range 10 {
 		require.NoError(t, s.PutSealed(ctx, domain, name, value), "write %d", i)
 	}
@@ -1509,4 +1509,35 @@ func TestSmallSessionRecordsIgnoreTheCap(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, size(t, cloud), usage[1].Used)
 	assert.Positive(t, usage[1].Used)
+}
+
+// A session's files can hold anything, and whoever has the bucket's key can put
+// a chunk under another name. No key of the session is needed for either.
+func TestAChunkIsNoSealedObject(t *testing.T) {
+	const name = "sessions/demo/lease"
+	for _, content := range []string{
+		`{"text":"forged"}`,
+		`{"name":"` + name + `","value":{"text":"forged"}}`,
+	} {
+		s, home, cloud := pair(t, -1)
+		id, err := s.PutChunk(ctx, domain, []byte(content))
+		require.NoError(t, err)
+		for _, f := range []*fake{home, cloud} {
+			raw(t, f, name, []byte(stored(t, f)[chunkName(id)]))
+		}
+		var got note
+		assert.ErrorIs(t, s.GetSealed(ctx, domain, name, &got), ErrCorrupt, content)
+		assert.Zero(t, got, content)
+	}
+}
+
+func TestASealedObjectIsNoChunk(t *testing.T) {
+	s, home, cloud := pair(t, -1)
+	require.NoError(t, s.PutSealed(ctx, domain, "snapshots/demo/a", "text"))
+	id := domain.ChunkID([]byte(`"text"`)) // what the object holds
+	for _, f := range []*fake{home, cloud} {
+		raw(t, f, chunkName(id), []byte(stored(t, f)["snapshots/demo/a"]))
+	}
+	_, err := s.GetChunk(ctx, domain, id)
+	assert.ErrorIs(t, err, ErrCorrupt)
 }

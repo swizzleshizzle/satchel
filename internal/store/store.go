@@ -311,7 +311,7 @@ func chunkName(id crypt.ID) string {
 
 // openChunk returns the plaintext if sealed really is the chunk called id.
 func openChunk(d crypt.Domain, id crypt.ID, sealed []byte) ([]byte, bool) {
-	plain, err := d.Open(sealed)
+	plain, err := d.Open(crypt.ChunkPlace(id), sealed)
 	if err != nil || d.ChunkID(plain) != id {
 		return nil, false
 	}
@@ -368,7 +368,7 @@ func (s *Store) PutChunk(ctx context.Context, d crypt.Domain, plain []byte) (cry
 	if len(missing) == 0 {
 		return id, nil
 	}
-	if err := s.write(ctx, name, d.Seal(plain), missing...); err != nil {
+	if err := s.write(ctx, name, d.Seal(crypt.ChunkPlace(id), plain), missing...); err != nil {
 		return crypt.ID{}, fmt.Errorf("store chunk %s: %w", id, err)
 	}
 	return id, nil
@@ -675,13 +675,6 @@ func (s *Store) GetBlob(ctx context.Context, d crypt.Domain, ids []crypt.ID, w i
 	return nil
 }
 
-// sealedObject is what PutSealed encrypts. It holds the object's name, so that
-// one object put in another's place is noticed.
-type sealedObject struct {
-	Name  string          `json:"name"`
-	Value json.RawMessage `json:"value"`
-}
-
 // PutSealed stores v, encrypted, under name on all replicas. It writes them in
 // reverse order, so the one reads prefer changes last: if a write fails part way,
 // and that replica holds a valid old copy and answers reads, the old value stays
@@ -689,17 +682,13 @@ type sealedObject struct {
 // Callers must not write one name from two places at once, or replicas can be
 // left disagreeing.
 func (s *Store) PutSealed(ctx context.Context, d crypt.Domain, name string, v any) error {
-	value, err := json.Marshal(v)
-	if err != nil {
-		return fmt.Errorf("encode %q: %w", name, err)
-	}
-	data, err := json.Marshal(sealedObject{Name: name, Value: value})
+	data, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("encode %q: %w", name, err)
 	}
 	targets := slices.Clone(s.replicas)
 	slices.Reverse(targets)
-	return s.write(ctx, name, d.Seal(data), targets...)
+	return s.write(ctx, name, d.Seal(crypt.ObjectPlace(name), data), targets...)
 }
 
 // GetSealed decodes into v what PutSealed stored under name. It returns
@@ -774,15 +763,11 @@ func (s *Store) CheckSealed(ctx context.Context, d crypt.Domain, name string) (S
 
 // openSealed returns the value if sealed really is the object called name.
 func openSealed(d crypt.Domain, name string, sealed []byte) (json.RawMessage, bool) {
-	data, err := d.Open(sealed)
-	if err != nil {
+	value, err := d.Open(crypt.ObjectPlace(name), sealed)
+	if err != nil || !json.Valid(value) {
 		return nil, false
 	}
-	var object sealedObject
-	if json.Unmarshal(data, &object) != nil || object.Name != name {
-		return nil, false
-	}
-	return object.Value, true
+	return value, true
 }
 
 // List returns, sorted, the names under prefix on any replica. It fails if one

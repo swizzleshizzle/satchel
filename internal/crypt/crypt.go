@@ -66,7 +66,8 @@ type Domain struct{ Enc, IDKey Key }
 // call it, or encoding/json: both write out the bytes.
 func (Domain) Format(f fmt.State, _ rune) { io.WriteString(f, "crypt.Domain(redacted)") }
 
-// ErrDecrypt reports data that is damaged or was sealed with another key.
+// ErrDecrypt reports data that is damaged, or was sealed with another key or for
+// another place.
 var ErrDecrypt = errors.New("decryption failed")
 
 // LoadRoot reads the root key that init wrote. It refuses a file that other
@@ -122,22 +123,52 @@ func (d Domain) ChunkID(plain []byte) (id ID) {
 	return id
 }
 
-// Seal encrypts plain and returns the random nonce followed by the ciphertext.
-func (d Domain) Seal(plain []byte) []byte {
+// Overhead is how many bytes sealing adds: the nonce and the tag.
+const Overhead = chacha20poly1305.NonceSizeX + chacha20poly1305.Overhead
+
+// Place says what a sealed object is: a chunk with its ID, or another object with
+// its full name. It is bound into the encryption, so that an object opens only as
+// what it was sealed as, wherever someone with access to the storage has put it.
+// The zero Place is nothing, and is neither sealed nor opened.
+type Place struct{ data string }
+
+// These are part of the stored format. The zero byte ends the label, so that no
+// two different places give the same bytes.
+const (
+	chunkLabel  = "satchel/v1/chunk\x00"
+	objectLabel = "satchel/v1/object\x00"
+)
+
+// ChunkPlace is the place of the chunk called id.
+func ChunkPlace(id ID) Place { return Place{chunkLabel + string(id[:])} }
+
+// ObjectPlace is the place of the object with this full name, which is not a
+// chunk.
+func ObjectPlace(name string) Place { return Place{objectLabel + name} }
+
+// Seal encrypts plain for its place and returns the random nonce followed by the
+// ciphertext.
+func (d Domain) Seal(at Place, plain []byte) []byte {
+	if at == (Place{}) {
+		panic("crypt: seal without a place")
+	}
 	aead := d.aead()
 	out := make([]byte, aead.NonceSize(), aead.NonceSize()+len(plain)+aead.Overhead())
 	rand.Read(out) // never returns an error: it crashes the program instead
-	return aead.Seal(out, out, plain, nil)
+	return aead.Seal(out, out, plain, []byte(at.data))
 }
 
-// Open reverses Seal. Every failure matches ErrDecrypt.
-func (d Domain) Open(sealed []byte) ([]byte, error) {
+// Open reverses Seal, given the same place. Every failure matches ErrDecrypt.
+func (d Domain) Open(at Place, sealed []byte) ([]byte, error) {
+	if at == (Place{}) {
+		return nil, fmt.Errorf("open without a place: %w", ErrDecrypt)
+	}
 	aead := d.aead()
 	if len(sealed) < aead.NonceSize()+aead.Overhead() {
 		return nil, fmt.Errorf("open %d bytes: too short: %w", len(sealed), ErrDecrypt)
 	}
 	nonce, body := sealed[:aead.NonceSize()], sealed[aead.NonceSize():]
-	plain, err := aead.Open(nil, nonce, body, nil)
+	plain, err := aead.Open(nil, nonce, body, []byte(at.data))
 	if err != nil {
 		return nil, fmt.Errorf("open %d bytes: %w: %w", len(sealed), ErrDecrypt, err)
 	}

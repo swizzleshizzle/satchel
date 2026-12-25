@@ -518,7 +518,6 @@ func read(ctx context.Context, st *store.Store, d crypt.Domain, t tree, e Entry)
 }
 
 const (
-	sealOverhead = 40   // bytes: the nonce and tag of a sealed chunk
 	manifestRoom = 4096 // bytes: more than a manifest takes, but for its chunk IDs
 	idJSON       = 67   // bytes: a chunk ID in JSON, quoted, with its comma
 )
@@ -542,7 +541,7 @@ func indexRoom(entries []Entry) (int64, error) {
 		index += int64(len(data)) + 12 + idJSON*mostChunks(e.Size)
 	}
 	chunks := mostChunks(index)
-	return index + sealOverhead*chunks + manifestRoom + idJSON*chunks, nil
+	return index + crypt.Overhead*chunks + manifestRoom + idJSON*chunks, nil
 }
 
 // checkRoom refuses a snapshot that would not fit under the storage cap.
@@ -561,7 +560,7 @@ func checkRoom(ctx context.Context, st *store.Store, d crypt.Domain, t tree, ent
 	// Cheap first: everything as if none of it were stored yet.
 	var all int64
 	for _, e := range entries {
-		all += e.Size + sealOverhead*mostChunks(e.Size)
+		all += e.Size + crypt.Overhead*mostChunks(e.Size)
 	}
 	if all <= room-index {
 		return nil
@@ -617,7 +616,7 @@ func newBytes(ctx context.Context, st *store.Store, d crypt.Domain, t tree, entr
 			defer mu.Unlock()
 			if !stored[id] {
 				stored[id] = true
-				total += int64(len(plain)) + sealOverhead
+				total += int64(len(plain)) + crypt.Overhead
 			}
 			return ctx.Err()
 		})
