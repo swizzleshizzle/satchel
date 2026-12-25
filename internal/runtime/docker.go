@@ -164,9 +164,10 @@ func failed(ctx context.Context, what string, err error, secrets ...string) erro
 			text = strings.ReplaceAll(text, secret, "[redacted]")
 		}
 	}
-	// What docker or a container wrote must not steer a terminal.
+	// What docker or a container wrote must not steer a terminal. Lines are kept,
+	// so that whoever shortens them does not lose the last, where the reason is.
 	text = strings.Map(func(r rune) rune {
-		if unicode.IsPrint(r) {
+		if r == '\n' || unicode.IsPrint(r) {
 			return r
 		}
 		return ' '

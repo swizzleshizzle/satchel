@@ -251,5 +251,16 @@ func TestErrorsCannotSteerATerminal(t *testing.T) {
 	_, err := NewDocker(r.exec).Logs(ctx, "satchel-demo")
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "red")
-	assert.NotRegexp(t, "[\x00-\x1f\x7f]", err.Error())
+	assert.NotRegexp(t, "[\x00-\x09\x0b-\x1f\x7f]", err.Error())
+}
+
+// The reason a command failed is usually on its last lines, and whoever shows
+// the error shortens it line by line.
+func TestErrorsKeepTheirLines(t *testing.T) {
+	long := strings.Repeat(strings.Repeat("x", 80)+"\n", 6) + "the reason"
+	r := &recorder{err: errors.New("exit status 1: " + long)}
+	_, err := NewDocker(r.exec).Logs(ctx, "satchel-demo")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "x\nx")
+	assert.True(t, strings.HasSuffix(err.Error(), "\nthe reason"), err.Error())
 }
