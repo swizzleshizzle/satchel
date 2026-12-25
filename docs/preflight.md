@@ -73,5 +73,5 @@ Tested 2026-12-25 with the finished code and `examples/finetune` (the real model
 - The session moved to a rented RTX 3090 at $0.382 per hour and came home while training: **1,020 steps, none missing or repeated**, across two moves and one plain stop
 - To Vast took 341 s, about 2.5 minutes of it the host downloading the image. Home took 105 s
 - Files, `pip` and `apt` packages, a tool installed on the rented machine, and a secret renewed there all came home. The packages included `curl`, which Vast's launcher installs too
-- satchel ended the rental itself, and Vast's list confirmed it. The whole test cost about $0.05
-- `satchel check` took 12.5 minutes for 232 MB in 5,000 pieces, because it reads them from R2 one at a time
+- satchel ended the rental itself, and Vast's list confirmed it. The whole test cost about $0.06
+- `satchel check` took 7.5 to 12.5 minutes for 232 MB in 5,000 pieces, because it reads them from R2 one at a time
