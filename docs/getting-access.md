@@ -99,7 +99,7 @@ You need to be an Owner or Admin of your tailnet.
 
    **What else this changes:** other people in your tailnet no longer reach your devices, nor you theirs. Devices with other tags, subnet routes and exit nodes can't be used until you add a rule for them. An exit node, for example, needs `{"action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:internet:*"]}`. The policy above also leaves out the `"ssh"` section, which only matters if you use Tailscale SSH; satchel doesn't.
 3. If you already have a policy of your own, add the three tags, the last two rules and the tests to it instead. Then **remove every rule that has `*` as a source**, such as `"src": ["*"], "dst": ["*"]`, in `"acls"` and in `"grants"`, and replace it with rules for what you use. A rule with `*` as a source includes the rented machines.
-4. Save. If a test fails, the editor says which, and nothing changes. To check later, use the **Preview rules** tab or run `tailscale ping` between two of your own devices: they should still reach each other.
+4. Save. If a test fails, the editor says which, and nothing changes. The tests under `"tests"` are what shows that a rented machine is shut out: they run at every save. The **Preview rules** tab also shows how the rules apply: no destination should be open to `tag:satchel`. `tailscale ping` between two of your own devices doesn't show this, only that they still reach each other.
 5. Open [Trust credentials](https://console.tailscale.com/admin/settings/trust-credentials), then choose **Credential → OAuth**. Give it **write** access to these two scopes and nothing else:
    - Auth keys (`auth_keys`), with the tag `tag:satchel-admin`
    - Devices, core (`devices:core`), with the same tag
