@@ -1022,8 +1022,8 @@ func TestCredentialsNeverCaptured(t *testing.T) {
 		},
 		"a chain of links": func(t *testing.T, root string) {
 			link(t, root, "root", "/home/me")
-			link(t, root, "home/me/.ssh", "../../keys")
-			put(t, root, "keys/id", secret)
+			link(t, root, "home/me/.ssh", "../../data/keys")
+			put(t, root, "data/keys/id", secret)
 		},
 		"a credential that is a link": func(t *testing.T, root string) {
 			link(t, root, "root/.netrc", "/work/netrc")
@@ -1212,15 +1212,23 @@ func TestCaptureStopsAtTheSizeAtOpening(t *testing.T) {
 }
 
 func TestCaptureStoresAShrunkFileAsRead(t *testing.T) {
-	st, _ := newStore(t)
+	st, r := newStore(t)
 	root := newRoot(t)
 	base := scan(t, root)
-	put(t, root, "log", "one two")
-	onRead(t, func(string) { require.NoError(t, os.Truncate(filepath.Join(root, "log"), 3)) })
+	// Longer than two chunks can be, so that the first is stored long before the
+	// end is read.
+	whole := random(t, 20<<20)
+	const left = 10 << 20
+	put(t, root, "log", whole)
+	var once sync.Once
+	r.onExists = func() {
+		once.Do(func() { assert.NoError(t, os.Truncate(filepath.Join(root, "log"), left)) })
+	}
 
 	idx := capture(t, st, root, base)
-	assert.Equal(t, map[string]string{"/log": "one"}, contents(t, st, idx))
-	assert.EqualValues(t, 3, idx.Entries[0].Size)
+	require.Len(t, idx.Entries, 1)
+	assert.EqualValues(t, left, idx.Entries[0].Size)
+	assert.True(t, contents(t, st, idx)["/log"] == whole[:left])
 }
 
 func TestCaptureLeavesExcludedFilesOut(t *testing.T) {
@@ -1292,5 +1300,86 @@ func TestCredentialLinkTargetIsNotAPattern(t *testing.T) {
 
 		idx := capture(t, st, root, base)
 		assert.Equal(t, map[string]string{"/work/" + neighbour: "mine"}, contents(t, st, idx), target)
+	}
+}
+
+func TestTokenizersAreCaptured(t *testing.T) {
+	st, _ := newStore(t)
+	root := newRoot(t)
+	base := scan(t, root)
+	link(t, root, "root/.cache/huggingface", "/work/hf")
+	for _, name := range []string{"token", "token.lock", "stored_tokens", "stored_tokens.lock"} {
+		put(t, root, "work/hf/"+name, secret)
+	}
+	for _, name := range []string{"tokenizer.json", "tokenizers/x", "tokenized_data/y"} {
+		put(t, root, "work/hf/"+name, "vocabulary")
+	}
+
+	idx := capture(t, st, root, base)
+	assert.Equal(t, map[string]string{
+		"/work/hf/tokenizer.json":   "vocabulary",
+		"/work/hf/tokenizers/x":     "vocabulary",
+		"/work/hf/tokenized_data/y": "vocabulary",
+	}, contents(t, st, idx))
+}
+
+// Keys kept in a work folder would take all of it out of the snapshot.
+func TestCredentialFolderLinkedToAWorkFolder(t *testing.T) {
+	st, _ := newStore(t)
+	root := newRoot(t)
+	base := scan(t, root)
+	link(t, root, "root/.ssh", "/work")
+	put(t, root, "work/model", "weights")
+
+	for _, ex := range []envdiff.Excludes{nil, envdiff.DefaultExcludes()} {
+		_, captured := Capture(ctx, st, domain, root, base, ex)
+		_, estimated := Estimate(ctx, st, domain, root, base, ex)
+		for _, err := range []error{captured, estimated} {
+			assert.ErrorContains(t, err, "/root/.ssh leads to /work")
+			assert.ErrorContains(t, err, "a folder of their own")
+		}
+	}
+
+	// A folder of their own is all it takes.
+	remove(t, root, "root/.ssh")
+	link(t, root, "root/.ssh", "/work/keys")
+	put(t, root, "work/keys/id", secret)
+	assert.Equal(t, map[string]string{"/work/model": "weights"}, contents(t, st, capture(t, st, root, base)))
+}
+
+// A listed file is replaced by the credential file before it is opened, as a
+// program keeping a backup might do, and a new credential takes its place.
+func TestCredentialsNeverCapturedWhenMovedOntoAListedFile(t *testing.T) {
+	st, _ := newStore(t)
+	root := newRoot(t)
+	base := scan(t, root)
+	put(t, root, "root/.netrc", secret)
+	put(t, root, "work/mine", "mine")
+	put(t, root, "work/other", "other")
+	var once sync.Once
+	onRead(t, func(p string) {
+		if p == "/work/mine" {
+			once.Do(func() {
+				require.NoError(t, os.Rename(filepath.Join(root, "root/.netrc"), filepath.Join(root, "work/mine")))
+				put(t, root, "root/.netrc", "a newer secret")
+			})
+		}
+	})
+
+	idx := capture(t, st, root, base)
+	assert.Equal(t, map[string]string{"/work/other": "other"}, contents(t, st, idx))
+}
+
+// A link can be replaced while it is being followed.
+func TestCredentialLinkReplacedWhileFollowed(t *testing.T) {
+	root := newRoot(t)
+	put(t, root, "file", "x")
+	tr, err := openTree(root)
+	require.NoError(t, err)
+	defer tr.close()
+
+	for _, p := range []string{"/file", "/gone", "/file/below"} {
+		_, err := targetOf(tr, p)
+		assert.ErrorIs(t, err, errChanged, p)
 	}
 }

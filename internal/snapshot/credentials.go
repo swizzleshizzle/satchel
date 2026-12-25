@@ -25,10 +25,18 @@ type identity struct{ dev, ino uint64 }
 
 func identityOf(st unix.Stat_t) identity { return identity{uint64(st.Dev), st.Ino} }
 
+// version is a file with what it held when it was seen. It tells a credential
+// that has been moved from a new file that was given the freed inode.
+type version struct {
+	identity
+	mtime, size int64
+}
+
 // credentials is where the secrets under a root are.
 type credentials struct {
-	paths envdiff.Excludes // the places that the patterns lead to
-	files map[identity]bool
+	paths    envdiff.Excludes // the places that the patterns lead to
+	files    map[identity]bool
+	versions map[version]bool // of the same files
 }
 
 // maxLinks is how many links the kernel follows for one path. Past that no file
@@ -51,13 +59,34 @@ func parts(p string, pattern bool) []part {
 }
 
 func findCredentials(t tree) (credentials, error) {
-	c := credentials{files: map[identity]bool{}}
+	c := credentials{files: map[identity]bool{}, versions: map[version]bool{}}
 	for _, pattern := range envdiff.Credentials() {
-		if err := c.resolve(t, nil, parts(strings.Trim(pattern, "/"), true), 0); err != nil {
+		name := strings.Trim(pattern, "/")
+		if strings.HasSuffix(pattern, "/") {
+			if err := checkOwnFolder(t, "/"+name); err != nil {
+				return credentials{}, fmt.Errorf("find credentials %s: %w", pattern, err)
+			}
+		}
+		if err := c.resolve(t, nil, parts(name, true), 0); err != nil {
 			return credentials{}, fmt.Errorf("find credentials %s: %w", pattern, err)
 		}
 	}
 	return c, nil
+}
+
+// checkOwnFolder refuses a credential folder that leads to a folder directly
+// below the root, such as a work folder. All of it would be left out, and
+// nothing would say so until the work was missing.
+func checkOwnFolder(t tree, p string) error {
+	at, _, _, err := walk(t, nil, parts(p, false), 0)
+	if err != nil || len(at) != 1 {
+		return err
+	}
+	st, found, err := lookUp(t, "/"+at[0])
+	if err != nil || !found || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return err
+	}
+	return fmt.Errorf("%s leads to /%s, all of which would be left out of the snapshot: move the keys into a folder of their own", p, at[0])
 }
 
 // resolve adds to c what the names in todo lead to from the folder at.
@@ -153,7 +182,7 @@ func (c *credentials) remember(t tree, p string) error {
 	}
 	switch st.Mode & unix.S_IFMT {
 	case unix.S_IFREG:
-		c.files[identityOf(st)] = true
+		c.add(st)
 	case unix.S_IFDIR:
 		names, err := list(t, p)
 		if err != nil {
@@ -175,10 +204,15 @@ func (c *credentials) remember(t tree, p string) error {
 			return err
 		}
 		if found && st.Mode&unix.S_IFMT == unix.S_IFREG {
-			c.files[identityOf(st)] = true
+			c.add(st)
 		}
 	}
 	return nil
+}
+
+func (c *credentials) add(st unix.Stat_t) {
+	c.files[identityOf(st)] = true
+	c.versions[version{identityOf(st), st.Mtim.Nano(), st.Size}] = true
 }
 
 // literal returns the pattern that matches p and nothing else.
@@ -211,14 +245,19 @@ func lookUp(t tree, p string) (unix.Stat_t, bool, error) {
 	return st, found, err
 }
 
-// targetOf returns the target of the link at p.
-func targetOf(t tree, p string) (string, error) {
+// targetOf returns the target of the link that was just found at p. If there is
+// no link there any more, the error is errChanged.
+func targetOf(t tree, p string) (target string, err error) {
 	dir, name, err := t.parent(p, false)
-	if err != nil {
-		return "", err
+	if err == nil {
+		defer closeFD(dir)
+		target, err = readlinkAt(dir, name)
 	}
-	defer closeFD(dir)
-	return readlinkAt(dir, name)
+	// EINVAL: something other than a link is there now.
+	if missing(err) || errors.Is(err, unix.EINVAL) {
+		err = fmt.Errorf("%s: %w: %w", p, errChanged, err)
+	}
+	return target, err
 }
 
 // list returns the names in the folder at p, or none if there is no folder.

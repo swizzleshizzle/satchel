@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -262,15 +263,18 @@ func startingOver[T any](fn func() (T, error)) (T, error) {
 // The credentials that envdiff.Credentials names are left out, whatever ex holds
 // and under whatever name they are found.
 func Capture(ctx context.Context, st *store.Store, d crypt.Domain, root string, base envdiff.BaseIndex, ex envdiff.Excludes) (Index, error) {
-	idx, err := startingOver(func() (Index, error) { return captureOnce(ctx, st, d, root, base, ex) })
+	// Every credential file seen by any try. One that is moved makes a try start
+	// over, and the next must still know it under its new name.
+	seen := map[version]bool{}
+	idx, err := startingOver(func() (Index, error) { return captureOnce(ctx, st, d, root, base, ex, seen) })
 	if err != nil {
 		return Index{}, fmt.Errorf("capture %s: %w", root, err)
 	}
 	return idx, nil
 }
 
-func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root string, base envdiff.BaseIndex, ex envdiff.Excludes) (Index, error) {
-	t, entries, err := changed(root, base, ex)
+func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root string, base envdiff.BaseIndex, ex envdiff.Excludes, seen map[version]bool) (Index, error) {
+	t, entries, first, err := changed(root, base, ex, seen)
 	if err != nil {
 		return Index{}, err
 	}
@@ -299,8 +303,10 @@ func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root stri
 	if err != nil {
 		return Index{}, err
 	}
+	maps.Copy(seen, now.versions)
 	for i, file := range files {
-		if now.files[file] {
+		// Or one that was a credential's and has been moved under the name read.
+		if first.files[file] || now.files[file] {
 			return Index{}, fmt.Errorf("%s: %w: it is a credential now", entries[i].Path, errChanged)
 		}
 	}
@@ -315,27 +321,28 @@ func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root stri
 // changed opens root and describes what differs from base, sorted by path and
 // without content, leaving out credentials under whatever name. The caller
 // closes the tree.
-func changed(root string, base envdiff.BaseIndex, ex envdiff.Excludes) (tree, []Entry, error) {
+func changed(root string, base envdiff.BaseIndex, ex envdiff.Excludes, seen map[version]bool) (tree, []Entry, credentials, error) {
 	t, err := openTree(root)
 	if err != nil {
-		return tree{}, nil, err
+		return tree{}, nil, credentials{}, err
 	}
-	entries, err := differences(t, root, base, ex)
+	entries, secrets, err := differences(t, root, base, ex, seen)
 	if err != nil {
 		t.close()
-		return tree{}, nil, err
+		return tree{}, nil, credentials{}, err
 	}
-	return t, entries, nil
+	return t, entries, secrets, nil
 }
 
-func differences(t tree, root string, base envdiff.BaseIndex, ex envdiff.Excludes) ([]Entry, error) {
+func differences(t tree, root string, base envdiff.BaseIndex, ex envdiff.Excludes, seen map[version]bool) ([]Entry, credentials, error) {
 	secrets, err := findCredentials(t)
 	if err != nil {
-		return nil, err
+		return nil, credentials{}, err
 	}
+	maps.Copy(seen, secrets.versions)
 	changes, err := envdiff.Diff(root, base, slices.Concat(ex, secrets.paths))
 	if err != nil {
-		return nil, err
+		return nil, credentials{}, err
 	}
 	if afterDiff != nil {
 		afterDiff()
@@ -348,15 +355,15 @@ func differences(t tree, root string, base envdiff.BaseIndex, ex envdiff.Exclude
 		}
 		e, file, err := describe(t, c.Path, c.Type)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", c.Path, gone(err))
+			return nil, credentials{}, fmt.Errorf("%s: %w", c.Path, gone(err))
 		}
-		// A hard link to a credential.
-		if e.Mode.IsRegular() && secrets.files[file] {
+		// A hard link to a credential, or what was one before it was moved.
+		if e.Mode.IsRegular() && (secrets.files[file] || seen[version{file, e.MTime, e.Size}]) {
 			continue
 		}
 		entries = append(entries, e)
 	}
-	return entries, nil
+	return entries, secrets, nil
 }
 
 // gone marks errors that mean a path is no longer what it was.
@@ -526,7 +533,7 @@ func checkRoom(ctx context.Context, st *store.Store, d crypt.Domain, t tree, ent
 // The index and manifest come on top. It uploads nothing.
 func Estimate(ctx context.Context, st *store.Store, d crypt.Domain, root string, base envdiff.BaseIndex, ex envdiff.Excludes) (int64, error) {
 	n, err := startingOver(func() (int64, error) {
-		t, entries, err := changed(root, base, ex)
+		t, entries, _, err := changed(root, base, ex, map[version]bool{})
 		if err != nil {
 			return 0, err
 		}

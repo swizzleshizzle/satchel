@@ -130,7 +130,8 @@ func TestDefaultExcludesList(t *testing.T) {
 		"/usr/lib/i386-linux-gnu/libnvidia*", "/usr/lib/firmware/nvidia/", "/usr/bin/nvidia-*", "/var/lib/satchel/", "/opt/satchel/",
 		"/var/log/satchel.log",
 		"/root/.ssh/", "/etc/ssh/ssh_host_*", "/root/.claude/.credentials.json*", "/root/.netrc*",
-		"/root/.git-credentials*", "/root/.cache/huggingface/token*", "/root/.cache/huggingface/stored_tokens*",
+		"/root/.git-credentials*", "/root/.cache/huggingface/token", "/root/.cache/huggingface/token[^a-z]*",
+		"/root/.cache/huggingface/stored_tokens", "/root/.cache/huggingface/stored_tokens[^a-z]*",
 		"/root/.cache/huggingface/hub/", "/var/cache/apt/",
 	}, DefaultExcludes())
 	for _, pat := range DefaultExcludes() {
@@ -639,13 +640,21 @@ func TestCredentials(t *testing.T) {
 	ex := Credentials()
 	assert.Equal(t, Excludes{
 		"/root/.ssh/", "/etc/ssh/ssh_host_*", "/root/.claude/.credentials.json*", "/root/.netrc*",
-		"/root/.git-credentials*", "/root/.cache/huggingface/token*", "/root/.cache/huggingface/stored_tokens*",
+		"/root/.git-credentials*", "/root/.cache/huggingface/token", "/root/.cache/huggingface/token[^a-z]*",
+		"/root/.cache/huggingface/stored_tokens", "/root/.cache/huggingface/stored_tokens[^a-z]*",
 	}, ex)
 	assert.Subset(t, DefaultExcludes(), ex)
 	for _, p := range []string{
 		"/root/.netrc.bak", "/root/.claude/.credentials.json.tmp", "/root/.cache/huggingface/token.lock",
 	} {
 		assert.True(t, DefaultExcludes().Match(p), p)
+	}
+	// Ordinary training files whose names start the same way.
+	for _, p := range []string{
+		"/root/.cache/huggingface/tokenizer.json", "/root/.cache/huggingface/tokenizers/x",
+		"/root/.cache/huggingface/tokenized_data/y", "/root/.cache/huggingface/stored_tokenizers",
+	} {
+		assert.False(t, DefaultExcludes().Match(p), p)
 	}
 }
 

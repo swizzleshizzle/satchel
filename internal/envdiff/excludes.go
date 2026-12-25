@@ -17,11 +17,14 @@ type Excludes []string
 // these names is not enough where they can be reached by other names, through a
 // link for one: whoever reads the files has to look for that.
 func Credentials() Excludes {
-	// The stars take in the copies that programs leave beside such a file.
+	// The stars take in the copies that programs leave beside such a file. Beside
+	// the Hugging Face tokens a letter may not follow: tokenizers and tokenized
+	// data are kept there, and they are part of the work.
 	return Excludes{
 		"/root/.ssh/", "/etc/ssh/ssh_host_*",
 		"/root/.claude/.credentials.json*", "/root/.netrc*", "/root/.git-credentials*",
-		"/root/.cache/huggingface/token*", "/root/.cache/huggingface/stored_tokens*",
+		"/root/.cache/huggingface/token", "/root/.cache/huggingface/token[^a-z]*",
+		"/root/.cache/huggingface/stored_tokens", "/root/.cache/huggingface/stored_tokens[^a-z]*",
 	}
 }
 
