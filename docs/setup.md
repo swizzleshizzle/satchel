@@ -113,7 +113,7 @@ Other settings you may want to change:
 | `shm_gb` | 2 | shared memory of a session on the home machine |
 | `disk_gb` | 100 | disk to rent on Vast |
 | `forward_ports` | `[8888, 6006]` | ports of a session you can reach (Jupyter, TensorBoard) |
-| `secret_files` | Claude Code's login | secrets, by full path, that never enter a snapshot. A move sends them separately; a rented machine keeps them in memory only. List files, not folders. Copies beside such a file that end in `~`, `.old` or `.orig`, or go on with `.tmp` or `.bak`, are left out too. If you set this, repeat Claude Code's login (`/root/.claude/.credentials.json`) to keep it in the list |
+| `secret_files` | Claude Code's login | secrets, by full path, that never enter a snapshot. A move sends them separately; a rented machine keeps them in memory only. List files, not folders. Copies beside such a file, such as `<file>~`, `<file>.tmp`, `<file>.bak`, `<file>.old` and `<file>.orig`, are left out too. If you set this, repeat Claude Code's login (`/root/.claude/.credentials.json`) to keep it in the list |
 | `limit_gb` (per replica) | 9 for `s3`, none for `local` | storage cap, see the [README](../README.md#how-your-data-is-kept) |
 
 ## 5. The client PC
@@ -154,7 +154,7 @@ To copy files in and out, use `scp` or `sftp`:
 scp -r examples/finetune root@satchel-demo:/work/
 ```
 
-This needs `scp` from OpenSSH 9.0 or newer (`ssh -V` shows the version). An older one needs an `scp` program in the session too, which the default image doesn't have: use `sftp`, or run `apt-get update && apt-get install -y openssh-client` in the session.
+This needs `scp` from OpenSSH 9.0 or newer (`ssh -V` shows the version). An older one needs an `scp` program in the session too, which the default image doesn't seem to have: use `sftp`, or run `apt-get update && apt-get install -y openssh-client` in the session.
 
 Ports 8888 and 6006 are reached by name, for example `http://satchel-demo:8888`. For any other port, forward it over SSH: with `ssh -L 5000:localhost:5000 root@satchel-demo`, the session's port 5000 is at `localhost:5000` on your PC. Only the session's own `localhost` can be forwarded to.
 
@@ -164,7 +164,7 @@ Ports 8888 and 6006 are reached by name, for example `http://satchel-demo:8888`.
 2. Run "Remote-SSH: Connect to Host..." from the command palette and enter `root@satchel-demo`.
 3. Open the folder `/work`.
 
-**This hasn't been tried with a real VS Code yet.** The default image has neither `curl` nor `wget`, so VS Code has to copy its server into the session from your PC. If that fails, run `apt-get update && apt-get install -y wget openssh-client` in the session and connect again.
+**This hasn't been tried with a real VS Code yet.** The default image does not seem to have `curl` or `wget`, so VS Code probably has to copy its server into the session from your PC. If that fails, run `apt-get update && apt-get install -y wget openssh-client` in the session and connect again.
 
 ### Claude Code
 
@@ -232,4 +232,4 @@ satchel up demo     # starts the stopped container; nothing is restored
 satchel run demo    # starts the job again
 ```
 
-Your Claude Code login is still there, also after a move home.
+Your Claude Code login is still there, also after a move home. Only a session that an older version of satchel brought home still has it in memory: log in again there.

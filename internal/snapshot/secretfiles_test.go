@@ -33,7 +33,7 @@ func TestSecretFilesNeverCaptured(t *testing.T) {
 			require.NoError(t, os.Link(filepath.Join(root, ownSecret), filepath.Join(root, "work/copy")))
 		},
 		"copies left beside it": func(t *testing.T, root string) {
-			for _, end := range []string{"", "~", ".tmp-123", ".bak", ".old", ".orig"} {
+			for _, end := range []string{"", "~", ".tmp", ".tmp-123", ".tmp.4", ".bak", ".old", ".orig"} {
 				put(t, root, ownSecret+end, secret)
 			}
 		},
@@ -69,7 +69,7 @@ func TestSecretFileNeighboursAreCaptured(t *testing.T) {
 	root := newRoot(t)
 	base := scan(t, root)
 	mine := map[string]string{}
-	for _, p := range []string{"/work/app/token.py", "/work/app/tokens", "/work/app/tokenizer.json", "/work/app/token.example"} {
+	for _, p := range []string{"/work/app/token.py", "/work/app/tokens", "/work/app/tokenizer.json", "/work/app/token.tmpl", "/work/app/token.example"} {
 		put(t, root, p, "mine")
 		mine[p] = "mine"
 	}

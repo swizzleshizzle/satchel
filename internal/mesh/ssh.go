@@ -29,6 +29,9 @@ const (
 	drainGrace = time.Second
 )
 
+// peerKey is where a connection's context has the address of its other end.
+type peerKey struct{}
+
 // SSH serves the node's port 22 to the peers that allow accepts. The tailnet has
 // already authenticated them, so there is no password or key login. It offers
 // what editors need: shells and commands, file transfer over sftp, and
@@ -47,14 +50,23 @@ func SSH(ctx context.Context, n *Node, hostKey gossh.Signer, allow func(remoteAd
 		return fmt.Errorf("ssh: %w", err)
 	}
 
+	// Asked at each connection, and again before a forward or file transfer
+	// begins: an editor can hold a connection for days.
+	allowed := func(sctx ssh.Context) bool {
+		remote, ok := sctx.Value(peerKey{}).(string)
+		return ok && allow(remote)
+	}
 	var running group
 	server := &ssh.Server{
 		HostSigners: []ssh.Signer{hostKey},
 		// Returning nil closes the connection before the handshake.
-		ConnCallback: func(_ ssh.Context, conn net.Conn) net.Conn {
-			if remote, ok := PeerAddr(conn); !ok || !allow(remote) {
+		ConnCallback: func(sctx ssh.Context, conn net.Conn) net.Conn {
+			remote, ok := PeerAddr(conn)
+			if !ok || !allow(remote) {
 				return nil
 			}
+			// A connection can lose its address later.
+			sctx.SetValue(peerKey{}, remote)
 			return conn
 		},
 		// Remote forwarding needs request handlers, and there are none.
@@ -85,7 +97,10 @@ func SSH(ctx context.Context, n *Node, hostKey gossh.Signer, allow func(remoteAd
 				// A server for this channel alone, to hand its handlers the
 				// channel.
 				ssh.DefaultSessionHandler(&ssh.Server{
-					Handler:           during(runShell),
+					Handler: during(runShell),
+					SessionRequestCallback: func(_ ssh.Session, kind string) bool {
+						return kind != "subsystem" || allowed(sctx)
+					},
 					SubsystemHandlers: map[string]ssh.SubsystemHandler{"sftp": during(serveFiles)},
 				}, conn, channel, sctx)
 			},
@@ -95,6 +110,10 @@ func SSH(ctx context.Context, n *Node, hostKey gossh.Signer, allow func(remoteAd
 					return
 				}
 				defer running.leave()
+				if !allowed(sctx) {
+					_ = newChan.Reject(gossh.Prohibited, "not allowed")
+					return
+				}
 				forwardLocal(sctx, newChan)
 			},
 		},

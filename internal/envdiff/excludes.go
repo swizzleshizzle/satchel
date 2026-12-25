@@ -36,8 +36,9 @@ func SecretFiles(paths []string) Excludes {
 	var ex Excludes
 	for _, p := range paths {
 		p = Literal(p)
-		// ".tmp-" is also what the agent writes such a file under at first.
-		ex = append(ex, p, p+"~", p+".tmp*", p+".bak*", p+".old", p+".orig")
+		// ".tmp-" is also what the agent writes such a file under at first. A
+		// letter may not follow: a token.tmpl is work.
+		ex = append(ex, p, p+"~", p+".tmp", p+".tmp[^a-z]*", p+".bak*", p+".old", p+".orig")
 	}
 	return ex
 }

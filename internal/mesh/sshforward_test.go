@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pkg/sftp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	gossh "golang.org/x/crypto/ssh"
@@ -254,4 +255,39 @@ func TestSSHRefusedLoginGetsNeitherForwardsNorFiles(t *testing.T) {
 	assert.Error(t, err)
 	stop()
 	assert.False(t, reached.Load())
+}
+
+// A login that is taken off the list keeps the connection it has, but opens
+// nothing more over it.
+func TestSSHAsksTheAccessRuleForEachForwardAndFileSession(t *testing.T) {
+	var refused atomic.Bool
+	key := signer(t)
+	addr, _ := startSSH(t, key, func(remote string) bool { return remote != "" && !refused.Load() })
+	c := client(t, addr, key.PublicKey())
+	ln := listen(t)
+	var reached atomic.Int32
+	go func() {
+		for {
+			b, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			reached.Add(1)
+			b.Close()
+		}
+	}()
+	conn, err := c.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	conn.Close()
+	files(t, c)
+	require.Eventually(t, func() bool { return reached.Load() == 1 }, wait, 10*time.Millisecond)
+
+	refused.Store(true)
+	_, err = c.Dial("tcp", ln.Addr().String())
+	var no *gossh.OpenChannelError
+	require.ErrorAs(t, err, &no)
+	assert.Equal(t, gossh.Prohibited, no.Reason)
+	_, err = sftp.NewClient(c)
+	assert.Error(t, err)
+	assert.EqualValues(t, 1, reached.Load())
 }

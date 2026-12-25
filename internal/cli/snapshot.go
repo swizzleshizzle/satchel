@@ -31,7 +31,9 @@ func runSnapshot(ctx context.Context, h home, name string) error {
 	defer done()
 	if holder != "" {
 		if err := h.refresh(ctx, a, name, holder); err != nil {
-			fmt.Fprintln(h.errOut, "WARNING: the agent keeps the settings it had:", err)
+			// It could save a file that has been made a secret since.
+			return fmt.Errorf("nothing was saved, as the agent did not take today's settings, "+
+				"which say what must stay out of a snapshot: %w", err)
 		}
 	}
 	if err := a.Snapshot(ctx); err != nil {

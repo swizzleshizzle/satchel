@@ -27,6 +27,18 @@ func TestSnapshotTellsTheAgentTodaysLimit(t *testing.T) {
 	assert.Less(t, indexOf(r.events, "configure"), indexOf(r.events, "snapshot"))
 }
 
+// The agent might not know of a file that has become a secret since.
+func TestSnapshotNeedsTheAgentToTakeTheSettings(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	r.state = runtime.State{Status: "running", Image: "img:1"}
+	r.fail["configure"] = errors.New("boom")
+	err := runSnapshot(context.Background(), r.h, "demo")
+	assert.ErrorContains(t, err, "boom")
+	assert.ErrorContains(t, err, "nothing was saved")
+	assert.NotContains(t, r.events, "snapshot")
+}
+
 func indexOf(events []string, name string) int {
 	for i, e := range events {
 		if e == name {
