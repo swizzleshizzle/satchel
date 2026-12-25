@@ -755,8 +755,10 @@ func TestDeleteDeviceByHostnameFindsOtherSpellings(t *testing.T) {
 		"on record":          {`"hostname":"Satchel_Demo","name":"satchel-demo.example.ts.net","tags":["tag:satchel"]`, "n1", false, false},
 		"records unreadable": {`"hostname":"Satchel_Demo","name":"satchel-demo.example.ts.net","tags":["tag:satchel"]`, "", true, false},
 		"the user's":         {`"hostname":"Satchel_Demo","name":"satchel-demo.example.ts.net"`, "", false, false},
-		"another name":       {`"hostname":"Satchel_Demo","name":"satchel-demo-1.example.ts.net","tags":["tag:satchel"]`, "", false, false},
-		"the very hostname":  {`"hostname":"satchel-demo","name":"satchel-demo-1.example.ts.net","tags":["tag:satchel"]`, "n1", true, true},
+		// As the second satchel-x is satchel-x-1, which is also the session x-1.
+		"another hostname":  {`"hostname":"satchel-other","name":"satchel-demo.example.ts.net","tags":["tag:satchel"]`, "", false, false},
+		"another name":      {`"hostname":"Satchel_Demo","name":"satchel-demo-1.example.ts.net","tags":["tag:satchel"]`, "", false, false},
+		"the very hostname": {`"hostname":"satchel-demo","name":"satchel-demo-1.example.ts.net","tags":["tag:satchel"]`, "n1", true, true},
 	} {
 		t.Run(what, func(t *testing.T) {
 			deleted := false

@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
+	"tailscale.com/util/dnsname"
 
 	"satchel/internal/config"
 )
@@ -338,10 +339,13 @@ func (a *API) DeleteDeviceByHostname(ctx context.Context, hostname string) error
 }
 
 // squats reports whether d is a session device that nobody knows and that has the
-// name of hostname in the tailnet.
+// name of hostname in the tailnet by calling itself that in another spelling. The
+// name alone does not say so: Tailscale numbers the devices of one hostname, and
+// satchel-demo-1 may be the second satchel-demo or the session demo-1.
 func (a *API) squats(d device, hostname string) bool {
 	name, _, _ := strings.Cut(d.Name, ".")
-	if a.OnRecord == nil || d.NodeID == "" || !strings.EqualFold(name, hostname) || !slices.Contains(d.Tags, tagSession) {
+	if a.OnRecord == nil || d.NodeID == "" || !strings.EqualFold(name, hostname) ||
+		dnsname.SanitizeHostname(d.Hostname) != hostname || !slices.Contains(d.Tags, tagSession) {
 		return false
 	}
 	known, err := a.OnRecord(d.NodeID)
