@@ -25,6 +25,10 @@ type FileStat struct {
 	Link     string
 }
 
+// Differs stands in a BaseIndex for a path that is to count as changed whatever
+// is there now, and as deleted if nothing is. No scan records it.
+var Differs = FileStat{Size: -1}
+
 // BaseIndex maps a path inside the container to its state.
 type BaseIndex map[string]FileStat
 

@@ -80,7 +80,6 @@ type Server struct {
 	joinTimeout, retryMin, retryMax                         time.Duration
 
 	session string
-	base    envdiff.BaseIndex // set before anything is served
 
 	// ctx is what operations run under; cancel ends them.
 	ctx    context.Context
@@ -101,6 +100,7 @@ type Server struct {
 	confMu sync.Mutex
 
 	mu        sync.Mutex
+	base      envdiff.BaseIndex // replaced, never changed
 	hostname  string
 	authKey   string
 	conf      *configuration // nil until configure; replaced, never changed

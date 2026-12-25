@@ -270,6 +270,11 @@ func (s *Server) applyLatest(ctx context.Context, c *configuration) error {
 	if err := snapshot.Apply(ctx, c.store, c.Domain, s.Root, idx, envdiff.DefaultExcludes(), c.SecretFiles); err != nil {
 		return err
 	}
+	// Before the session counts as restored: an agent that is killed in between
+	// has to restore again.
+	if err := s.rebase(idx); err != nil {
+		return err
+	}
 	if err := s.record(m.ID, false); err != nil {
 		return err
 	}
@@ -285,7 +290,7 @@ func (s *Server) snapshotNow() error {
 
 func (s *Server) save(ctx context.Context, c *configuration) error {
 	s.mu.Lock()
-	parent, host := s.snapshot, s.hostname
+	parent, host, base := s.snapshot, s.hostname, s.base
 	s.mu.Unlock()
 	// The new ID has to sort after what is already there.
 	if parent == "" {
@@ -295,7 +300,7 @@ func (s *Server) save(ctx context.Context, c *configuration) error {
 		}
 		parent = id
 	}
-	idx, err := snapshot.Capture(ctx, c.store, c.Domain, s.Root, s.base, envdiff.DefaultExcludes(), c.SecretFiles)
+	idx, err := snapshot.Capture(ctx, c.store, c.Domain, s.Root, base, envdiff.DefaultExcludes(), c.SecretFiles)
 	if err != nil {
 		return err
 	}
