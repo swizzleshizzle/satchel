@@ -1,0 +1,155 @@
+# Getting satchel its keys and access
+
+What you need to set up before satchel can store sessions and rent GPUs: three services, one file of keys. At the end is a rough budget. Prices and menu names were checked on 2026-12-24.
+
+| Service | Used for | Cost to set up |
+|---|---|---|
+| Cloudflare R2 | Stores your encrypted sessions | $0, if you stay under 10 GB |
+| Tailscale | Connects your machines and sessions | Free on the Personal plan |
+| Vast.ai | Rents the GPUs | $10 of prepaid credit to start |
+
+**Don't paste keys into a chat with Claude.** Chats are saved to disk. Put them in the file from step 1, and Claude can use them from there without displaying them.
+
+## 1. Create the keys file
+
+On the home machine (the Linux/WSL server that will run satchel), open a terminal and run:
+
+```bash
+mkdir -p ~/.satchel && chmod 700 ~/.satchel
+touch ~/.satchel/access.env && chmod 600 ~/.satchel/access.env
+nano ~/.satchel/access.env
+```
+
+Paste this in, then fill in each value as you go. Save in nano with Ctrl+O, Enter, then Ctrl+X.
+
+```bash
+R2_ACCOUNT_ID=
+R2_BUCKET=
+R2_ACCESS_KEY_ID=
+R2_SECRET_ACCESS_KEY=
+TS_LOGIN=
+TS_OAUTH_CLIENT_ID=
+TS_OAUTH_CLIENT_SECRET=
+VAST_API_KEY=
+```
+
+This file never goes in the repo.
+
+## 2. Cloudflare R2
+
+1. Sign in at [dash.cloudflare.com](https://dash.cloudflare.com), or create a free account.
+2. Go to **Storage & databases → R2 → Overview** and complete the checkout to turn R2 on. It should say **$0 due today**, with 10 GB of storage, 1 million Class A and 10 million Class B operations included each month.
+3. Select **Create bucket**. Give it a name such as `satchel-sessions`, leave the location on **Automatic**, choose the **Standard** storage class, and create it. The name goes in `R2_BUCKET`.
+4. Back on the R2 **Overview** page, under **Account Details**, copy the account ID into `R2_ACCOUNT_ID`.
+5. In the same place, select **Manage** next to **API Tokens**, then **Create Account API token**:
+   - Permission: **Object Read & Write**
+   - Buckets: **only** the bucket you just made
+6. Copy the **Access Key ID** and **Secret Access Key** into the file. The secret is shown only once.
+
+Limiting the token to one bucket matters: in this first version, the rented GPU machine receives this key.
+
+### Staying under the free 10 GB
+
+Cloudflare has no setting that stops R2 at a limit, so there are two safeguards:
+
+- **Satchel stops at 9 GB.** Before every upload, it checks how much the whole bucket holds. If the upload would pass 9 GB, it refuses and tells you, and nothing is uploaded. It warns you from 7.2 GB, and `satchel ls` always shows the current total. Only you can raise the limit, by editing satchel's config file. Until satchel is built, nothing uses the bucket except a tiny test of your key.
+- **Cloudflare emails you if any charge appears.** Set this up now: **Manage Account → Billing → Billable Usage → Create budget alert**. Enter the lowest amount it accepts and your email. This alert covers your whole Cloudflare account and doesn't stop usage, so treat it as a backup.
+
+You can check the bucket yourself under its **Metrics** tab. If you did go over, the checkout page lists $0.015 per GB per month, so 1 GB over for a whole month is about 2 cents.
+
+## 3. Tailscale
+
+You need to be an Owner or Admin of your tailnet. These steps assume a policy that denies by default and has a `group:admins` that can reach everything.
+
+1. Open the [Access controls](https://console.tailscale.com/admin/acls) page and **save a copy of the current policy** somewhere safe.
+2. **Add the tags.** Paste this between the end of the `"groups"` section and the start of `"acls"`:
+
+   ```
+       // Satchel: which accounts may create its temporary devices.
+       "tagOwners": {
+           "tag:satchel-admin": ["group:admins"],
+           "tag:satchel":       ["tag:satchel-admin"],
+           "tag:satchel-cli":   ["tag:satchel-admin"],
+       },
+   ```
+
+3. **Add one rule.** Paste this inside `"acls"`, after your own rules:
+
+   ```
+           // Satchel's own command-line tool: control port on sessions only.
+           {
+               "action": "accept",
+               "users":  ["tag:satchel-cli"],
+               "ports":  ["tag:satchel:7777"],
+           },
+   ```
+
+4. Save. If the editor rejects the new rule, change `"users"` to `"src"` and `"ports"` to `"dst"` in that rule only. Leave everything else as it is.
+5. Open [Trust credentials](https://console.tailscale.com/admin/settings/trust-credentials), then choose **Credential → OAuth**. Give it **write** access to these two scopes and nothing else:
+   - Auth keys (`auth_keys`), with the tag `tag:satchel-admin`
+   - Devices, core (`devices:core`), with the same tag
+6. Generate it, then copy the client ID and secret into the file. The secret is shown only once.
+7. In `TS_LOGIN`, put the email of the Tailscale account signed in on the PC you'll work from. If you use two accounts, separate them with a comma. Only these accounts will be able to open your sessions.
+
+**What this allows:**
+
+| Who | Access to satchel sessions |
+|---|---|
+| Your own accounts (`group:admins`) | Full, through your own rules |
+| Anyone else in your tailnet | None, because no rule grants it |
+| A rented GPU machine | Can't open connections to any of your devices, because no rule lists `tag:satchel` as a source |
+
+If a training run ever needs something on your home network, add a rule for that one address and port then.
+
+## 4. Vast.ai
+
+1. Create an account at [cloud.vast.ai](https://cloud.vast.ai).
+2. Go to **Billing → Add Credit** and add **$10** (the minimum is $5).
+3. On the Billing page, leave automatic billing off and turn on the low-balance email. Vast has no spending cap, so prepaid credit is your main limit.
+4. Open [Keys](https://cloud.vast.ai/manage-keys/), then under **API Keys** select **+New**. Name it `satchel` and allow only:
+   - `misc` (search for machines)
+   - `instance_read`
+   - `instance_write` (rent and shut down machines)
+5. Copy the key into `VAST_API_KEY`. It is shown only once.
+
+**Know this about billing:** a *stopped* machine still charges for storage. Only *destroying* it stops all charges. Satchel destroys machines after use, but check the [Instances](https://cloud.vast.ai/instances/) page after a test. If a card is saved, Vast can charge it when your balance goes below zero.
+
+## 5. Finish
+
+Tell Claude the file is ready. It will test each key and report only whether it works.
+
+You don't need a Hugging Face account, because the example model should download without one. You'll sign in to Claude Code once, inside your first session.
+
+**If a key ever leaks,** delete it on the same page where you made it, create a new one, and update the file.
+
+## Rough budget
+
+### Building and testing the first version: about $25, and allow up to $40
+
+| Item | Assumption | Estimate |
+|---|---|---|
+| Test moves on an RTX 3090 | 25 hours at about $0.40 | $10 |
+| Final tests on an RTX 4090 | 5 hours at about $0.95 | $5 |
+| Data transfer on Vast.ai | about 375 GB at $0.012 and 100 GB at $0.05 | $9–10 |
+| Cloudflare R2 | capped at 9 GB, inside the free 10 GB | $0 |
+| Tailscale, Go, Docker images | free | $0 |
+| **Total** | | **about $25** |
+
+The hours and data sizes are guesses. The rates are real: they come from verified datacenter machines listed on Vast.ai on 2026-12-24, and they change daily. Start with $10 and top up as needed.
+
+### Using it afterwards
+
+| Use | Rate |
+|---|---|
+| RTX 3090 | $0.27–0.48 per hour |
+| RTX 4090 | $0.71–1.37 per hour, including 100 GB of disk |
+| Moving data on or off a rented machine | $0.01–0.05 per GB |
+| R2 storage | $0 up to 10 GB; satchel stops at 9 GB. Downloads are free |
+
+For example, 10 hours a month on an RTX 4090 comes to roughly $7–14, plus data transfer.
+
+### What could cost more than expected
+
+- **A rented machine left running:** an RTX 4090 costs about $17–33 per day.
+- **Filling the 9 GB:** the first version never deletes old snapshots, so storage only grows. When it's full, you either start a new bucket and delete the old one, or raise the limit and pay. The checkout page showed $0.015 per GB per month on 2026-12-24, and Cloudflare's pricing page lists a rise to $0.0185.
+- **Tailscale limits:** the free plan lists 6 users and 1,000 minutes a month for temporary devices, which is how satchel sessions connect. Tailscale says it doesn't currently enforce the temporary-device limit, but that could change.
