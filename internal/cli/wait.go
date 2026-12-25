@@ -65,7 +65,8 @@ func (h home) exitedError(ctx context.Context, container string) error {
 	defer cancel()
 	logs, err := h.containers.Logs(ctx, container)
 	if err != nil {
-		return fmt.Errorf("the container %s has exited, and its log could not be read: %w", container, err)
+		// The error holds what docker read of the log before it failed.
+		return fmt.Errorf("the container %s has exited, and its log could not be read:\n%s", container, h.printable(err.Error()))
 	}
 	return fmt.Errorf("the container %s has exited. Its last lines:\n%s", container, h.printable(logs))
 }

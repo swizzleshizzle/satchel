@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -163,6 +164,13 @@ func failed(ctx context.Context, what string, err error, secrets ...string) erro
 			text = strings.ReplaceAll(text, secret, "[redacted]")
 		}
 	}
+	// What docker or a container wrote must not steer a terminal.
+	text = strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return ' '
+	}, text)
 	// Not wrapped: the original would still hold them.
 	return fmt.Errorf("docker %s: %s", what, text)
 }

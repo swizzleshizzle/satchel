@@ -156,6 +156,13 @@ func (h home) upStopped(ctx context.Context, name string, d crypt.Domain, state 
 	if err := takeLease(); err != nil {
 		return err
 	}
+	// Looked at again: another `up` may have started it while this one joined.
+	switch now, err := h.containers.State(ctx, container); {
+	case err != nil:
+		return err
+	case now.Status != state.Status:
+		return fmt.Errorf("the container %s is %q now and was %q a moment ago, so it is left alone", container, now.Status, state.Status)
+	}
 	// Before the start: the agent joins by itself if its old key still works.
 	if err := h.forget(ctx, container); err != nil {
 		return err

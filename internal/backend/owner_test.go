@@ -5,6 +5,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,9 +19,14 @@ import (
 // asRoot makes Local believe it is root, and hands its chowns to fn.
 func asRoot(t *testing.T, euid int, fn func(path string, uid, gid int) error) {
 	t.Helper()
-	wasEuid, wasChown := geteuid, chown
+	wasEuid, wasChown, wasFchown := geteuid, chown, fchown
 	geteuid, chown = func() int { return euid }, fn
-	t.Cleanup(func() { geteuid, chown = wasEuid, wasChown })
+	fchown = func(f *os.File, uid, gid int) error {
+		_, err := f.Stat()
+		assert.NoError(t, err, "through the open file")
+		return fn(f.Name(), uid, gid)
+	}
+	t.Cleanup(func() { geteuid, chown, fchown = wasEuid, wasChown, wasFchown })
 }
 
 func TestLocalPutGivesWhatItMakesToTheRootsOwner(t *testing.T) {
@@ -74,4 +80,30 @@ func TestLocalPutLeavesOwnersAloneUnlessRoot(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, NewLocal("home", t.TempDir()).Put(context.Background(), "chunks/ab/abcd", []byte("x")))
+}
+
+// A folder can be left with its maker's owner: by a chown that failed, or a
+// process that was killed before it.
+func TestLocalPutGivesAwayAFolderThatWasLeftBehind(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "chunks", "ab"), 0o700))
+	was := folderOwner
+	folderOwner = func(info fs.FileInfo) (int, int, bool) {
+		uid, gid, ok := was(info)
+		if info.Name() == "ab" {
+			uid++
+		}
+		return uid, gid, ok
+	}
+	t.Cleanup(func() { folderOwner = was })
+	var given []string
+	asRoot(t, 0, func(path string, _, _ int) error {
+		given = append(given, strings.TrimPrefix(path, root))
+		return nil
+	})
+
+	require.NoError(t, NewLocal("home", root).Put(context.Background(), "chunks/ab/abcd", []byte("x")))
+	require.Len(t, given, 2)
+	assert.Equal(t, "/chunks/ab", given[0])
+	assert.True(t, strings.HasSuffix(given[1], tmpSuffix))
 }

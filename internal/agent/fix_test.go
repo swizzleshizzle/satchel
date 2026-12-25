@@ -750,3 +750,14 @@ func TestARenameOutlastsARestart(t *testing.T) {
 	next.run()
 	assert.Equal(t, "satchel-moved", next.node().hostname, "not the one the container was made with")
 }
+
+func TestSettingsAreNotTakenWithoutAWorkFolder(t *testing.T) {
+	h := newHarness(t)
+	c := h.serve(allowAll)
+	// Nothing can be made under a file.
+	h.put("a-file", "x")
+	h.s.Root = filepath.Join(h.root, "a-file")
+	assert.ErrorContains(t, c.Configure(t.Context(), newSettings(t)), "work folder")
+	assert.Nil(t, h.s.configured())
+	assert.NoFileExists(t, h.s.statePath, "not noted as the session's own")
+}

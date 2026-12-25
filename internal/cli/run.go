@@ -11,6 +11,7 @@ import (
 	"satchel/internal/agent"
 	"satchel/internal/backend"
 	"satchel/internal/job"
+	"satchel/internal/runtime"
 	"satchel/internal/session"
 )
 
@@ -81,6 +82,11 @@ func (h home) reach(ctx context.Context, name string) (sessionAgent, agent.Statu
 	// reachable while the storage is not.
 	lease, leaseErr := session.GetLease(ctx, h.store, d, name)
 	if errors.Is(leaseErr, backend.ErrNotFound) {
+		// A failed look leaves the plain answer.
+		if state, err := h.containers.State(ctx, containerName(name)); err == nil && state != (runtime.State{}) {
+			return nil, none, nil, fmt.Errorf("session %q has a container here but no lease: stop it with `%s stop %s`, "+
+				"then, if no other machine runs it, `satchel up %s --take-over`", name, h.docker(), containerName(name), name)
+		}
 		return nil, none, nil, fmt.Errorf("there is no session %q: it has no lease. `satchel ls` lists the sessions", name)
 	}
 	agents, done, err := h.connect(ctx)

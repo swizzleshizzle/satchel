@@ -98,16 +98,20 @@ func (s *Server) configure(set Settings) error {
 		hostKey:  key,
 	}
 
-	if err := s.adopt(c); err != nil {
-		return err
-	}
-
 	// Only for a new session: before a restore it would make a folder that the
-	// restore may have to replace by a link.
+	// restore may have to replace by a link. Before the settings are taken over,
+	// so that a failure leaves nothing half done.
 	if set.NewSession {
 		if err := s.makeWorkDir(); err != nil {
 			return err
 		}
+	}
+
+	if err := s.adopt(c); err != nil {
+		return err
+	}
+
+	if set.NewSession {
 		s.keepClaudeHistory()
 	}
 	s.applyAccess()

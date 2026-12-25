@@ -763,3 +763,86 @@ func TestCommandsFailSoonWhenNobodyAnswers(t *testing.T) {
 		}
 	}
 }
+
+func TestAFailedLogReadShowsNothingRaw(t *testing.T) {
+	r := stopped(t)
+	r.rekeys, r.rekeyErr = 1000000, runtime.ErrNoSocket
+	r.h.containers = diesAtOnce{r}
+	// docker puts what the container wrote into the error.
+	r.fail["logs"] = errors.New("exit status 1: tskey-auth-X " + s3Secret + " \x1b[31m why")
+	err := r.up(false)
+	assert.ErrorContains(t, err, "could not be read")
+	assert.ErrorContains(t, err, "why")
+	assert.NotContains(t, err.Error(), "tskey-auth-X")
+	assert.NotContains(t, err.Error(), "\x1b")
+	r.noSecrets(err)
+}
+
+// appears is a rig where somebody else's container turns up during the check of
+// the image.
+type appears struct{ *rig }
+
+func (a appears) CheckMounts(context.Context, string, string) error {
+	a.rig.state = runtime.State{Status: "running", Image: "img", RunID: "theirs"}
+	return nil
+}
+
+func TestNothingIsForgottenIfAContainerAppears(t *testing.T) {
+	for _, fresh := range []func(*rig) error{
+		(*rig).newSession,
+		func(r *rig) error {
+			r.lease("local")
+			r.save(r.h.config.BaseImage)
+			return r.up(false)
+		},
+	} {
+		r := newRig(t)
+		r.h.containers = appears{r}
+		assert.ErrorContains(t, fresh(r), "demo")
+		assert.Empty(t, r.forgot)
+		assert.NotContains(t, r.events, "run")
+		assert.NotContains(t, r.events, "remove")
+	}
+}
+
+// `new` looks again after the image check, so here it turns up later still.
+func TestNewForgetsNothingIfAContainerAppearsWhileJoining(t *testing.T) {
+	r := newRig(t)
+	join := r.h.join
+	r.h.join = func(ctx context.Context) (func(string) sessionAgent, func() error, error) {
+		r.state = runtime.State{Status: "running", Image: "img", RunID: "theirs"}
+		return join(ctx)
+	}
+	assert.ErrorContains(t, r.newSession(), "satchel-demo")
+	assert.Empty(t, r.forgot)
+	assert.NotContains(t, r.events, "run")
+}
+
+// Another `up` started the stopped container while this one joined the tailnet.
+func TestNothingIsForgottenIfTheStoppedContainerWasStarted(t *testing.T) {
+	r := stopped(t)
+	join := r.h.join
+	r.h.join = func(ctx context.Context) (func(string) sessionAgent, func() error, error) {
+		r.state.Status = "running"
+		return join(ctx)
+	}
+	assert.ErrorContains(t, r.up(false), "running")
+	assert.Empty(t, r.forgot)
+	assert.NotContains(t, r.events, "start")
+}
+
+func TestAContainerWithoutALeaseIsNotCalledNoSession(t *testing.T) {
+	r := newRig(t)
+	r.state = runtime.State{Status: "running", Image: "img"}
+	for _, err := range []error{
+		runJob(context.Background(), r.h, "demo", job.Spec{}),
+		runStop(context.Background(), r.h, "demo"),
+		runSnapshot(context.Background(), r.h, "demo"),
+	} {
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "there is no session")
+		assert.ErrorContains(t, err, r.h.docker()+" stop satchel-demo")
+		assert.ErrorContains(t, err, "satchel up demo --take-over")
+	}
+	assert.Empty(t, r.events)
+}

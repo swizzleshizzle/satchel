@@ -32,8 +32,10 @@ var syncDir = func(dir string) error {
 
 // Both are variables so that tests can stand in for root.
 var (
-	geteuid = os.Geteuid
-	chown   = os.Lchown
+	geteuid     = os.Geteuid
+	chown       = os.Lchown
+	fchown      = (*os.File).Chown
+	folderOwner = ownerOf
 )
 
 // Local keeps each object as a file under a folder. The folder must exist, and
@@ -95,14 +97,9 @@ func (l *Local) makeFolders(name string) ([]string, error) {
 	parts := strings.Split(name, "/")
 	for _, part := range parts[:len(parts)-1] {
 		dir = filepath.Join(dir, part)
-		switch err := os.Mkdir(dir, 0o700); {
-		case err == nil:
-			// Removed again if that fails: found there, it would not be tried
-			// a second time.
-			if err := l.giveAway(dir); err != nil {
-				return nil, errors.Join(err, os.Remove(dir))
-			}
-		case !errors.Is(err, fs.ErrExist):
+		err := os.Mkdir(dir, 0o700)
+		made := err == nil
+		if err != nil && !errors.Is(err, fs.ErrExist) {
 			return nil, err
 		}
 		info, err := os.Lstat(dir)
@@ -112,33 +109,66 @@ func (l *Local) makeFolders(name string) ([]string, error) {
 		if !info.IsDir() {
 			return nil, fmt.Errorf("%q is not a folder", part)
 		}
+		if err := l.giveAwayFolder(dir, info, made); err != nil {
+			return nil, err
+		}
 		folders = append(folders, dir)
 	}
 	return folders, nil
 }
 
-// giveAway gives path the owner of the replica's folder, if this is root.
-func (l *Local) giveAway(path string) error {
+// owner returns who is to own what is made here: the folder's owner, if this is
+// root, and otherwise nobody, as there is then nothing to change.
+func (l *Local) owner() (uid, gid int, change bool, err error) {
 	if geteuid() != 0 {
-		return nil
+		return 0, 0, false, nil
 	}
 	info, err := os.Stat(l.root)
 	if err != nil {
-		return fmt.Errorf("find the folder's owner: %w", err)
+		return 0, 0, false, fmt.Errorf("find the folder's owner: %w", err)
 	}
-	uid, gid, ok := ownerOf(info)
-	if !ok {
+	uid, gid, change = folderOwner(info)
+	return uid, gid, change, nil
+}
+
+// giveAwayFolder gives away a folder that was just made, or one that still has
+// another owner: a chown failed, or the process ended before it.
+func (l *Local) giveAwayFolder(dir string, info fs.FileInfo, made bool) error {
+	uid, gid, change, err := l.owner()
+	if err != nil || !change {
+		return err
+	}
+	if has, group, ok := folderOwner(info); !made && ok && has == uid && group == gid {
 		return nil
 	}
-	if err := chown(path, uid, gid); err != nil {
-		return fmt.Errorf("give %s the folder's owner: %w", path, err)
+	if err := chown(dir, uid, gid); err != nil {
+		err = fmt.Errorf("give %s the folder's owner: %w", dir, err)
+		// Left there, it would shut its owner out until something is put in it
+		// again.
+		if made {
+			err = errors.Join(err, os.Remove(dir))
+		}
+		return err
+	}
+	return nil
+}
+
+// giveAway gives an open file to the folder's owner. Through the handle, so that
+// it is this file whatever has happened to its name.
+func (l *Local) giveAway(f *os.File) error {
+	uid, gid, change, err := l.owner()
+	if err != nil || !change {
+		return err
+	}
+	if err := fchown(f, uid, gid); err != nil {
+		return fmt.Errorf("give %s the folder's owner: %w", f.Name(), err)
 	}
 	return nil
 }
 
 // writeAtomic writes data to path through a temporary file, which own is run on
 // before it takes the name.
-func writeAtomic(ctx context.Context, path string, data []byte, own func(string) error) (err error) {
+func writeAtomic(ctx context.Context, path string, data []byte, own func(*os.File) error) (err error) {
 	// CreateTemp gives every writer its own file, with mode 0600.
 	f, err := os.CreateTemp(filepath.Dir(path), "put-*"+tmpSuffix)
 	if err != nil {
@@ -153,6 +183,10 @@ func writeAtomic(ctx context.Context, path string, data []byte, own func(string)
 		}
 	}()
 	_, err = f.Write(data)
+	// Before the sync, which then makes the new owner durable too.
+	if err == nil {
+		err = own(f)
+	}
 	if err == nil {
 		err = f.Sync()
 	}
@@ -160,9 +194,6 @@ func writeAtomic(ctx context.Context, path string, data []byte, own func(string)
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := own(f.Name()); err != nil {
 		return err
 	}
 	return os.Rename(f.Name(), path)

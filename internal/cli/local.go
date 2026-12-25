@@ -212,6 +212,14 @@ func (h home) settings(name string, d crypt.Domain, image string, newSession boo
 // to this machine: the device under its name is deleted.
 func (h home) create(ctx context.Context, name, image string, mounts []runtime.Mount, setUp func() error) error {
 	container := containerName(name)
+	// The last look was before the image check and joining the tailnet. Another
+	// command may have started one since, whose node must not be deleted.
+	switch state, err := h.containers.State(ctx, container); {
+	case err != nil:
+		return err
+	case state != (runtime.State{}):
+		return fmt.Errorf("the container %s has appeared meanwhile (%s), so nothing is done to it", container, state.Status)
+	}
 	if err := h.forget(ctx, container); err != nil {
 		return err
 	}

@@ -245,3 +245,11 @@ func TestRekeyTellsThatNobodyListensYet(t *testing.T) {
 	r := &recorder{err: errors.New("exit status 1: satchel: rekey: 500: join failed")}
 	assert.NotErrorIs(t, NewDocker(r.exec).Rekey(ctx, "satchel-demo", testKey), ErrNoSocket)
 }
+
+func TestErrorsCannotSteerATerminal(t *testing.T) {
+	r := &recorder{err: errors.New("exit status 1: \x1b[31mred\r\nnext\x07")}
+	_, err := NewDocker(r.exec).Logs(ctx, "satchel-demo")
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "red")
+	assert.NotRegexp(t, "[\x00-\x1f\x7f]", err.Error())
+}
