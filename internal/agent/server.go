@@ -68,7 +68,7 @@ func FromEnv() (Options, error) {
 // Server is the agent.
 type Server struct {
 	Root   string // the file system that is saved and restored
-	ShmDir string // where secrets are kept, in memory
+	ShmDir string // where a rented machine keeps secrets, in memory
 
 	// Replaced by tests.
 	basePath, statePath, stateDir, socket, logPath, cpuinfo string

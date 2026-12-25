@@ -396,6 +396,9 @@ func (d docker) ReadFile(ctx context.Context, name, _ string) ([]byte, bool, err
 	}
 	return []byte(secretBytes), true, err
 }
+func (d docker) Owner(context.Context, string, string) (int, int, bool, error) {
+	return 1000, 1001, !d.w.noSecret, nil
+}
 func (d docker) Rekey(ctx context.Context, name, _ string) error {
 	if err := d.w.event(ctx, "rekey "+name); err != nil {
 		return err

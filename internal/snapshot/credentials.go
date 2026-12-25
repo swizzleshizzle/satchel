@@ -17,8 +17,9 @@ import (
 // through a link, such as a cache folder moved to a larger disk, through a hard
 // link, or because a program writes it under a temporary name first. So the
 // patterns of envdiff.Credentials, and of envdiff.SecretFiles for the user's own,
-// are followed to where they lead, and the files there are known by identity too. No other exclude is followed: a link from
-// /mnt to the work folder must not leave the work out.
+// are followed to where they lead, and the files there are known by identity too.
+// No other exclude is followed: a link from /mnt to the work folder must not
+// leave the work out.
 
 // identity is what a file is, whatever it is called.
 type identity struct{ dev, ino uint64 }

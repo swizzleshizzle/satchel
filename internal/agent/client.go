@@ -68,7 +68,7 @@ func (c *Client) Configure(ctx context.Context, s Settings) error {
 	return c.call(ctx, "configure", http.MethodPost, "/v1/configure", s.wire(), nil)
 }
 
-// PushSecrets puts files into the session that are kept in memory only.
+// PushSecrets puts files into the session that no snapshot holds.
 func (c *Client) PushSecrets(ctx context.Context, files []SecretFile) error {
 	return c.call(ctx, "push secrets", http.MethodPost, "/v1/secrets", secretsRequest{files}, nil)
 }

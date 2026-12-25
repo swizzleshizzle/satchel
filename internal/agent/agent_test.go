@@ -348,6 +348,7 @@ func settings(t *testing.T) Settings {
 		BaseImage:     "image:1",
 		AllowedLogins: []string{"you@example.com"},
 		ForwardPorts:  []int{8888},
+		Holder:        "vast:7",
 		SecretFiles:   []string{"/root/.claude/.credentials.json", "/root/.claude/token", "/root/.netrc"},
 	}
 }
@@ -593,15 +594,17 @@ func TestBadSecretsWriteNothing(t *testing.T) {
 	}
 	good := secretFile("/root/good", "x")
 	for name, files := range map[string][]SecretFile{
-		"relative":   {good, secretFile("root/x", "x")},
-		"not clean":  {good, secretFile("/root/../x", "x")},
-		"the root":   {good, secretFile("/", "x")},
-		"a NUL":      {good, secretFile("/root/x\x00", "x")},
-		"a folder":   {good, secretFile("/root/folder", "x")},
-		"too large":  {good, secretFile("/root/big", strings.Repeat("x", 1<<20+1))},
-		"too many":   many,
-		"not listed": {good, secretFile("/root/other", "x")},
-		"in the shm": {good, secretFile(h.s.ShmDir+"/x", "x")},
+		"relative":     {good, secretFile("root/x", "x")},
+		"not clean":    {good, secretFile("/root/../x", "x")},
+		"the root":     {good, secretFile("/", "x")},
+		"a NUL":        {good, secretFile("/root/x\x00", "x")},
+		"a folder":     {good, secretFile("/root/folder", "x")},
+		"too large":    {good, secretFile("/root/big", strings.Repeat("x", 1<<20+1))},
+		"too many":     many,
+		"not listed":   {good, secretFile("/root/other", "x")},
+		"no such owner":{good, {Path: "/root/f1", UID: -1}},
+		"nor group":    {good, {Path: "/root/f1", GID: 1<<32 - 1}},
+		"in the shm":    {good, secretFile(h.s.ShmDir+"/x", "x")},
 	} {
 		assert.ErrorContains(t, c.PushSecrets(t.Context(), files), "400", name)
 		assert.NoFileExists(t, filepath.Join(h.root, "root/good"), name)

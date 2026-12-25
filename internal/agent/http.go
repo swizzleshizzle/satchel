@@ -143,11 +143,21 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, http.StatusConflict, ErrBusy)
 		return
 	}
-	if err := checkSecrets(s.Root, s.ShmDir, s.configured().SecretFiles, req.Files); err != nil {
+	c := s.configured()
+	inMemory, err := secretsInMemory(c.Holder)
+	if err == nil {
+		err = checkSecrets(s.Root, s.ShmDir, c.SecretFiles, req.Files)
+	}
+	if err != nil {
 		s.refuse(w, http.StatusBadRequest, err)
 		return
 	}
-	s.done(w, http.StatusOK, writeSecrets(s.Root, s.ShmDir, req.Files))
+	if inMemory {
+		err = writeSecrets(s.Root, s.ShmDir, req.Files)
+	} else {
+		err = storeSecrets(s.Root, req.Files)
+	}
+	s.done(w, http.StatusOK, err)
 }
 
 func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {

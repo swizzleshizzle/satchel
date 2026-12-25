@@ -59,6 +59,9 @@ type Runtime interface {
 	// ReadFile returns the file at path in the container, or false if there is
 	// none.
 	ReadFile(ctx context.Context, name, path string) ([]byte, bool, error)
+	// Owner returns who the file at path in the container belongs to, or false if
+	// there is none.
+	Owner(ctx context.Context, name, path string) (uid, gid int, found bool, err error)
 	// Rekey gives the agent in the container a new tailnet key.
 	Rekey(ctx context.Context, name, authKey string) error
 	// Logs returns the last lines the container has written.
@@ -312,6 +315,32 @@ func (d *Docker) ReadFile(ctx context.Context, name, path string) ([]byte, bool,
 		return nil, false, failed(ctx, "exec "+name+" cat "+path, err)
 	}
 	return out, true, nil
+}
+
+// Owner reads whose a file in a running container is.
+func (d *Docker) Owner(ctx context.Context, name, path string) (uid, gid int, found bool, err error) {
+	if err := ours(name); err != nil {
+		return 0, 0, false, err
+	}
+	// Following links, as cat does.
+	out, err := d.exec(ctx, Command{Args: []string{"exec", name, "stat", "-L", "-c", "%u %g", path}})
+	if err != nil {
+		if strings.Contains(err.Error(), "stat: cannot stat") && strings.Contains(err.Error(), "No such file or directory") {
+			return 0, 0, false, nil
+		}
+		return 0, 0, false, failed(ctx, "exec "+name+" stat "+path, err)
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) == 2 {
+		uid, err = strconv.Atoi(fields[0])
+		if err == nil {
+			gid, err = strconv.Atoi(fields[1])
+		}
+	}
+	if len(fields) != 2 || err != nil {
+		return 0, 0, false, fmt.Errorf("docker exec %s stat %s: unexpected answer %q", name, path, out)
+	}
+	return uid, gid, true, nil
 }
 
 // Rekey gives the running agent a new tailnet key, on standard input.

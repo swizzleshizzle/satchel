@@ -51,7 +51,8 @@ type Settings struct {
 	// NewSession is set for a session that has never been saved.
 	NewSession bool
 	// Holder says which copy the agent is, as the lease would name it: "local"
-	// or "vast:<id>". Status echoes it, as copies are otherwise alike.
+	// or "vast:<id>". Status echoes it, as copies are otherwise alike, and it
+	// decides where secret files are kept.
 	Holder string
 	// ForwardPorts are the tailnet ports passed on to localhost. nil means the
 	// default ones, an empty list none.
@@ -106,11 +107,15 @@ func (w wireSettings) settings() (Settings, error) {
 	return s, nil
 }
 
-// SecretFile is a file to be kept in memory in the session.
+// SecretFile is a file that is sent to the session by itself, as no snapshot
+// holds it. A rented machine keeps it in memory, the user's own on disk.
 type SecretFile struct {
 	Path string      `json:"path"`
 	Mode fs.FileMode `json:"mode"` // not applied: only the owner may read a secret
 	Data []byte      `json:"data"`
+	// UID and GID are who it belongs to. In memory it is the agent's.
+	UID int `json:"uid"`
+	GID int `json:"gid"`
 }
 
 type secretsRequest struct {

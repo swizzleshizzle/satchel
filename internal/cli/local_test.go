@@ -171,6 +171,9 @@ func (r *rig) Remove(ctx context.Context, _ string) error {
 	r.state = runtime.State{}
 	return r.event("remove")
 }
+func (r *rig) Owner(context.Context, string, string) (int, int, bool, error) {
+	return 0, 0, false, nil
+}
 func (r *rig) ReadFile(context.Context, string, string) ([]byte, bool, error) { return nil, false, nil }
 func (r *rig) Rekey(_ context.Context, _, key string) error {
 	r.keys = append(r.keys, key)

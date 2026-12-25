@@ -40,9 +40,46 @@ func checkSecrets(root, shm string, configured []string, files []SecretFile) err
 			return fmt.Errorf("secret file %q: the settings do not list it", p)
 		case len(f.Data) > maxSecretSize:
 			return fmt.Errorf("secret file %q: larger than %d bytes", p, maxSecretSize)
+		// The highest ID means "leave as it is" to chown.
+		case f.UID < 0 || f.GID < 0 || uint64(f.UID) >= 1<<32-1 || uint64(f.GID) >= 1<<32-1:
+			return fmt.Errorf("secret file %q: invalid owner %d:%d", p, f.UID, f.GID)
 		}
 		if info, err := os.Lstat(filepath.Join(root, p)); err == nil && info.IsDir() {
 			return fmt.Errorf("secret file %q: is a folder", p)
+		}
+	}
+	return nil
+}
+
+// secretsInMemory says where the copy that holder names keeps its secrets: on a
+// rented machine never on its disk, and on the user's own on nothing else, so
+// that they outlast a restart. An agent that was not told which it is does
+// neither.
+func secretsInMemory(holder string) (bool, error) {
+	switch {
+	case holder == "local":
+		return false, nil
+	case strings.HasPrefix(holder, "vast:"):
+		return true, nil
+	}
+	return false, fmt.Errorf("the settings do not say whether this machine is rented (holder %q), "+
+		"so it is not known where secret files may be kept", holder)
+}
+
+// storeSecrets puts each file at its path below root, as an ordinary file that
+// belongs to who it did. Only the settings keep it out of a snapshot.
+func storeSecrets(root string, files []SecretFile) error {
+	for _, f := range files {
+		// Folders on the way may be links: it is the user's own file system. A
+		// link at the path itself, as an older restore may have left, is
+		// replaced and not followed.
+		path := filepath.Join(root, f.Path)
+		err := os.MkdirAll(filepath.Dir(path), 0o700)
+		if err == nil {
+			err = writeOwned(path, f.Data, 0o600, f.UID, f.GID)
+		}
+		if err != nil {
+			return fmt.Errorf("secret file %q: %w", f.Path, err)
 		}
 	}
 	return nil
@@ -90,7 +127,13 @@ func writeSecret(root, shm string, f SecretFile) error {
 
 // writeAtomic puts data at path with the given mode, leaving on failure whatever
 // was there.
-func writeAtomic(path string, data []byte, mode fs.FileMode) (err error) {
+func writeAtomic(path string, data []byte, mode fs.FileMode) error {
+	return writeOwned(path, data, mode, -1, -1)
+}
+
+// writeOwned is writeAtomic for a file that belongs to uid and gid; -1 leaves
+// them as they come.
+func writeOwned(path string, data []byte, mode fs.FileMode, uid, gid int) (err error) {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
@@ -101,6 +144,10 @@ func writeAtomic(path string, data []byte, mode fs.FileMode) (err error) {
 		}
 	}()
 	_, err = f.Write(data)
+	// Only root may give files away.
+	if err == nil && os.Geteuid() == 0 {
+		err = f.Chown(uid, gid)
+	}
 	if err == nil {
 		// The umask must not decide.
 		err = f.Chmod(mode)

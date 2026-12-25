@@ -489,6 +489,22 @@ func TestSecretsNeverInCreateRequest(t *testing.T) {
 	assert.Equal(t, secretBytes, string(w.pushed[arriving][0].Data))
 }
 
+// The copy kept here has to bring back the file as it was.
+func TestSecretsComeHomeWithTheirOwner(t *testing.T) {
+	w := newWorld(t)
+	require.NoError(t, w.toVast())
+	kept, err := w.m.cachedSecrets("demo")
+	require.NoError(t, err)
+	want := secretFiles{{Path: "/root/.claude/.credentials.json", Mode: 0o600, Data: []byte(secretBytes), UID: 1000, GID: 1001}}
+	assert.Equal(t, want, kept)
+
+	w = newWorld(t).rented()
+	require.NoError(t, writeSecrets(w.m.secretsPath("demo"), want))
+	require.NoError(t, w.toLocal())
+	assert.Equal(t, []agent.SecretFile(want), w.pushed[arriving])
+	assert.Equal(t, "local", w.settings[arriving].Holder, "which is what keeps them on disk")
+}
+
 func TestToLocalHappyPath(t *testing.T) {
 	w := newWorld(t).rented()
 	require.NoError(t, w.toLocal())

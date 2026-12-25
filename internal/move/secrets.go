@@ -46,8 +46,9 @@ func (m *Mover) cachedSecrets(name string) (secretFiles, error) {
 }
 
 // keepSecrets reads the secret files out of the container here and keeps them.
-// A file the container lacks keeps its old copy: after a restart of the
-// container, which empties the memory it was held in, that copy is the only one.
+// A file the container lacks keeps its old copy: a version that held them in
+// memory here too may have brought the session home, and a restart of the
+// container since then leaves that copy as the only one.
 func (m *Mover) keepSecrets(ctx context.Context, name string) (secretFiles, error) {
 	kept, err := m.cachedSecrets(name)
 	if err != nil {
@@ -59,8 +60,14 @@ func (m *Mover) keepSecrets(ctx context.Context, name string) (secretFiles, erro
 		if err != nil {
 			return nil, err
 		}
+		var uid, gid int
 		if found {
-			files = append(files, agent.SecretFile{Path: path, Mode: 0o600, Data: data})
+			if uid, gid, found, err = m.Runtime.Owner(ctx, containerName(name), path); err != nil {
+				return nil, err
+			}
+		}
+		if found {
+			files = append(files, agent.SecretFile{Path: path, Mode: 0o600, Data: data, UID: uid, GID: gid})
 		} else if i := slices.IndexFunc(kept, func(f agent.SecretFile) bool { return f.Path == path }); i >= 0 {
 			files = append(files, kept[i])
 		}

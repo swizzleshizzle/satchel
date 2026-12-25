@@ -94,6 +94,7 @@ func TestRefusesForeignContainers(t *testing.T) {
 	r := &recorder{}
 	d := NewDocker(r.exec)
 	_, _, readErr := d.ReadFile(ctx, "postgres", "/etc/passwd")
+	_, _, _, ownerErr := d.Owner(ctx, "postgres", "/etc/passwd")
 	_, stateErr := d.State(ctx, "postgres")
 	_, logsErr := d.Logs(ctx, "postgres")
 	foreign := spec()
@@ -102,7 +103,7 @@ func TestRefusesForeignContainers(t *testing.T) {
 		"pause": d.Pause(ctx, "postgres"), "unpause": d.Unpause(ctx, "postgres"),
 		"remove": d.Remove(ctx, "postgres"), "start": d.Start(ctx, "postgres"),
 		"rekey": d.Rekey(ctx, "postgres", testKey), "run": d.Run(ctx, foreign),
-		"read": readErr, "state": stateErr, "logs": logsErr,
+		"read": readErr, "owner": ownerErr, "state": stateErr, "logs": logsErr,
 	} {
 		assert.ErrorIs(t, err, ErrNotOurs, what)
 	}
@@ -129,6 +130,30 @@ func TestReadFileMissing(t *testing.T) {
 	r.err = errors.New("exit status 1: Error response from daemon: container abc is not running")
 	_, _, err = NewDocker(r.exec).ReadFile(ctx, "satchel-demo", "/root/x")
 	assert.Error(t, err)
+}
+
+func TestOwner(t *testing.T) {
+	r := &recorder{out: "1000 1001\n"}
+	uid, gid, found, err := NewDocker(r.exec).Owner(ctx, "satchel-demo", "/root/x")
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, [2]int{1000, 1001}, [2]int{uid, gid})
+	assert.Equal(t, []string{"exec", "satchel-demo", "stat", "-L", "-c", "%u %g", "/root/x"}, r.calls[0].Args)
+
+	r.err = errors.New("exit status 1: stat: cannot statx '/root/x': No such file or directory")
+	_, _, found, err = NewDocker(r.exec).Owner(ctx, "satchel-demo", "/root/x")
+	require.NoError(t, err)
+	assert.False(t, found)
+
+	r.err = errors.New("exit status 1: Error response from daemon: container abc is not running")
+	_, _, _, err = NewDocker(r.exec).Owner(ctx, "satchel-demo", "/root/x")
+	assert.Error(t, err)
+
+	for _, odd := range []string{"", "1000", "a b", "1 2 3"} {
+		r := &recorder{out: odd}
+		_, _, _, err := NewDocker(r.exec).Owner(ctx, "satchel-demo", "/root/x")
+		assert.Error(t, err, odd)
+	}
 }
 
 func TestState(t *testing.T) {
