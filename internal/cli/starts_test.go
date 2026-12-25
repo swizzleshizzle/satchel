@@ -224,3 +224,14 @@ func TestARecordThatCannotBeReadCostsNoDevice(t *testing.T) {
 		}
 	}
 }
+
+func TestAFailedClearUpIsNotCalledALostSecret(t *testing.T) {
+	r := newRig(t)
+	require.NoError(t, r.newSession())
+	require.NoError(t, r.asked["satchel-demo"].Proven(r.state.RunID, "n1"))
+	r.state.RunID, r.secret = "00112233445566ff", proof.New()
+	r.fail["unplug"] = errors.New("tailscale is down")
+	require.NoError(t, runJob(context.Background(), r.h, "demo", job.Spec{Command: []string{"a"}}))
+	assert.Contains(t, r.errOut.String(), "tailscale is down")
+	assert.NotContains(t, r.errOut.String(), "cannot tell")
+}

@@ -214,8 +214,11 @@ func (h home) recall(ctx context.Context, name string) error {
 	if err := h.starts.Add(name, starts.Start{ID: id, Holder: starts.Local, Secret: secret}); err != nil {
 		return err
 	}
-	return h.starts.Retire(ctx, name, h.tailnet.DeleteDevice,
-		func(st starts.Start) bool { return starts.Here(st) && st.ID != id })
+	if err := h.starts.Retire(ctx, name, h.tailnet.DeleteDevice,
+		func(st starts.Start) bool { return starts.Here(st) && st.ID != id }); err != nil {
+		fmt.Fprintln(h.errOut, "WARNING: could not clear up after an earlier container of the session:", err)
+	}
+	return nil
 }
 
 // docker is how the user is told to run it: the first one on PATH may be another.
