@@ -23,6 +23,7 @@ import argparse
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -60,7 +61,8 @@ def load_real():
         r=8, lora_alpha=16, lora_dropout=0.05,
         target_modules=["q_proj", "v_proj"], task_type="CAUSAL_LM",
     )
-    return get_peft_model(model, lora), tokens, 8, 256, 2e-4  # fits in 8 GB of GPU memory
+    # A small batch (4 x 256 tokens) for an 8 GB GPU. Lower it if you run out of memory.
+    return get_peft_model(model, lora), tokens, 4, 256, 2e-4
 
 
 class ToyModel(nn.Module):
@@ -143,7 +145,11 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
-    device = torch.device("cpu" if args.tiny or not torch.cuda.is_available() else "cuda")
+    if not args.tiny and not torch.cuda.is_available():
+        # On the CPU a rented machine would bill for hardly any progress, and
+        # later checkpoints would lose the GPU's random number state.
+        sys.exit("no usable GPU: training the real model needs one (--tiny runs on the CPU)")
+    device = torch.device("cpu" if args.tiny else "cuda")
     torch.manual_seed(SEED)  # new weights, and the toy base, must be repeatable
     model, tokens, size, length, lr = load_tiny() if args.tiny else load_real()
     model.to(device).train()
@@ -157,7 +163,14 @@ def main():
         # Load onto the CPU so that any machine can read it, whatever GPU wrote it.
         # load_state_dict then copies everything to where this run needs it.
         path = args.out / f"step-{steps_on_disk[-1]}" / "state.pt"
-        state = torch.load(path, map_location="cpu", weights_only=True)
+        try:
+            state = torch.load(path, map_location="cpu", weights_only=True)
+        except Exception as error:
+            # Going back a step is the user's decision, so don't do it silently.
+            raise RuntimeError(
+                f"cannot read the newest checkpoint; if it is damaged, delete the folder "
+                f"{path.parent} to go on from the one before it"
+            ) from error
         if state["adapter"].keys() != trainable(model).keys():
             raise ValueError(f"{path} was saved by a differently configured model")
         model.load_state_dict(state["adapter"], strict=False)  # the base is not in it

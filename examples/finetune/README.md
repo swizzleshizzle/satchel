@@ -2,14 +2,15 @@
 
 `train.py` is a small LoRA fine-tune of `Qwen/Qwen2.5-0.5B` on the
 [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) dataset
-(licence: CDLA-Sharing-1.0), sized for a GPU with 8 GB of memory. You can stop it
+(licence: CDLA-Sharing-1.0), meant for a GPU with 8 GB of memory. You can stop it
 on one machine and carry on from the same step on another. Copy its save and
 resume code into your own scripts.
 
 ## Run it
 
 It expects the PyTorch 2.5.1 image (`pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime`).
-`requirements.txt` leaves that image's `torch` alone.
+`requirements.txt` leaves that image's `torch` alone. Without `--tiny` it needs a
+GPU, and stops with an error if it finds none.
 
 ```bash
 pip install -r requirements.txt
@@ -34,7 +35,8 @@ ssh root@satchel-demo tail -f /work/.satchel/job.log  # follow it
 | `--tiny` | off | toy model on the CPU, no downloads, for the tests |
 
 The first run downloads the model (about 1 GB) and about 20 MB of text. Both are
-part of the session, so they move along with it and use up storage once.
+part of the session, so they move along with it and use up storage once. A stop
+during that first download takes effect only after the model has loaded.
 
 ## The two rules
 
@@ -64,7 +66,8 @@ Each `step-<N>/state.pt` holds everything that changes during training:
 
 The base model is not in it: it never changes and is downloaded at a pinned
 revision. Every checkpoint kept counts towards your storage cap, which is why
-only two are kept.
+only two are kept. If the newest one cannot be read, the script stops and names
+the folder to delete to go on from the one before it.
 
 The learning rate here is constant. If you add a schedule, or anything else with
 state, save that too.

@@ -63,7 +63,7 @@ def run(out, *args, sigterm_at=None):
     )
     assert done.returncode == 0, done.stdout
     lines = done.stdout.splitlines()
-    assert all(re.fullmatch(OUTPUT, line) for line in lines), done.stdout  # no stray warnings
+    assert_no_stray_output(lines)
     return lines
 
 
@@ -74,6 +74,14 @@ def losses(lines):
 
 def checkpoints(out):
     return sorted(p.name for p in out.iterdir())
+
+
+def load(out, step):
+    return torch.load(out / f"step-{step}" / "state.pt", map_location="cpu", weights_only=True)
+
+
+def assert_no_stray_output(lines):
+    assert all(re.fullmatch(OUTPUT, line) for line in lines), lines[-20:]  # e.g. a warning
 
 
 @pytest.fixture(scope="module")
@@ -112,6 +120,7 @@ def test_sigterm_saves_and_resumes(tmp_path):
         child.kill()
         child.wait()
 
+    assert_no_stray_output(first)
     assert first[0] == "starting at step 0"
     last = max(losses(first))
     assert checkpoints(tmp_path) == [f"step-{last}"]
@@ -150,6 +159,8 @@ def test_resumed_run_matches_uninterrupted(whole_run, tmp_path):
     assert list(before) == list(range(1, 8))
     assert list(after) == list(range(8, 21))
     assert {**before, **after} == losses(whole_run[0])
+    # The scaler never changes a loss here, so compare its state: it counts steps.
+    assert load(tmp_path, 20)["scaler"] == load(whole_run[1], 20)["scaler"]
 
 
 def test_sigterm_during_startup_leaves_the_checkpoint_alone(finished):
@@ -170,7 +181,7 @@ def test_finished_run_says_so(finished):
 
 
 def test_checkpoint_loads_safely_with_everything_needed(whole_run):
-    state = torch.load(whole_run[1] / "step-20" / "state.pt", map_location="cpu", weights_only=True)
+    state = load(whole_run[1], 20)
 
     assert set(state) == {"step", "seed", "adapter", "optimizer", "scaler", "rng", "cuda_rng"}
     assert state["step"] == 20
@@ -183,3 +194,42 @@ def test_saving_the_same_step_twice(tmp_path):
     train.save(tmp_path, 5, {"step": 5}, keep=2)
 
     assert checkpoints(tmp_path) == ["step-5"]
+
+
+def test_a_save_cut_off_partway_leaves_the_previous_checkpoint(tmp_path, monkeypatch):
+    train.save(tmp_path, 5, {"step": 5}, keep=2)
+
+    def disk_full(state, file):
+        file.write(b"only a few bytes")
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "save", disk_full)
+        with pytest.raises(OSError, match="disk full"):
+            train.save(tmp_path, 10, {"step": 10}, keep=2)
+
+    assert train.saved_steps(tmp_path) == [5]
+    assert load(tmp_path, 5) == {"step": 5}
+
+
+def test_unreadable_checkpoint_says_what_to_delete(tmp_path, monkeypatch):
+    (tmp_path / "step-5").mkdir()
+    (tmp_path / "step-5" / "state.pt").write_bytes(b"damaged")
+    monkeypatch.setattr(sys, "argv", command(tmp_path))
+
+    with pytest.raises(RuntimeError, match=re.escape(f"delete the folder {tmp_path / 'step-5'}")):
+        train.main()
+
+    assert checkpoints(tmp_path) == ["step-5"]  # nothing is removed for you
+
+
+def test_real_run_refuses_to_train_without_a_gpu(tmp_path, monkeypatch):
+    def load_real():
+        pytest.fail("went on to load the real model")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(train, "load_real", load_real)
+    monkeypatch.setattr(sys, "argv", ["train.py", "--out", str(tmp_path)])
+
+    with pytest.raises(SystemExit, match="GPU"):
+        train.main()
