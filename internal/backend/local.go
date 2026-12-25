@@ -7,20 +7,35 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 )
 
 // tmpSuffix marks a file that is still being written. Object names may not end
 // in it, so a leftover from an interrupted Put is never taken for an object.
 const tmpSuffix = ".tmp"
 
-// Local keeps each object as a file under a folder.
+// syncDir makes the entries of a folder durable. It is a variable so that tests
+// can see what is synced and make it fail.
+var syncDir = func(dir string) error {
+	// Windows cannot flush a folder handle; NTFS journals the entries itself.
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
+}
+
+// Local keeps each object as a file under a folder. The folder must exist, and
+// may be a symlink; inside it there may be only folders and regular files.
 type Local struct{ name, root string }
 
-// NewLocal returns a backend over the folder root, which the first Put creates
-// if needed.
+// NewLocal returns a backend over the folder root. It never creates it: a
+// missing folder usually means an unmounted disk.
 func NewLocal(name, root string) *Local { return &Local{name: name, root: root} }
 
 // Name is the replica's configured name.
@@ -28,24 +43,67 @@ func (l *Local) Name() string { return l.name }
 
 // Put writes data to a temporary file beside its destination and renames it
 // into place, so a reader sees the old content or the new, never part of one.
+// When it returns nil the object survives a power cut.
 func (l *Local) Put(ctx context.Context, name string, data []byte) error {
 	path, err := l.path(ctx, name)
 	if err != nil {
 		return l.fail("put", name, err)
 	}
-	if err := writeAtomic(ctx, path, data); err != nil {
+	if err := l.write(ctx, name, path, data); err != nil {
 		return l.fail("put", name, err)
 	}
 	return nil
 }
 
-func writeAtomic(ctx context.Context, path string, data []byte) (err error) {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+func (l *Local) write(ctx context.Context, name, path string, data []byte) error {
+	folders, err := l.makeFolders(name)
+	if err != nil {
 		return err
 	}
+	// The rename would silently replace a link rather than follow it.
+	if _, err := l.lookup(name); err != nil {
+		return err
+	}
+	if err := writeAtomic(ctx, path, data); err != nil {
+		return err
+	}
+	// Each folder up to the root is synced, not only those made here, because a
+	// concurrent Put may have made one and not yet synced it.
+	for _, dir := range slices.Backward(folders) {
+		if err := syncDir(dir); err != nil {
+			return fmt.Errorf("sync folder: %w", err)
+		}
+	}
+	return nil
+}
+
+// makeFolders creates what is missing of the folders above name and returns all
+// of them, the root first. It makes one level at a time so that it can neither
+// create the root nor pass through a link.
+func (l *Local) makeFolders(name string) ([]string, error) {
+	dir := l.root
+	folders := []string{dir}
+	parts := strings.Split(name, "/")
+	for _, part := range parts[:len(parts)-1] {
+		dir = filepath.Join(dir, part)
+		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, err
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%q is not a folder", part)
+		}
+		folders = append(folders, dir)
+	}
+	return folders, nil
+}
+
+func writeAtomic(ctx context.Context, path string, data []byte) (err error) {
 	// CreateTemp gives every writer its own file, with mode 0600.
-	f, err := os.CreateTemp(dir, "put-*"+tmpSuffix)
+	f, err := os.CreateTemp(filepath.Dir(path), "put-*"+tmpSuffix)
 	if err != nil {
 		return err
 	}
@@ -95,23 +153,46 @@ func (l *Local) Exists(ctx context.Context, name string) (bool, error) {
 	return true, nil
 }
 
-// stat returns the object's file path, or ErrNotFound if there is no object. A
-// folder is not an object, and nothing is found "inside" a file.
+// stat returns the object's file path, or ErrNotFound if there is no object.
 func (l *Local) stat(ctx context.Context, name string) (string, error) {
 	path, err := l.path(ctx, name)
 	if err != nil {
 		return "", err
 	}
-	info, err := os.Stat(path)
-	switch {
-	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
-		return "", ErrNotFound
-	case err != nil:
+	found, err := l.lookup(name)
+	if err != nil {
 		return "", err
-	case info.IsDir():
+	}
+	if !found {
 		return "", ErrNotFound
 	}
 	return path, nil
+}
+
+// lookup reports whether there is a file for name, checking every step below the
+// root so that no link is followed. A folder is not an object, and nothing is
+// found "inside" a file.
+func (l *Local) lookup(name string) (bool, error) {
+	path := l.root
+	parts := strings.Split(name, "/")
+	for i, part := range parts {
+		path = filepath.Join(path, part)
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.IsDir() {
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			return false, fmt.Errorf("%q is a link or a special file", part)
+		}
+		return i == len(parts)-1, nil
+	}
+	return false, nil
 }
 
 // List returns the names that start with prefix.
@@ -153,7 +234,8 @@ func (l *Local) Usage(ctx context.Context) (int64, error) {
 	return total, nil
 }
 
-// walk calls fn for every object. A folder that does not exist yet holds none.
+// walk calls fn for every object. It fails on a link or special file, since
+// what is behind one would be missing from a listing or a total.
 func (l *Local) walk(ctx context.Context, fn func(name string, d fs.DirEntry) error) error {
 	if err := l.ready(ctx); err != nil {
 		return err
@@ -161,18 +243,21 @@ func (l *Local) walk(ctx context.Context, fn func(name string, d fs.DirEntry) er
 	// Unlike filepath.WalkDir, this follows a root that is a symlink, which
 	// would otherwise look empty.
 	return fs.WalkDir(os.DirFS(l.root), ".", func(name string, d fs.DirEntry, err error) error {
-		if name == "." && errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
 		if err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("%q is a link or a special file", name)
+		}
 		// Temporary files are skipped by name alone: a concurrent Put may have
 		// renamed this one away already.
-		if d.IsDir() || strings.HasSuffix(name, tmpSuffix) {
+		if strings.HasSuffix(name, tmpSuffix) {
 			return nil
 		}
 		return fn(name, d)
@@ -185,6 +270,13 @@ func (l *Local) ready(ctx context.Context) error {
 	}
 	if l.root == "" {
 		return errors.New("no folder configured")
+	}
+	info, err := os.Stat(l.root)
+	if err != nil {
+		return fmt.Errorf("folder is not available: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a folder", l.root)
 	}
 	return nil
 }

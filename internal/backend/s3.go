@@ -106,7 +106,7 @@ func (s *S3) Put(ctx context.Context, name string, data []byte) error {
 
 // Get returns the content of the object, or ErrNotFound.
 func (s *S3) Get(ctx context.Context, name string) (data []byte, err error) {
-	body, err := s.open(ctx, name)
+	body, size, err := s.open(ctx, name)
 	if err != nil {
 		return nil, s.fail("get", name, err)
 	}
@@ -116,6 +116,10 @@ func (s *S3) Get(ctx context.Context, name string) (data []byte, err error) {
 		}
 	}()
 	data, err = io.ReadAll(body)
+	// A size of -1 means the server did not give one.
+	if err == nil && size >= 0 && int64(len(data)) != size {
+		err = fmt.Errorf("got %d of %d bytes: %w", len(data), size, io.ErrUnexpectedEOF)
+	}
 	if err != nil {
 		return nil, s.fail("get", name, err)
 	}
@@ -133,7 +137,7 @@ func (s *S3) Exists(ctx context.Context, name string) (bool, error) {
 	}
 	// The reply to that request has no body, so a missing bucket looks the same
 	// as a missing object. A GET says which it was.
-	body, err := s.open(ctx, name)
+	body, _, err := s.open(ctx, name)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
@@ -146,14 +150,15 @@ func (s *S3) Exists(ctx context.Context, name string) (bool, error) {
 	return true, nil
 }
 
-// open starts downloading an object. Unlike Client.GetObject it sends the
-// request at once, so a missing object is reported here.
-func (s *S3) open(ctx context.Context, name string) (io.ReadCloser, error) {
-	body, _, _, err := minio.Core{Client: s.client}.GetObject(ctx, s.bucket, name, minio.GetObjectOptions{})
+// open starts downloading an object and returns its size as the server reports
+// it. Unlike Client.GetObject it sends the request at once, so a missing object
+// is reported here.
+func (s *S3) open(ctx context.Context, name string) (io.ReadCloser, int64, error) {
+	body, info, _, err := minio.Core{Client: s.client}.GetObject(ctx, s.bucket, name, minio.GetObjectOptions{})
 	if isNoSuchKey(err) {
-		return nil, ErrNotFound
+		return nil, 0, ErrNotFound
 	}
-	return body, err
+	return body, info.Size, err
 }
 
 func isNoSuchKey(err error) bool {
@@ -171,14 +176,70 @@ func (s *S3) List(ctx context.Context, prefix string) ([]string, error) {
 	return names, nil
 }
 
-// Usage is the total size of every object in the bucket.
+// Usage is the total size of every object in the bucket, plus the parts of
+// unfinished multipart uploads, which are billed but not listed as objects.
 func (s *S3) Usage(ctx context.Context) (int64, error) {
-	var total int64
-	err := s.each(ctx, "", func(o minio.ObjectInfo) { total += o.Size })
+	// Uploads are measured first, so that one completed meanwhile is counted
+	// twice rather than not at all.
+	total, err := s.unfinished(ctx)
+	if err == nil {
+		err = s.each(ctx, "", func(o minio.ObjectInfo) { total += o.Size })
+	}
 	if err != nil {
 		return 0, fmt.Errorf("replica %q: measure usage: %w", s.name, err)
 	}
 	return total, nil
+}
+
+// unfinished is the total size of the parts of all unfinished uploads. The
+// library's ListIncompleteUploads leaves their sizes at zero, so each upload's
+// parts are listed.
+func (s *S3) unfinished(ctx context.Context) (int64, error) {
+	core := minio.Core{Client: s.client}
+	var total int64
+	var key, id string
+	for {
+		page, err := core.ListMultipartUploads(ctx, s.bucket, "", key, id, "", 1000)
+		if err != nil {
+			return 0, fmt.Errorf("list unfinished uploads: %w", err)
+		}
+		for _, upload := range page.Uploads {
+			size, err := s.partsSize(ctx, upload.Key, upload.UploadID)
+			if err != nil {
+				return 0, fmt.Errorf("list parts of the unfinished upload of %q: %w", upload.Key, err)
+			}
+			total += size
+		}
+		if !page.IsTruncated {
+			return total, nil
+		}
+		if page.NextKeyMarker == key && page.NextUploadIDMarker == id {
+			return 0, errors.New("list unfinished uploads: the server did not move to the next page")
+		}
+		key, id = page.NextKeyMarker, page.NextUploadIDMarker
+	}
+}
+
+func (s *S3) partsSize(ctx context.Context, key, uploadID string) (int64, error) {
+	core := minio.Core{Client: s.client}
+	var total int64
+	marker := 0
+	for {
+		page, err := core.ListObjectParts(ctx, s.bucket, key, uploadID, marker, 1000)
+		if err != nil {
+			return 0, err
+		}
+		for _, part := range page.ObjectParts {
+			total += part.Size
+		}
+		if !page.IsTruncated {
+			return total, nil
+		}
+		if page.NextPartNumberMarker <= marker {
+			return 0, errors.New("the server did not move to the next page")
+		}
+		marker = page.NextPartNumberMarker
+	}
 }
 
 // each calls fn for every object under prefix, across all pages of the listing.

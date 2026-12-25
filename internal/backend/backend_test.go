@@ -3,10 +3,13 @@ package backend
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +23,7 @@ import (
 	"github.com/johannesboyne/gofakes3"
 	"github.com/johannesboyne/gofakes3/backend/s3mem"
 	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -46,6 +50,7 @@ func newFake(t *testing.T, wrap func(http.Handler) http.Handler) string {
 	mem := s3mem.New()
 	require.NoError(t, mem.CreateBucket(testBucket))
 	h := gofakes3.New(mem, gofakes3.WithLogger(gofakes3.DiscardLog())).Server()
+	primeUploads(t, h)
 	if wrap != nil {
 		h = wrap(h)
 	}
@@ -54,6 +59,22 @@ func newFake(t *testing.T, wrap func(http.Handler) http.Handler) string {
 	srv.Start()
 	t.Cleanup(srv.Close)
 	return srv.URL
+}
+
+// primeUploads starts and aborts one multipart upload. Until a bucket has had
+// one, the fake answers a listing of unfinished uploads with NoSuchUpload,
+// where a real service sends an empty list.
+func primeUploads(t *testing.T, h http.Handler) {
+	t.Helper()
+	serve := func(method, target string) []byte {
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, httptest.NewRequest(method, "/"+testBucket+"/prime"+target, nil))
+		require.Less(t, res.Code, 300, res.Body.String())
+		return res.Body.Bytes()
+	}
+	var started struct{ UploadId string }
+	require.NoError(t, xml.Unmarshal(serve(http.MethodPost, "?uploads"), &started))
+	serve(http.MethodDelete, "?uploadId="+started.UploadId)
 }
 
 func newTestS3(t *testing.T, endpoint string) *S3 {
@@ -261,6 +282,7 @@ func TestLocalPutFailureLeavesNoTemp(t *testing.T) {
 
 func TestLocalPermissions(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "store")
+	require.NoError(t, os.Mkdir(root, 0o700))
 	require.NoError(t, NewLocal("home", root).Put(context.Background(), "chunks/ab/abcd", []byte("x")))
 	require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		require.NoError(t, err)
@@ -309,14 +331,16 @@ func TestLocalRejectsBadNames(t *testing.T) {
 func TestLocalRoot(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("not created yet", func(t *testing.T) {
-		b := NewLocal("home", filepath.Join(t.TempDir(), "later"))
-		names, err := b.List(ctx, "")
+	// A missing folder is usually an unmounted disk, not an empty replica.
+	t.Run("missing", func(t *testing.T) {
+		parent := t.TempDir()
+		for _, root := range []string{filepath.Join(parent, "gone"), filepath.Join(parent, "gone", "deeper")} {
+			assertLocalFails(t, NewLocal("home", root), "chunks/ab/abcd")
+			assertLocalFails(t, NewLocal("home", root), "loose")
+		}
+		entries, err := os.ReadDir(parent)
 		require.NoError(t, err)
-		assert.Empty(t, names)
-		used, err := b.Usage(ctx)
-		require.NoError(t, err)
-		assert.Zero(t, used)
+		assert.Empty(t, entries, "the folder was created")
 	})
 
 	t.Run("symlink is followed", func(t *testing.T) {
@@ -336,11 +360,7 @@ func TestLocalRoot(t *testing.T) {
 	t.Run("a file is not a folder", func(t *testing.T) {
 		file := filepath.Join(t.TempDir(), "file")
 		require.NoError(t, os.WriteFile(file, []byte("x"), 0o600))
-		b := NewLocal("home", file)
-		_, err := b.List(ctx, "")
-		assert.Error(t, err)
-		_, err = b.Usage(ctx)
-		assert.Error(t, err)
+		assertLocalFails(t, NewLocal("home", file), "loose")
 	})
 
 	t.Run("empty never means the current folder", func(t *testing.T) {
@@ -353,6 +373,294 @@ func TestLocalRoot(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, entries)
 	})
+}
+
+// assertLocalFails checks that every method fails on name, and not as if there
+// were simply no such object.
+func assertLocalFails(t *testing.T, b *Local, name string) {
+	t.Helper()
+	ctx := context.Background()
+	check := func(method string, err error) {
+		t.Helper()
+		if assert.Error(t, err, "%s %s", method, name) {
+			assert.NotErrorIs(t, err, ErrNotFound, "%s %s", method, name)
+		}
+	}
+	check("Put", b.Put(ctx, name, []byte("x")))
+	_, err := b.Get(ctx, name)
+	check("Get", err)
+	ok, err := b.Exists(ctx, name)
+	assert.False(t, ok, name)
+	check("Exists", err)
+	names, err := b.List(ctx, "")
+	assert.Empty(t, names)
+	check("List", err)
+	used, err := b.Usage(ctx)
+	assert.Zero(t, used)
+	check("Usage", err)
+}
+
+// A link could lead outside the folder, and what is behind one would be neither
+// listed nor counted.
+func TestLocalRejectsLinks(t *testing.T) {
+	for _, tc := range []struct {
+		what, link, target string
+		names              []string
+	}{
+		{"linked folder", "linked", "", []string{"linked/secret", "linked/new", "linked/new/deeper", "linked"}},
+		{"linked folder further down", "chunks/linked", "", []string{"chunks/linked/secret", "chunks/linked/new/deeper"}},
+		{"linked file", "chunks/ab/file", "secret", []string{"chunks/ab/file", "chunks/ab/file/inside"}},
+		{"dangling link", "dangling", "nothing", []string{"dangling", "dangling/x"}},
+		{"link named like a temp file", "old.tmp", "secret", nil},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			ctx := context.Background()
+			root, outside := t.TempDir(), t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(outside, "secret"), []byte("outside"), 0o600))
+			b := NewLocal("home", root)
+			require.NoError(t, b.Put(ctx, "chunks/ab/abcd", []byte("12345")))
+			link := filepath.Join(root, filepath.FromSlash(tc.link))
+			if err := os.Symlink(filepath.Join(outside, tc.target), link); err != nil {
+				t.Skipf("no symlinks here: %v", err)
+			}
+
+			names, err := b.List(ctx, "")
+			assert.Error(t, err)
+			assert.Empty(t, names)
+			// Even a listing of something else could otherwise be partial.
+			_, err = b.List(ctx, "chunks/ab/abcd")
+			assert.Error(t, err)
+			used, err := b.Usage(ctx)
+			assert.Error(t, err)
+			assert.Zero(t, used)
+
+			for _, n := range tc.names {
+				assert.Error(t, b.Put(ctx, n, []byte("overwritten")), "Put %s", n)
+				data, err := b.Get(ctx, n)
+				// Inside a file there is nothing, linked or not.
+				assert.Error(t, err, "Get %s", n)
+				assert.NotErrorIs(t, err, ErrNotFound, "Get %s", n)
+				assert.Nil(t, data, "Get %s", n)
+				ok, err := b.Exists(ctx, n)
+				assert.Error(t, err, "Exists %s", n)
+				assert.False(t, ok, "Exists %s", n)
+			}
+
+			info, err := os.Lstat(link)
+			require.NoError(t, err)
+			assert.NotZero(t, info.Mode()&fs.ModeSymlink, "the link was replaced")
+			entries, err := os.ReadDir(outside)
+			require.NoError(t, err)
+			assert.Len(t, entries, 1, "something was written outside the folder")
+			data, err := os.ReadFile(filepath.Join(outside, "secret"))
+			require.NoError(t, err)
+			assert.Equal(t, "outside", string(data))
+		})
+	}
+}
+
+func TestLocalRejectsOtherFileTypes(t *testing.T) {
+	root := t.TempDir()
+	socket, err := net.Listen("unix", filepath.Join(root, "s"))
+	if err != nil {
+		t.Skipf("no unix sockets here: %v", err)
+	}
+	t.Cleanup(func() { assert.NoError(t, socket.Close()) })
+	assertLocalFails(t, NewLocal("home", root), "s")
+}
+
+// recordSyncs replaces the folder sync for one test. fail, if not nil, supplies
+// the error for a folder.
+func recordSyncs(t *testing.T, fail func(dir string) error) *[]string {
+	t.Helper()
+	real := syncDir
+	t.Cleanup(func() { syncDir = real })
+	var synced []string
+	syncDir = func(dir string) error {
+		synced = append(synced, dir)
+		if fail != nil {
+			if err := fail(dir); err != nil {
+				return err
+			}
+		}
+		return real(dir)
+	}
+	return &synced
+}
+
+// A rename or a new folder is only durable once the folder holding it is synced.
+func TestLocalPutSyncsFolders(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	b := NewLocal("home", root)
+	all := []string{filepath.Join(root, "chunks", "ab"), filepath.Join(root, "chunks"), root}
+
+	synced := recordSyncs(t, func(string) error {
+		_, err := os.Stat(filepath.Join(root, "chunks", "ab", "abcd"))
+		assert.NoError(t, err, "synced before the rename")
+		return nil
+	})
+	require.NoError(t, b.Put(ctx, "chunks/ab/abcd", []byte("x")))
+	assert.Equal(t, all, *synced)
+
+	// Folders that were already there may be a concurrent Put's, not yet synced.
+	*synced = nil
+	require.NoError(t, b.Put(ctx, "chunks/ab/abcd", []byte("y")))
+	assert.Equal(t, all, *synced)
+
+	*synced = nil
+	require.NoError(t, b.Put(ctx, "loose", []byte("y")))
+	assert.Equal(t, []string{root}, *synced)
+}
+
+func TestLocalPutReportsFailedSync(t *testing.T) {
+	root := t.TempDir()
+	broken := errors.New("disk trouble")
+	for _, bad := range []string{filepath.Join(root, "chunks", "ab"), filepath.Join(root, "chunks"), root} {
+		recordSyncs(t, func(dir string) error {
+			if dir == bad {
+				return broken
+			}
+			return nil
+		})
+		err := NewLocal("home", root).Put(context.Background(), "chunks/ab/abcd", []byte("x"))
+		assert.ErrorIs(t, err, broken, bad)
+	}
+}
+
+// startUpload begins a multipart upload and leaves it unfinished, with the given
+// parts uploaded.
+func startUpload(t *testing.T, b *S3, key string, parts ...int) {
+	t.Helper()
+	ctx := context.Background()
+	core := minio.Core{Client: b.client}
+	id, err := core.NewMultipartUpload(ctx, testBucket, key, minio.PutObjectOptions{})
+	require.NoError(t, err)
+	for i, size := range parts {
+		_, err := core.PutObjectPart(ctx, testBucket, key, id, i+1,
+			bytes.NewReader(make([]byte, size)), int64(size), minio.PutObjectPartOptions{})
+		require.NoError(t, err)
+	}
+}
+
+func TestS3UsageCountsUnfinishedUploads(t *testing.T) {
+	ctx := context.Background()
+	b := newTestS3(t, newFake(t, nil))
+	require.NoError(t, b.Put(ctx, "bin/satchel", []byte("12345")))
+	usage := func() int64 {
+		t.Helper()
+		used, err := b.Usage(ctx)
+		require.NoError(t, err)
+		return used
+	}
+
+	startUpload(t, b, "someone/elses", 7)
+	assert.EqualValues(t, 12, usage())
+	// Several parts, a second upload of the same key, and one with none yet.
+	startUpload(t, b, "someone/elses", 100, 30)
+	startUpload(t, b, "bin/satchel")
+	assert.EqualValues(t, 142, usage())
+
+	names, err := b.List(ctx, "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"bin/satchel"}, names)
+}
+
+// Uploads and their parts are listed in pages of 1000.
+func TestS3UsageCountsEveryPageOfUploads(t *testing.T) {
+	t.Run("parts", func(t *testing.T) {
+		b := newTestS3(t, newFake(t, nil))
+		parts := make([]int, 1001)
+		for i := range parts {
+			parts[i] = 2
+		}
+		startUpload(t, b, "big", parts...)
+		used, err := b.Usage(context.Background())
+		require.NoError(t, err)
+		assert.EqualValues(t, 2002, used)
+	})
+	t.Run("uploads", func(t *testing.T) {
+		b := newTestS3(t, newFake(t, nil))
+		for i := range 1001 {
+			startUpload(t, b, fmt.Sprintf("u/%05d", i/2), 2)
+		}
+		used, err := b.Usage(context.Background())
+		require.NoError(t, err)
+		assert.EqualValues(t, 2002, used)
+	})
+}
+
+// A total that leaves out some unfinished uploads is worse than no total.
+func TestS3UnreadableUploadsAreAnError(t *testing.T) {
+	var intercept atomic.Pointer[func(http.ResponseWriter, *http.Request) bool]
+	url := newFake(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if f := intercept.Load(); f != nil && (*f)(w, r) {
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	b := newTestS3(t, url)
+	require.NoError(t, b.Put(context.Background(), "loose", []byte("12345")))
+	startUpload(t, b, "someone/elses", 7)
+
+	for what, query := range map[string]string{"list of uploads": "uploads", "list of parts": "uploadId"} {
+		refuse := func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Query().Has(query) {
+				deny(w, r)
+				return true
+			}
+			return false
+		}
+		intercept.Store(&refuse)
+		used, err := b.Usage(context.Background())
+		assert.Error(t, err, "refused %s", what)
+		assert.Zero(t, used)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		stop := func(_ http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Query().Has(query) {
+				cancel()
+			}
+			return false
+		}
+		intercept.Store(&stop)
+		used, err = b.Usage(ctx)
+		assert.ErrorIs(t, err, context.Canceled, "cancelled during the %s", what)
+		assert.Zero(t, used)
+		cancel()
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The HTTP layer notices most short downloads; this is one it was not told of.
+func TestS3ShortDownloadIsAnError(t *testing.T) {
+	b := newTestS3(t, "account.example.com")
+	client, err := minio.New("account.example.com", &minio.Options{
+		Creds:  credentials.NewStaticV4(testAccess, testSecret, ""),
+		Region: "auto",
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"Content-Length": {"1000"},
+					"Last-Modified":  {time.Now().UTC().Format(http.TimeFormat)},
+				},
+				Body:    io.NopCloser(strings.NewReader("short")),
+				Request: r,
+			}, nil
+		}),
+	})
+	require.NoError(t, err)
+	b.client = client
+
+	got, err := b.Get(context.Background(), "chunks/ab/abcd")
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	assert.Nil(t, got)
 }
 
 func TestS3PresignGet(t *testing.T) {
@@ -532,8 +840,7 @@ func TestS3TruncatedDownloadIsAnError(t *testing.T) {
 		})
 	})
 	got, err := newTestS3(t, url).Get(context.Background(), "chunks/ab/abcd")
-	require.Error(t, err)
-	assert.NotErrorIs(t, err, ErrNotFound)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Nil(t, got)
 }
 
