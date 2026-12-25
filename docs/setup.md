@@ -265,6 +265,8 @@ satchel up demo --take-over      # starts the last snapshot here
 
 **If `satchel ls` warns of a device that satchel didn't start**, something in your Tailscale network carries satchel's tag without satchel knowing it. Harmless causes are a second satchel installation in the same network, a container you just removed, or a command that was killed. If none of these fits, remove the device in the Tailscale admin console and [replace your storage key](#after-a-rental).
 
+**If a move home says that a machine was not destroyed**, satchel couldn't confirm that the machine belongs to this session. It may go on billing. Look at it in the Vast console and end it there if it is yours.
+
 **If satchel says that an agent can't prove who it is**, it sends that machine nothing. A session that an older version of satchel started is refused too: remove its container, and `satchel up demo` makes it again from the last snapshot. Work since that snapshot is lost, so save it with the older version first.
 
 ## After a reboot

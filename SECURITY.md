@@ -25,11 +25,12 @@ Say what an attacker could do, how to reproduce it, and which commit you used. L
 
 **After a move home**
 
-- Files and the job from the rented machine run in a container on your home machine, as root in that container. It is not a sandbox for hostile code: it can reach your home network, and read and change `~/.satchel/replica`, which holds the first copy of every session. [Back that folder up](docs/setup.md#back-up-the-first-copy) where containers can't reach it.
+- Files and the job from the rented machine run in a container on your home machine, as root in that container. It can't gain rights through programs like `sudo`, but it is not a sandbox for hostile code: it can reach your home network, and read and change `~/.satchel/replica`, which holds the first copy of every session. [Back that folder up](docs/setup.md#back-up-the-first-copy) where containers can't reach it.
 
 **Storage**
 
 - The provider can see session names, when snapshots were made, how many pieces there are and how big, and when a session changes machines.
+- Whoever has the storage key can delete objects, put back an older version of one, or add many, which makes satchel slow.
 - Whoever has the storage key can delete the newest snapshot. A move notices that. `satchel up` on a machine without a copy of its own would start the snapshot before it without a warning.
 - A process in a session's container could swap files in `~/.satchel/replica` for links while satchel reads there.
 
