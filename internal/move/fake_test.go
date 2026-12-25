@@ -90,6 +90,7 @@ type world struct {
 
 	ran        bool // whether the job ran before the move
 	room       int64
+	size       int64 // of the newest snapshot
 	offers     []vast.Offer
 	status     string // of the rented instance
 	images     map[string]string
@@ -110,7 +111,7 @@ func newWorld(t *testing.T) *world {
 	t.Helper()
 	w := &world{
 		t: t, on: map[string]func(context.Context) error{}, now: time.Unix(1_000_000, 0),
-		replicas: [2]string{"local", "local"}, ran: true, room: 5e9, latest: "s0",
+		replicas: [2]string{"local", "local"}, ran: true, room: 5e9, size: 3e9, latest: "s0",
 		offers:     []vast.Offer{offer(1, 890), offer(2, 890)},
 		containers: map[string]*machine{}, instances: map[int64]*machine{}, labels: map[int64]string{},
 		devices: map[string]*machine{},
@@ -621,7 +622,7 @@ func (data) Keys(name string) (crypt.Domain, error) {
 }
 func (d data) Room(ctx context.Context) (int64, error) { return d.w.room, d.w.event(ctx, "room") }
 func (d data) Latest(context.Context, string) (Saved, error) {
-	return Saved{Image: image, Size: 3e9}, nil
+	return Saved{Image: image, Size: d.w.size}, nil
 }
 func (d data) WarnStorage(context.Context) {}
 

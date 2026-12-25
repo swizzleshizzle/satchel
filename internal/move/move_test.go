@@ -531,6 +531,23 @@ func TestToLocalSaysThatCopiesWereLeftOut(t *testing.T) {
 	assert.Contains(t, w.log.String(), "`satchel check demo`")
 }
 
+// Nothing is paid for a machine that the session cannot be restored on.
+func TestToVastRefusesADiskThatIsTooSmall(t *testing.T) {
+	w := newWorld(t)
+	w.size = 100<<30 + 1
+	err := w.toVast()
+	assert.ErrorContains(t, err, "disk_gb")
+	assert.ErrorContains(t, err, "more than 101")
+	assert.ErrorContains(t, err, "--disk")
+	assert.Empty(t, w.requests)
+	w.hasNot("pause " + home)
+	w.oneCopy(err, "local")
+
+	w = newWorld(t)
+	w.size = 100 << 30 // whether it fits beside the image is not known
+	require.NoError(t, w.toVast())
+}
+
 func TestToLocalStorageFull(t *testing.T) {
 	w := newWorld(t).rented()
 	w.fail(home+" wait ready", &store.LimitError{Replica: "r2", Used: 9, Limit: 9, Size: 1})

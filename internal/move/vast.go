@@ -47,6 +47,7 @@ type toVast struct {
 	leaseTried bool
 	query      vast.Query
 	saved      string // the snapshot the host has to restore
+	size       int64  // of its files, or -1 if that is not known
 	instance   int64  // 0 if none is known to exist
 	host       AgentAPI
 }
@@ -174,6 +175,18 @@ func (v *toVast) upToLease(ctx context.Context) error {
 			return err
 		}
 	}
+	v.step = "check that the session fits on the disk to rent"
+	v.size = -1
+	// Whatever is wrong with the snapshot, the restore will tell.
+	if saved, err := m.Data.Latest(ctx, v.name); err == nil {
+		v.size = saved.Size
+	}
+	// Only what is sure to fail: how much the image takes beside it is not known,
+	// nor whether Vast counts a GB as 1000 MB or 1024.
+	if least := (v.size + 1<<30 - 1) >> 30; least > int64(v.disk) {
+		return fmt.Errorf("the session's files take %.1f GB, and the machine would have a disk of %d GB: set disk_gb in the "+
+			"config, or --disk, to more than %d, as the image needs room too", float64(v.size)/1e9, v.disk, least)
+	}
 	v.step = "read the secret files"
 	secrets, err := m.keepSecrets(ctx, v.name)
 	if err != nil {
@@ -262,11 +275,6 @@ func (v *toVast) rent(ctx context.Context) error {
 	if err := m.Starts.Add(v.name, starts.Start{ID: v.label, Secret: secret}); err != nil {
 		return err
 	}
-	size := int64(-1)
-	// Only for the estimate of what the traffic will cost.
-	if saved, err := m.Data.Latest(ctx, v.name); err == nil {
-		size = saved.Size
-	}
 	// Nothing long-lived: what the host needs besides goes over the tailnet.
 	return m.rentFirst(ctx, v, v.offers, vast.CreateRequest{
 		Image: v.image, DiskGB: v.disk, Label: v.label, Onstart: vast.Onstart(program.Sum),
@@ -274,7 +282,7 @@ func (v *toVast) rent(ctx context.Context) error {
 			"SATCHEL_BIN_URL": program.URL, "TS_AUTHKEY": key,
 			"SATCHEL_SESSION": v.name, "SATCHEL_HOSTNAME": containerName(v.name) + incoming, proof.Env: string(secret),
 		},
-	}, size)
+	}, v.size)
 }
 
 // watched runs what needs the rented machine, and ends it as soon as Vast says
