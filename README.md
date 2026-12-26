@@ -46,7 +46,7 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 ## How your data is kept
 
 - **Encrypted** on your machine before it is stored. Each session has its own key.
-- **Two copies**, once you add an R2 replica: one in a folder on the home machine, one in R2. A rented machine writes only to R2, so run `satchel check <name>` after moving back to copy that work home. `check` verifies the latest snapshot in every copy, repairs what it can and says how many copies it repaired. That is normal while a session is on a rented machine or after it came home, for a new replica, and once a full one has room again. Otherwise a replica may have lost data.
+- **Two copies**, once you add an R2 replica: one in a folder on the home machine, one in R2. A rented machine writes only to R2, so run `satchel check <name>` after moving back to copy that work home, if the disk has room for it. `check` verifies the latest snapshot in every copy, repairs what it can and says how many copies it repaired. That is normal while a session is on a rented machine or after it came home, for a new replica, and once a full one has room again. Otherwise a replica may have lost data.
 - **A 9 GB cap** on R2, so you aren't charged by surprise. The cap is for one bucket, while R2's free 10 GB are for the whole account. satchel keeps 5% back and refuses uploads that would pass 8.55 GB. It warns from about 6.8 GB. The cap counts everything in the bucket. The provider does not enforce it, so set a billing alert too.
 - **Saved when you ask.** A snapshot is taken by `satchel snapshot` and by a move, not on a timer.
 
@@ -59,7 +59,8 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 **What moves and what doesn't**
 
 - A session can have about 2 million small files, and fewer if their paths are long. With more, satchel refuses to save before it uploads anything: pack folders of many small files into an archive. One file can be about 1.3 TB.
-- A restore needs free disk space for all files of the session, and checks that before it changes anything. At home, new files need it twice if `~/.satchel/replica` is on the same disk as Docker's data. If that doesn't fit, satchel restores without the second copy and says so; `satchel check` makes it later.
+- A restore needs free disk space for all files of the session, and checks that before it changes anything. At home, new files need it twice if `~/.satchel/replica` is on the same disk as Docker's data. If that doesn't fit, satchel restores without the second copy and says so. **Until you make room, that session can't be saved or moved away**; then `satchel check` makes the copy.
+- satchel leaves 1 GiB free on the disk of a local replica, or a tenth of a disk under 10 GiB. With less free, it refuses a snapshot that has anything new to store.
 - `disk_gb`, the disk of a rented machine, has to hold the session's files and the image.
 - Hard links become separate files, sparse files come back at full size, and extended attributes are lost.
 - Files that hold another tool's credentials never travel: `/root/.ssh`, `.netrc`, `.git-credentials`, the Hugging Face token and SSH host keys. Log in again after a move. Claude Code's login is the exception, with any file you add to `secret_files`: these never enter a snapshot. A move sends them separately. satchel writes them on a rented machine in memory only, where its owner can still read them, and on your home machine on disk. See [secret files](docs/setup.md#secret-files).
