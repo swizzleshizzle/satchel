@@ -12,7 +12,7 @@ This is a first version, made by one person and used on one setup. Expect rough 
 |---|---|
 | Tested for real | Two trips to a rented machine on Vast.ai and back, without losing a training step: a 1 GB model on December 25, 2026, with an earlier version, and a small session on December 26 with this one, including the check that a machine is the one satchel started ([details](docs/preflight.md#a-real-move-to-vast-and-back)) |
 | Tested against a stand-in for Vast | Hosts that fail to start, a move that is interrupted or killed, and a rental that Vast won't end |
-| Not tried | A host dying in the middle of a real move, VS Code, more than one GPU, storage other than Cloudflare R2, and a home machine other than the one it was built on (WSL2 with a GTX 1070) |
+| Not tried | A host dying in the middle of a real move, VS Code, more than one GPU, storage at any provider other than Cloudflare R2 (Amazon S3 is supported, but tested only against a stand-in), and a home machine other than the one it was built on (WSL2 with a GTX 1070) |
 
 ## A two-minute tour
 
@@ -42,7 +42,7 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 
 - A **home machine**: Linux or WSL2 with Docker and an NVIDIA GPU
 - **Tailscale**, which connects your machines and sessions
-- For moving: a **Cloudflare R2** bucket (other S3-compatible storage should work, but hasn't been tried) and a **Vast.ai** account with prepaid credit
+- For moving: a **Cloudflare R2** bucket, or [other S3 storage](docs/other-storage.md) such as Amazon S3 (tested only against a stand-in so far), and a **Vast.ai** account with prepaid credit
 - **Go** 1.27.5 or newer, to build it. There are no ready-made downloads yet
 
 ## Guides
