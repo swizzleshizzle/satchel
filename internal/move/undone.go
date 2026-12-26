@@ -1,6 +1,7 @@
 package move
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -185,7 +186,7 @@ func (m *Mover) clearByHand(name string, err error) error {
 func (m *Mover) destroyNoted(ctx context.Context, u Undone, spared string) error {
 	if m.Provider == nil {
 		return fmt.Errorf("there is no api_key under [vast] in the config, so instance %s (%s) may still be billing: "+
-			"end it in the Vast console", u.Instance, u.Label)
+			"end it in the Vast console", cmp.Or(u.Instance, "0"), u.Label)
 	}
 	ids := []string{u.Instance}
 	if u.Instance == "" {
