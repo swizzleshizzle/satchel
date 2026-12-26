@@ -280,6 +280,8 @@ func TestAnUnreachableHostHasAWayOut(t *testing.T) {
 	w.setHolder("vast:9") // which was never rented for it
 	err := w.toLocal()
 	require.Error(t, err)
-	assert.NotContains(t, err.Error(), "satchel destroy")
+	assert.ErrorContains(t, err, "If instance 9 has such a label, `satchel destroy 9 --force`")
+	assert.ErrorContains(t, err, "loses the work since the last snapshot")
+	assert.ErrorContains(t, err, "satchel up demo --take-over")
 	assert.ErrorContains(t, err, "Vast console")
 }

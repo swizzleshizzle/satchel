@@ -82,17 +82,19 @@ func WarnStrays(w io.Writer, all []vast.Instance, held map[int64][]string) {
 
 // WayOut says how to end a rented machine that a session is on when nothing else
 // works any more. holder is who its lease names. That a rented host can have
-// written, so the command that ends a machine is only named for one that home
-// noted as rented for the session.
+// written, so the command that ends a machine is only named outright for one that
+// home noted as rented for the session.
 func WayOut(known *starts.Store, holder, name string) string {
 	id := strings.TrimPrefix(holder, "vast:")
 	all, err := known.Of(name)
 	if err == nil && slices.ContainsFunc(all, func(st starts.Start) bool { return st.Holder == holder }) {
 		return forceOut(id, name)
 	}
-	return fmt.Sprintf("The lease of %q names instance %s, but satchel has no record of starting that machine for it, so "+
-		"it may be another's: look in the Vast console for the one that the session is on, whose label starts with %s%s-, "+
-		"and end it there if its agent cannot be reached for good", name, id, labelPrefix, name)
+	return fmt.Sprintf("The lease of %[1]q names instance %[2]s, but satchel has no record of starting that machine for it, so "+
+		"it may be another's: look in the Vast console for the one that the session is on, whose label starts with %[3]s%[1]s-. "+
+		"If its agent cannot be reached for good, end it there, which loses the work since the last snapshot; "+
+		"`satchel up %[1]s --take-over` then starts that snapshot here. If instance %[2]s has such a label, "+
+		"`satchel destroy %[2]s --force` ends it too", name, id, labelPrefix)
 }
 
 func forceOut(id, name string) string {

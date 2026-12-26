@@ -190,8 +190,10 @@ func TestTheWayOutIsNamed(t *testing.T) {
 				return
 			}
 			require.Error(t, err, name)
-			assert.NotContains(t, err.Error(), "satchel destroy", name)
-			assert.ErrorContains(t, err, "no record of starting", name)
+			for _, want := range []string{"no record of starting", "satchel-demo-", "loses the work since the last snapshot",
+				"`satchel up demo --take-over` then starts", "If instance 7 has such a label, `satchel destroy 7 --force` ends it too"} {
+				assert.ErrorContains(t, err, want, name)
+			}
 			assert.ErrorContains(t, err, "Vast console", name)
 		}
 		for name, run := range commands(context.Background()) {
