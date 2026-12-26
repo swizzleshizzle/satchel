@@ -207,9 +207,9 @@ type Status struct {
 	NotSaved []string `json:"notSaved,omitempty"`
 	// JobRuns counts the jobs started since the agent did.
 	JobRuns int `json:"jobRuns,omitempty"`
-	// LeftOut says that a restore did not copy to a replica on this machine all
-	// that it lacks, for lack of room.
-	LeftOut bool `json:"leftOut,omitempty"`
+	// LeftOut is how many bytes a restore did not also copy to the replicas on this
+	// machine, for lack of room.
+	LeftOut int64 `json:"leftOutBytes,omitempty"`
 }
 
 // maxNotSaved is how many files a warning names.

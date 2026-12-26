@@ -184,7 +184,7 @@ func Save(ctx context.Context, st *store.Store, d crypt.Domain, m Manifest, idx 
 	if err := checkIndexBytes(int64(len(data))); err != nil {
 		return fmt.Errorf("save snapshot %s: %w", m.ID, err)
 	}
-	if m.Index, _, err = st.PutBlob(ctx, d, bytes.NewReader(data)); err != nil {
+	if m.Index, _, err = st.PutBlob(store.Dip(ctx, store.ForIndex), d, bytes.NewReader(data)); err != nil {
 		return fmt.Errorf("save snapshot %s: index: %w", m.ID, err)
 	}
 	if err := st.PutSealed(ctx, d, prefix+m.ID, m); err != nil {
@@ -449,8 +449,8 @@ func startingOver[T any](fn func() (T, error)) (T, error) {
 
 // Capture stores the content of everything under root that differs from base and
 // returns the index of the differences. Nothing is uploaded unless the snapshot
-// fits under the storage cap: if it does not, the error matches
-// store.ErrStorageLimit. It returns envdiff.ErrBusy if paths kept vanishing or
+// fits under the storage cap and on the disks of the replicas here: if it does
+// not, the error matches store.ErrStorageLimit or store.ErrNoSpace. It returns envdiff.ErrBusy if paths kept vanishing or
 // changing type. A file that shrinks while it is read is stored as read; one
 // that grows is read up to the size it had when opened.
 //
@@ -480,6 +480,7 @@ func captureOnce(ctx context.Context, st *store.Store, d crypt.Domain, root stri
 	if err := checkRoom(ctx, st, d, t, entries); err != nil {
 		return Index{}, err
 	}
+	ctx = store.Dip(ctx, store.ForFiles)
 	files := make([]identity, len(entries)) // of the files read
 	err = parallel.ForEach(ctx, len(entries), func(ctx context.Context, i int) error {
 		if entries[i].Deleted {
@@ -704,13 +705,29 @@ func indexRoom(entries []Entry) (int64, error) {
 	return index + crypt.Overhead*chunks + manifestRoom + idJSON*chunks, nil
 }
 
-// checkRoom refuses a snapshot that would not fit under the storage cap.
+// adding is what a snapshot would add to a place that holds some chunks already.
+type adding struct {
+	stored map[crypt.ID]bool
+	block  int64 // each chunk takes whole ones
+	bytes  int64
+}
+
+func (a *adding) size(chunks, bytes int64) int64 {
+	return bytes + chunks*(crypt.Overhead+a.block-1)
+}
+
+// checkRoom refuses a snapshot that would not fit under the storage cap, or on
+// the disk of a replica on this machine.
 func checkRoom(ctx context.Context, st *store.Store, d crypt.Domain, t tree, entries []Entry) error {
 	room, err := st.Room(ctx)
 	if err != nil {
 		return err
 	}
-	if room == math.MaxInt64 { // no cap
+	disks, err := st.Disks(ctx)
+	if err != nil {
+		return err
+	}
+	if room == math.MaxInt64 && len(disks) == 0 {
 		return nil
 	}
 	index, err := indexRoom(entries)
@@ -718,19 +735,58 @@ func checkRoom(ctx context.Context, st *store.Store, d crypt.Domain, t tree, ent
 		return err
 	}
 	// Cheap first: everything as if none of it were stored yet.
-	var all int64
+	var all, chunks int64
 	for _, e := range entries {
-		all += e.Size + crypt.Overhead*mostChunks(e.Size)
+		all += e.Size
+		chunks += mostChunks(e.Size)
 	}
-	if all <= room-index {
+	var short []*adding
+	capped := &adding{block: 1}
+	if room != math.MaxInt64 && capped.size(chunks, all) > room-index {
+		if capped.stored, err = st.Stored(ctx); err != nil {
+			return err
+		}
+		short = append(short, capped)
+	}
+	on := make([][]*adding, len(disks)) // by disk, for each of its replicas
+	for i, disk := range disks {
+		everything := adding{block: disk.Block}
+		if need := everything.size(chunks, all) + index; need*int64(len(disk.Replicas)) <= disk.Free-disk.Reserve() {
+			continue
+		}
+		for _, name := range disk.Replicas {
+			stored, err := st.StoredOn(ctx, name)
+			if err != nil {
+				return err
+			}
+			on[i] = append(on[i], &adding{stored: stored, block: disk.Block})
+		}
+		short = append(short, on[i]...)
+	}
+	if len(short) == 0 {
 		return nil
 	}
-	added, err := newBytes(ctx, st, d, t, entries)
-	if err != nil {
+	if err := addNew(ctx, st, d, t, entries, short); err != nil {
 		return err
 	}
-	if added > room-index {
-		return fmt.Errorf("%w: the snapshot needs %d bytes, %d are left", store.ErrStorageLimit, added+index, room)
+	if capped.bytes > room-index {
+		return fmt.Errorf("%w: the snapshot needs %d bytes, %d are left", store.ErrStorageLimit, capped.bytes+index, room)
+	}
+	for i, disk := range disks {
+		var files int64
+		for _, a := range on[i] {
+			files += a.bytes
+		}
+		need, keep := files+index*int64(len(on[i])), disk.Reserve()
+		// With no file to add, as when the session only moves, what describes the
+		// snapshot may use the reserve.
+		if files == 0 {
+			keep /= store.ForIndex
+		}
+		if len(on[i]) > 0 && need > disk.Free-keep {
+			return fmt.Errorf("nothing was saved, to any replica: %w",
+				&store.SpaceError{Replicas: disk.Replicas, Need: need, Free: disk.Free, Keep: keep})
+		}
 	}
 	return nil
 }
@@ -745,7 +801,13 @@ func Estimate(ctx context.Context, st *store.Store, d crypt.Domain, root string,
 			return 0, err
 		}
 		defer t.close()
-		return newBytes(ctx, st, d, t, entries)
+		stored, err := st.Stored(ctx)
+		if err != nil {
+			return 0, err
+		}
+		a := &adding{stored: stored, block: 1}
+		err = addNew(ctx, st, d, t, entries, []*adding{a})
+		return a.bytes, err
 	})
 	if err != nil {
 		return 0, fmt.Errorf("estimate %s: %w", root, err)
@@ -753,14 +815,11 @@ func Estimate(ctx context.Context, st *store.Store, d crypt.Domain, root string,
 	return n, nil
 }
 
-func newBytes(ctx context.Context, st *store.Store, d crypt.Domain, t tree, entries []Entry) (int64, error) {
-	stored, err := st.Stored(ctx)
-	if err != nil {
-		return 0, err
-	}
-	var mu sync.Mutex // guards stored and total
-	var total int64
-	err = parallel.ForEach(ctx, len(entries), func(ctx context.Context, i int) (err error) {
+// addNew adds up the content that is not stored yet, each chunk once, in each of
+// the places. It uploads nothing.
+func addNew(ctx context.Context, st *store.Store, d crypt.Domain, t tree, entries []Entry, places []*adding) error {
+	var mu sync.Mutex // guards the places
+	return parallel.ForEach(ctx, len(entries), func(ctx context.Context, i int) (err error) {
 		e := entries[i]
 		if e.Deleted || !e.Mode.IsRegular() {
 			return nil
@@ -774,9 +833,11 @@ func newBytes(ctx context.Context, st *store.Store, d crypt.Domain, t tree, entr
 			id := d.ChunkID(plain)
 			mu.Lock()
 			defer mu.Unlock()
-			if !stored[id] {
-				stored[id] = true
-				total += int64(len(plain)) + crypt.Overhead
+			for _, a := range places {
+				if !a.stored[id] {
+					a.stored[id] = true
+					a.bytes += (int64(len(plain)) + crypt.Overhead + a.block - 1) / a.block * a.block
+				}
 			}
 			return ctx.Err()
 		})
@@ -785,5 +846,4 @@ func newBytes(ctx context.Context, st *store.Store, d crypt.Domain, t tree, entr
 		}
 		return nil
 	})
-	return total, err
 }

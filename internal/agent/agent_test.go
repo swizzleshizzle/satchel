@@ -721,12 +721,12 @@ func TestStatusSaysThatARestoreLeftCopiesOut(t *testing.T) {
 	conf := h.s.configured()
 	st, err := c.Status(t.Context())
 	require.NoError(t, err)
-	assert.False(t, st.LeftOut)
+	assert.Zero(t, st.LeftOut)
 	_, err = conf.store.GetChunk(store.LeaveOut(t.Context(), []string{"near"}), conf.Domain, id)
 	require.NoError(t, err)
 	st, err = c.Status(t.Context())
 	require.NoError(t, err)
-	assert.True(t, st.LeftOut)
+	assert.EqualValues(t, 1+crypt.Overhead, st.LeftOut)
 }
 
 func TestRestoreOtherBaseImage(t *testing.T) {

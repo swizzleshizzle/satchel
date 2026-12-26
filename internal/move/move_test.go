@@ -526,9 +526,12 @@ func TestToLocalHappyPath(t *testing.T) {
 
 func TestToLocalSaysThatCopiesWereLeftOut(t *testing.T) {
 	w := newWorld(t).rented()
-	w.leftOut = true
+	w.leftOut = 100e9
 	require.NoError(t, w.toLocal())
-	assert.Contains(t, w.log.String(), "`satchel check demo`")
+	for _, want := range []string{"safe in the replica they came from", "neither `satchel snapshot demo` nor a move away will work",
+		"Free 100.0 GB", "`satchel check demo`"} {
+		assert.Contains(t, w.log.String(), want)
+	}
 }
 
 // Nothing is paid for a machine that the session cannot be restored on.

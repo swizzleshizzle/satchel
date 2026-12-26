@@ -1589,3 +1589,107 @@ func TestPutSealedRefusesWhatCouldNotBeReadAgain(t *testing.T) {
 	assert.Empty(t, stored(t, home))
 	assert.Empty(t, stored(t, cloud))
 }
+
+// shrinking is a replica on a disk that its puts fill.
+type shrinking struct {
+	*fake
+	space *backend.Space
+}
+
+func (s shrinking) Space(context.Context) (backend.Space, bool, error) { return *s.space, true, nil }
+func (s shrinking) Put(ctx context.Context, name string, data []byte) error {
+	err := s.fake.Put(ctx, name, data)
+	if err == nil {
+		s.space.Free -= int64(len(data))
+	}
+	return err
+}
+
+// bigDisk has a reserve of 1 GiB.
+func bigDisk(free int64) *backend.Space {
+	return &backend.Space{Disk: 1, Free: free, Size: 1 << 40, Block: 1}
+}
+
+func TestNoWriteTakesADisksReserve(t *testing.T) {
+	const keep = 1 << 30
+	home, cloud := shrinking{newFake(t, "home"), bigDisk(keep + 99)}, newFake(t, "cloud")
+	s := New([]backend.Backend{cloud, home}, nil, testPol)
+	data := make([]byte, 100-crypt.Overhead)
+	_, err := s.PutChunk(ctx, domain, data)
+	require.ErrorIs(t, err, ErrNoSpace)
+	var refused *SpaceError
+	require.ErrorAs(t, err, &refused)
+	assert.Equal(t, SpaceError{Replicas: []string{"home"}, Need: 100, Free: keep + 99, Keep: keep}, *refused)
+	assert.Empty(t, stored(t, cloud), "one was written before the other was asked")
+
+	home.space.Free = keep + 100
+	_, err = s.PutChunk(ctx, domain, data)
+	require.NoError(t, err)
+	_, err = s.PutChunk(ctx, domain, []byte("more"))
+	assert.ErrorIs(t, err, ErrNoSpace)
+	_, err = s.PutChunk(Dip(ctx, ForFiles), domain, []byte("more"))
+	assert.NoError(t, err)
+
+	// The lease and a manifest are needed most when there is no room.
+	home.space.Free = keep/ForIndex + 1000
+	assert.NoError(t, s.PutSealed(ctx, domain, "snapshots/demo/1", "manifest"))
+	assert.NoError(t, s.PutSealed(ctx, domain, "sessions/demo/lease", "local"))
+	home.space.Free = 1000
+	assert.ErrorIs(t, s.PutSealed(ctx, domain, "snapshots/demo/2", "manifest"), ErrNoSpace)
+	assert.NoError(t, s.PutSealed(ctx, domain, "sessions/demo/lease", "local"))
+	assert.EqualValues(t, math.MaxInt64, room(t, s), "a move asks for what a rented machine can save")
+}
+
+func TestASmallDiskKeepsATenth(t *testing.T) {
+	assert.EqualValues(t, 100, backend.Space{Size: 1000}.Reserve())
+	assert.EqualValues(t, 1<<30, backend.Space{Size: 1 << 40}.Reserve())
+}
+
+// As with a cap: the rest of the check goes on.
+func TestCheckCallsAReplicaWithoutDiskSpaceFull(t *testing.T) {
+	home, cloud := shrinking{newFake(t, "home"), bigDisk(1<<30 + 60)}, newFake(t, "cloud")
+	only := New([]backend.Backend{cloud}, nil, testPol)
+	var ids []crypt.ID
+	for _, data := range []string{"chunk a", "chunk b", "chunk c"} {
+		id, err := only.PutChunk(ctx, domain, []byte(data))
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+	require.NoError(t, only.PutSealed(ctx, domain, "snapshots/demo/1", "manifest"))
+	s := New([]backend.Backend{home, cloud}, nil, testPol)
+	health, found, err := s.CheckDetail(ctx, domain, ids)
+	require.NoError(t, err)
+	assert.Equal(t, Health{Replicas: 2, Chunks: 3, FullyReplicated: 1, Missing: 2, Repaired: 1, MinCopies: 1}, health)
+	assert.Equal(t, map[string]int{"home": 2}, found.Full)
+	assert.ErrorIs(t, found.NoSpace["home"], ErrNoSpace)
+
+	home.space.Free = 10
+	copies, err := s.CheckSealed(ctx, domain, "snapshots/demo/1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"home"}, copies.Full)
+	assert.ErrorIs(t, copies.NoSpace["home"], ErrNoSpace)
+}
+
+func TestAReadThatCannotRepairForLackOfSpaceSaysSo(t *testing.T) {
+	home, cloud := shrinking{newFake(t, "home"), bigDisk(1 << 30)}, newFake(t, "cloud")
+	id, err := New([]backend.Backend{cloud}, nil, testPol).PutChunk(ctx, domain, []byte("x"))
+	require.NoError(t, err)
+	s := New([]backend.Backend{home, cloud}, nil, testPol)
+	for range 2 {
+		_, err = s.GetChunk(ctx, domain, id)
+		require.NoError(t, err)
+	}
+	assert.EqualValues(t, 1+crypt.Overhead, s.LeftOut())
+	assert.Empty(t, stored(t, home.fake))
+}
+
+func TestReplicasOnOneDiskAreFound(t *testing.T) {
+	a, b := backend.NewLocal("a", t.TempDir()), backend.NewLocal("b", t.TempDir())
+	disks, err := New([]backend.Backend{a, newFake(t, "far"), b}, nil, testPol).Disks(ctx)
+	require.NoError(t, err)
+	require.Len(t, disks, 1)
+	assert.Equal(t, []string{"a", "b"}, disks[0].Replicas)
+	assert.Positive(t, disks[0].Free)
+	assert.Positive(t, disks[0].Block)
+	assert.GreaterOrEqual(t, disks[0].Size, disks[0].Free)
+}

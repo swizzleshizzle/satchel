@@ -63,7 +63,7 @@ type machine struct {
 // the session ends up. What changes something is recorded, in order, under the
 // name of who did it.
 type world struct {
-	leftOut bool // what every agent says
+	leftOut int64 // what every agent says
 	t       *testing.T
 	m       *Mover
 	log     bytes.Buffer

@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -223,18 +224,19 @@ func TestDiskSpace(t *testing.T) {
 func TestApplyLeavesOutCopiesThatDoNotFit(t *testing.T) {
 	const files, chunk = 8, 16 * testBlock
 	const need, copied = files * chunk, files * (chunk + testBlock + crypt.Overhead) // the most a sealed chunk can take
-	const size = 1 << 40
+	const size, keep = 1 << 40, 1 << 30
 	for name, c := range map[string]struct {
 		free, elsewhere, size int64 // elsewhere is what is free on the replica's disk
 		has                   int   // chunks the replica has already
 		err                   error
 		left                  bool
 	}{
-		"both fit":               {need + copied, need + copied, size, 0, nil, false},
-		"only the files fit":     {need + copied - 1, need + copied - 1, size, 0, nil, true},
-		"others write meanwhile": {need + copied - 1, need + copied + testBlock, size, 0, nil, true},
+		"both fit":               {need + copied + keep, need + copied + keep, size, 0, nil, false},
+		"only the files fit":     {need + copied + keep - 1, need + copied + keep - 1, size, 0, nil, true},
+		"nothing but the files":  {need, need, size, 0, nil, true},
+		"others write meanwhile": {need + copied + keep - 1, need + copied + keep + testBlock, size, 0, nil, true},
 		"the files do not fit":   {need - 1, need - 1, size, 0, ErrNoSpace, false},
-		"some are there":         {need + copied/2, need + copied/2, size, files / 2, nil, false},
+		"some are there":         {need + copied/2 + keep, need + copied/2 + keep, size, files / 2, nil, false},
 		"another disk":           {need, need, size + 1, 0, nil, false},
 		"another disk, emptier":  {need, need + size/100, size, 0, nil, false},
 	} {
@@ -261,7 +263,7 @@ func TestApplyLeavesOutCopiesThatDoNotFit(t *testing.T) {
 				return space{free: c.free, block: testBlock, inodes: unlimited, size: size}, nil
 			}
 			err := apply(all, root, idx)
-			assert.Equal(t, c.left, all.LeftOut())
+			assert.Equal(t, c.left, all.LeftOut() > 0)
 			if c.err != nil {
 				assert.ErrorIs(t, err, c.err)
 				assert.Empty(t, snapshotOf(t, root))
@@ -283,6 +285,89 @@ func TestApplyLeavesOutCopiesThatDoNotFit(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, 2, health.MinCopies)
 			assert.Equal(t, files, objects(t, local))
+		})
+	}
+}
+
+// small is a replica on a disk of its own making.
+type small struct {
+	backend.Backend
+	disk *backend.Space
+	size bool // whether the disk says it
+}
+
+func (s small) Space(context.Context) (backend.Space, bool, error) { return *s.disk, s.size, nil }
+
+func newSmall(t *testing.T, name string, disk *backend.Space) small {
+	return small{Backend: backend.NewLocal(name, t.TempDir()), disk: disk, size: true}
+}
+
+// A replica that has no room for the snapshot must not be filled with half of it,
+// nor the others be sent what then belongs to no snapshot.
+func TestCaptureRefusesWhatTheDiskOfAReplicaCannotHold(t *testing.T) {
+	const chunk = 16 * testBlock
+	const keep = 1 << 30
+	const file = chunk + testBlock // sealed, in whole blocks
+	const some = 4 * testBlock     // more than the index takes
+	for name, c := range map[string]struct {
+		free     int64
+		here     int  // replicas on the disk
+		has      bool // the first has the file already
+		noSize   bool
+		capped   int64 // of the far one, or 0
+		refusals []string
+	}{
+		"fits":                               {keep + file + some, 1, false, false, 0, nil},
+		"does not fit":                       {keep + file, 1, false, false, 0, []string{"home0"}},
+		"fits once only":                     {keep + file + some, 2, false, false, 0, []string{"home0", "home1"}},
+		"fits twice":                         {keep + 2*(file+some), 2, false, false, 0, nil},
+		"one has it":                         {keep + file + 2*some, 2, true, false, 0, nil},
+		"nothing new, and no room":           {keep/8 + some, 1, true, false, 0, nil},
+		"nothing new, but not even an index": {keep / 8, 1, true, false, 0, []string{"home0"}},
+		"no size is told":                    {0, 1, false, true, 0, nil},
+		// What the replica here lacks is no matter of the cap of the other.
+		"beside a cap": {keep + file + some, 1, false, false, some, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			disk := &backend.Space{Disk: 1, Free: c.free, Size: 1 << 40, Block: testBlock}
+			far := newReplica(t, "far")
+			var here, all []backend.Backend
+			for i := range c.here {
+				r := newSmall(t, fmt.Sprintf("home%d", i), disk)
+				r.size = !c.noSize
+				here = append(here, r)
+			}
+			all = append(slices.Clone(here), far)
+			limits := map[string]int64{}
+			root := newRoot(t)
+			base := scan(t, root)
+			content := random(t, chunk)
+			put(t, root, "f", content)
+			if c.has {
+				_, err := store.New([]backend.Backend{here[0].(small).Backend}, nil, testPol).PutChunk(ctx, domain, []byte(content))
+				require.NoError(t, err)
+			}
+			if c.capped > 0 {
+				_, err := store.New([]backend.Backend{far}, nil, testPol).PutChunk(ctx, domain, []byte(content))
+				require.NoError(t, err)
+				limits["far"] = file + c.capped
+			}
+			before := objects(t, far)
+			hereBefore := objects(t, here[0])
+			st := store.New(all, limits, testPol)
+
+			idx, err := Capture(ctx, st, domain, root, base, nil, nil)
+			if c.refusals == nil {
+				require.NoError(t, err)
+				save(t, st, "", idx)
+				return
+			}
+			require.ErrorIs(t, err, ErrNoSpace)
+			for _, want := range append(c.refusals, fmt.Sprintf("%d are free", c.free), "nothing was saved") {
+				assert.ErrorContains(t, err, want)
+			}
+			assert.Equal(t, before, objects(t, far))
+			assert.Equal(t, hereBefore, objects(t, here[0]))
 		})
 	}
 }

@@ -433,3 +433,23 @@ func TestCommandsBeforeInit(t *testing.T) {
 	_, err := run(t, t.TempDir(), "ls")
 	require.ErrorContains(t, err, "satchel init")
 }
+
+// noRoom is a replica on a disk that is full.
+type noRoom struct{ backend.Backend }
+
+func (noRoom) Space(context.Context) (backend.Space, bool, error) {
+	return backend.Space{Free: 5, Size: 1 << 40, Block: 1}, true, nil
+}
+
+func TestCheckSaysWhichDiskIsFull(t *testing.T) {
+	f := newFixture(t, nil)
+	f.save(t, "demo", time.Now(), map[string]string{"/a": "one"})
+	require.NoError(t, os.RemoveAll(filepath.Join(f.home, "chunks")))
+	require.NoError(t, os.RemoveAll(filepath.Join(f.home, "snapshots")))
+	f.st = store.New([]backend.Backend{noRoom{backend.NewLocal("home", f.home)}, backend.NewLocal("r2", f.remote)}, nil, testPol)
+	_, errOut, err := check(t, f, "demo")
+	require.NoError(t, err)
+	assert.Contains(t, errOut, `replica "home" still lacks 2 chunk(s) and the snapshot's manifest`)
+	assert.Contains(t, errOut, "5 are free on its disk")
+	assert.NotContains(t, errOut, "limit_gb")
+}

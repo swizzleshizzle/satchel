@@ -49,6 +49,33 @@ func (e *LimitError) Error() string {
 // Unwrap makes a LimitError match ErrStorageLimit.
 func (e *LimitError) Unwrap() error { return ErrStorageLimit }
 
+// ErrNoSpace reports what does not fit on a disk. From a Store it is a
+// *SpaceError: a write that was refused, unsent.
+var ErrNoSpace = errors.New("not enough disk space")
+
+// SpaceError says which replicas refused a write, for which they needed Need more
+// bytes, as their disk has only Free, of which Keep are to be left.
+type SpaceError struct {
+	Replicas         []string // several if they share the disk
+	Need, Free, Keep int64
+}
+
+func (e *SpaceError) Error() string {
+	return fmt.Sprintf("%v for replica %s: %d bytes more are needed, and %d are free on its disk, of which satchel "+
+		"leaves %d for other programs", ErrNoSpace, quoted(e.Replicas), e.Need, e.Free, e.Keep)
+}
+
+// Unwrap makes a SpaceError match ErrNoSpace.
+func (e *SpaceError) Unwrap() error { return ErrNoSpace }
+
+func quoted(names []string) string {
+	all := make([]string, len(names))
+	for i, name := range names {
+		all[i] = fmt.Sprintf("%q", name)
+	}
+	return strings.Join(all, " and ")
+}
+
 const (
 	defaultS3LimitGB = 9
 	// capBytesPerGB holds 5% of the user's limit back, for what a count misses:
@@ -95,6 +122,9 @@ func LimitsFor(rcs []config.ReplicaConfig) map[string]int64 {
 // since that reading, and a write that failed here but was committed after it.
 // The part of the user's limit that LimitsFor holds back is for those; it makes
 // passing the limit unlikely, not impossible.
+//
+// Nor does it start one that would leave too little free on the disk of a replica
+// on this machine: see Reserve of backend.Space, and Dip.
 type Store struct {
 	replicas []backend.Backend
 	pol      chunker.Pol
@@ -116,12 +146,12 @@ type Store struct {
 	slots chan struct{}
 
 	repaired atomic.Int64 // see Repaired
-	leftOut  atomic.Bool  // see LeftOut
 
 	// uploading holds the chunks being stored now, each with a channel that is
 	// closed once that attempt is over, however it went.
 	mu        sync.Mutex
 	uploading map[crypt.ID]chan struct{}
+	leftOut   map[string]int64 // size by replica and name; see LeftOut
 }
 
 // quota is one Store's running count of a limited replica. Of this Store's own
@@ -140,7 +170,8 @@ type quota struct {
 // one that is absent has no cap. pol is the chunker's polynomial.
 func New(replicas []backend.Backend, limits map[string]int64, pol chunker.Pol) *Store {
 	s := &Store{replicas: replicas, pol: pol, reread: rereadAfter, gate: make(chan struct{}, 1), quotas: map[string]*quota{},
-		slots: make(chan struct{}, sharedSlots), uploading: map[crypt.ID]chan struct{}{}}
+		slots: make(chan struct{}, sharedSlots), uploading: map[crypt.ID]chan struct{}{},
+		leftOut: map[string]int64{}}
 	for name, limit := range limits {
 		s.quotas[name] = &quota{limit: limit}
 	}
@@ -245,6 +276,12 @@ func (s *Store) reserve(ctx context.Context, size int64, targets []backend.Backe
 // or leave an old health record standing. Usage still counts them.
 func (s *Store) write(ctx context.Context, name string, data []byte, targets ...backend.Backend) error {
 	if !strings.HasPrefix(name, "sessions/") || len(data) > maxUncapped {
+		if strings.HasPrefix(name, "snapshots/") {
+			ctx = Dip(ctx, ForIndex) // a manifest is as small
+		}
+		if err := checkDisks(ctx, int64(len(data)), targets); err != nil {
+			return fmt.Errorf("write %q: %w", name, err)
+		}
 		release, err := s.reserve(ctx, int64(len(data)), targets)
 		if err != nil {
 			return fmt.Errorf("write %q: %w", name, err)
@@ -257,6 +294,84 @@ func (s *Store) write(ctx context.Context, name string, data []byte, targets ...
 		}
 	}
 	return nil
+}
+
+// Into how many parts Dip divides the reserve of a disk, of which one is left.
+const (
+	// ForFiles is for a snapshot whose files fitted beside the whole reserve when
+	// it was begun, so that a little that others write does not end it.
+	ForFiles = 2
+	// ForIndex is for what describes a snapshot: small beside its files, and
+	// written also if no file is new.
+	ForIndex = 8
+)
+
+type dip struct{}
+
+// Dip returns a context with which writes may use a disk's reserve, but for one
+// of so many parts of it.
+func Dip(ctx context.Context, parts int64) context.Context {
+	return context.WithValue(ctx, dip{}, parts)
+}
+
+// onDisk is a replica on this machine.
+type onDisk interface {
+	Space(ctx context.Context) (s backend.Space, known bool, err error)
+}
+
+// checkDisks refuses a write that would leave too little on the disk of any
+// target. The disk is asked each time, as others write to it. A few writes at once
+// can each pass and together take a little of what is to be left.
+func checkDisks(ctx context.Context, size int64, targets []backend.Backend) error {
+	parts, ok := ctx.Value(dip{}).(int64)
+	if !ok {
+		parts = 1
+	}
+	for _, r := range targets {
+		on, ok := r.(onDisk)
+		if !ok {
+			continue
+		}
+		s, known, err := on.Space(ctx)
+		if err != nil {
+			return err
+		}
+		if keep := s.Reserve() / parts; known && size > s.Free-keep {
+			return &SpaceError{Replicas: []string{r.Name()}, Need: size, Free: s.Free, Keep: keep}
+		}
+	}
+	return nil
+}
+
+// Disk is one that replicas are on.
+type Disk struct {
+	backend.Space
+	Replicas []string // in order
+}
+
+// Disks returns the disks of the replicas on this machine that say how much space
+// they have.
+func (s *Store) Disks(ctx context.Context) ([]Disk, error) {
+	var all []Disk
+	for _, r := range s.replicas {
+		on, ok := r.(onDisk)
+		if !ok {
+			continue
+		}
+		space, known, err := on.Space(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !known {
+			continue
+		}
+		i := slices.IndexFunc(all, func(d Disk) bool { return d.Disk == space.Disk })
+		if i < 0 {
+			i, all = len(all), append(all, Disk{Space: space})
+		}
+		all[i].Replicas = append(all[i].Replicas, r.Name())
+	}
+	return all, nil
 }
 
 // ReplicaUsage is how full one replica is, in bytes. A Limit of 0 means none.
@@ -283,7 +398,8 @@ func (s *Store) Usage(ctx context.Context) ([]ReplicaUsage, error) {
 }
 
 // Room measures the capped replicas and returns the least space left on any of
-// them, counting writes in flight, or math.MaxInt64 if none is capped.
+// them, counting writes in flight, or math.MaxInt64 if none is capped. The space
+// on disks is no part of it: see Disks.
 func (s *Store) Room(ctx context.Context) (int64, error) {
 	room := int64(math.MaxInt64)
 	if len(s.quotas) == 0 {
@@ -410,13 +526,17 @@ func (s *Store) readValid(ctx context.Context, name string, repair bool, valid f
 			}
 			for _, b := range bad {
 				if isLeftOut(ctx, b.Name()) {
-					s.leftOut.Store(true)
+					s.leaveOut(b, name, sealed)
 					continue
 				}
 				// The caller has its data, so a repair that fails or does not fit
 				// is left for Check to report.
-				if s.write(ctx, name, sealed, b) == nil {
+				err := s.write(ctx, name, sealed, b)
+				if err == nil {
 					s.repaired.Add(1)
+				}
+				if errors.Is(err, ErrNoSpace) {
+					s.leaveOut(b, name, sealed)
 				}
 			}
 			return nil
@@ -451,9 +571,23 @@ func isLeftOut(ctx context.Context, replica string) bool {
 	return slices.Contains(names, replica)
 }
 
-// LeftOut reports whether a read of this Store's has left a copy bad because of
-// LeaveOut.
-func (s *Store) LeftOut() bool { return s.leftOut.Load() }
+func (s *Store) leaveOut(r backend.Backend, name string, sealed []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.leftOut[r.Name()+"/"+name] = int64(len(sealed))
+}
+
+// LeftOut is the size in bytes of the copies that this Store's reads have left
+// bad because of LeaveOut or because their disk has no room.
+func (s *Store) LeftOut() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var total int64
+	for _, size := range s.leftOut {
+		total += size
+	}
+	return total
+}
 
 // Folders returns the folder of each replica that is one on this machine, by the
 // replica's name.
@@ -783,6 +917,8 @@ type SealedCopies struct {
 	// Full is the replicas that still lack it, having refused it for lack of
 	// room. Without any valid copy there is nothing to give them.
 	Full []string
+	// NoSpace has the refusals of those of them that lack it on their disk.
+	NoSpace map[string]error
 }
 
 // CheckSealed is CheckDetail for one object stored by PutSealed. Only a name
@@ -819,8 +955,9 @@ func (s *Store) CheckSealed(ctx context.Context, d crypt.Domain, name string) (S
 		case err == nil:
 			found.Valid++
 			s.repaired.Add(1)
-		case errors.Is(err, ErrStorageLimit):
+		case errors.Is(err, ErrStorageLimit), errors.Is(err, ErrNoSpace):
 			found.Full = append(found.Full, r.Name())
+			noteNoSpace(&found.NoSpace, r, err)
 		default:
 			return SealedCopies{}, fmt.Errorf("repair %q: %w", name, err)
 		}
@@ -882,6 +1019,8 @@ type Findings struct {
 	// chunks it still lacks that another holds. No other repair can fail and
 	// leave a result.
 	Full map[string]int
+	// NoSpace has the refusals of those of them that lack it on their disk.
+	NoSpace map[string]error
 }
 
 // Check is CheckDetail without the findings.
@@ -1000,8 +1139,9 @@ func (c *checker) repair(ctx context.Context, id crypt.ID, good []byte, bad []ba
 		case err == nil:
 			c.health.Repaired++
 			c.store.repaired.Add(1)
-		case errors.Is(err, ErrStorageLimit):
+		case errors.Is(err, ErrStorageLimit), errors.Is(err, ErrNoSpace):
 			c.full[r.Name()] = true
+			noteNoSpace(&c.found.NoSpace, r, err)
 			c.found.full(r.Name())
 			left++
 		default:
@@ -1009,6 +1149,16 @@ func (c *checker) repair(ctx context.Context, id crypt.ID, good []byte, bad []ba
 		}
 	}
 	return left, nil
+}
+
+func noteNoSpace(all *map[string]error, r backend.Backend, err error) {
+	if !errors.Is(err, ErrNoSpace) {
+		return
+	}
+	if *all == nil {
+		*all = map[string]error{}
+	}
+	(*all)[r.Name()] = err
 }
 
 func (f *Findings) full(replica string) {

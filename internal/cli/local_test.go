@@ -446,8 +446,9 @@ func TestUpSaysThatCopiesWereLeftOut(t *testing.T) {
 	r := newRig(t)
 	r.lease("local")
 	r.save("img:made-with")
-	r.status = agent.Status{State: "ready", LeftOut: true}
+	r.status = agent.Status{State: "ready", LeftOut: 100e9}
 	require.NoError(t, runUp(context.Background(), r.h, "demo", false, "img:made-with"))
+	assert.Contains(t, r.out.String(), "Free 100.0 GB")
 	assert.Contains(t, r.out.String(), "`satchel check demo`")
 }
 

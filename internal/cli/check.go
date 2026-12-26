@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -102,7 +103,7 @@ func runCheck(ctx context.Context, out, errOut io.Writer, st *store.Store, d cry
 	}
 
 	saveErr := saveRecord(ctx, out, st, d, name, session.HealthRecord{Health: health, Snapshot: m.ID})
-	printFull(errOut, found.Full, manifest.Full, configPath, name)
+	printFull(errOut, found, manifest, configPath, name)
 	if health.Lost == 0 {
 		return saveErr
 	}
@@ -139,16 +140,21 @@ func printRepaired(w io.Writer, n int64) {
 }
 
 // printFull says what each full replica still lacks, and how to make room.
-func printFull(w io.Writer, chunks map[string]int, manifest []string, configPath, name string) {
-	replicas := slices.Concat(slices.Collect(maps.Keys(chunks)), manifest)
+func printFull(w io.Writer, found store.Findings, manifest store.SealedCopies, configPath, name string) {
+	replicas := slices.Concat(slices.Collect(maps.Keys(found.Full)), manifest.Full)
 	slices.Sort(replicas)
 	for _, replica := range slices.Compact(replicas) {
 		var lacks []string
-		if n := chunks[replica]; n > 0 {
+		if n := found.Full[replica]; n > 0 {
 			lacks = append(lacks, fmt.Sprintf("%d chunk(s)", n))
 		}
-		if slices.Contains(manifest, replica) {
+		if slices.Contains(manifest.Full, replica) {
 			lacks = append(lacks, "the snapshot's manifest")
+		}
+		if err := cmp.Or(found.NoSpace[replica], manifest.NoSpace[replica]); err != nil {
+			fmt.Fprintf(w, "WARNING: replica %q still lacks %s: %v. Free some space there, then run `satchel check %s` again; "+
+				"until then `satchel snapshot %s` and a move may fail.\n", replica, strings.Join(lacks, " and "), err, name, name)
+			continue
 		}
 		fmt.Fprintf(w, "WARNING: replica %q is full, so it still lacks %s. "+
 			"To make room, raise limit_gb for %q in %s (storage beyond your provider's free allowance may cost money), "+

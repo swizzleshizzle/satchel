@@ -19,6 +19,7 @@ import (
 	"github.com/restic/chunker"
 	"golang.org/x/sys/unix"
 
+	"satchel/internal/backend"
 	"satchel/internal/crypt"
 	"satchel/internal/envdiff"
 	"satchel/internal/parallel"
@@ -34,8 +35,9 @@ const (
 // Tests use this to change the tree while it is being written.
 var beforeWrite func(p string)
 
-// ErrNoSpace reports files that do not fit on the disk they are restored to.
-var ErrNoSpace = errors.New("not enough disk space")
+// ErrNoSpace reports files that do not fit on the disk they are restored to, or
+// that a replica is on.
+var ErrNoSpace = store.ErrNoSpace
 
 // space is what can still be written to a disk, in bytes and in files.
 type space struct {
@@ -382,7 +384,9 @@ func copiesWithoutRoom(ctx context.Context, st *store.Store, disks []*disk, file
 			if err != nil {
 				has = nil // then it may lack them all
 			}
-			if d.left -= lacking(files, has, d.block); d.left < 0 {
+			// The files may take the last byte, the copies not.
+			keep := backend.Space{Size: d.size}.Reserve()
+			if d.left -= lacking(files, has, d.block); d.left < keep {
 				without = append(without, name)
 			}
 			break

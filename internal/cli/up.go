@@ -195,8 +195,8 @@ func (h home) upFresh(ctx context.Context, name, image string, d crypt.Domain, t
 			return err
 		}
 		st, err := h.waitAgent(ctx, containerName(name), a, "ready", restoreWait)
-		if err == nil && st.LeftOut {
-			fmt.Fprintln(h.out, move.LeftOut(name))
+		if err == nil && st.LeftOut > 0 {
+			fmt.Fprintln(h.out, move.LeftOut(name, st.LeftOut))
 		}
 		return err
 	})
