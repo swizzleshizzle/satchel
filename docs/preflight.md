@@ -75,3 +75,10 @@ Tested 2026-12-25 with the finished code and `examples/finetune` (the real model
 - Files, `pip` and `apt` packages, a tool installed on the rented machine, and a secret renewed there all came home. The packages included `curl`, which Vast's launcher installs too
 - satchel ended the rental itself, and Vast's list confirmed it. The whole test cost about $0.06
 - `satchel check` took 7.5 to 12.5 minutes for 232 MB in 5,000 pieces, because it read them from R2 one at a time. It now reads 16 at once: for 600 small files, about 4 s instead of 45 to 80
+
+Tested again 2026-12-26 with a small PyTorch job, after rented machines had to prove that they are the one satchel started:
+
+- To an RTX 3060 at $0.113 per hour in 88 s, home in 47 s: **1,152 steps, none missing or repeated**
+- Files, an `apt` and a `pip` package, a file made there, and a secret renewed there came home
+- No key of satchel's was found in the files of the rented machine that were searched, nor in the job's environment
+- satchel ended the rental itself, and Vast's list confirmed it. The test cost about $0.03

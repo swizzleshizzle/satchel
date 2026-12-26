@@ -10,8 +10,8 @@ This is a first version, made by one person and used on one setup. Expect rough 
 
 | | |
 |---|---|
-| Tested for real | A session with a 1 GB model trained at home, moved to a rented RTX 3090 on Vast.ai and came back without losing a step. That was on December 25, 2026, with an earlier version ([details](docs/preflight.md#a-real-move-to-vast-and-back)) |
-| Tested against a stand-in for Vast | Later versions: moves there and back, and the check that a machine is the one satchel started. Also hosts that fail to start, a move that is interrupted or killed, and a rental that Vast won't end |
+| Tested for real | Two trips to a rented machine on Vast.ai and back, without losing a training step: a 1 GB model on December 25, 2026, with an earlier version, and a small session on December 26 with this one, including the check that a machine is the one satchel started ([details](docs/preflight.md#a-real-move-to-vast-and-back)) |
+| Tested against a stand-in for Vast | Hosts that fail to start, a move that is interrupted or killed, and a rental that Vast won't end |
 | Not tried | A host dying in the middle of a real move, VS Code, more than one GPU, storage other than Cloudflare R2, and a home machine other than the one it was built on (WSL2 with a GTX 1070) |
 
 ## A two-minute tour
