@@ -123,13 +123,13 @@ func runList(ctx context.Context, out, errOut io.Writer, st *store.Store,
 	return nil
 }
 
-// freeGB is what the free allowance of an R2 account is taken to be, less a
-// margin; it is also the default cap of one bucket.
+// freeGB is the default cap of one bucket. It is what R2 has free for an account,
+// less a margin; for other services it only keeps a bill small.
 const freeGB = 9
 
 // warnSharedAccount warns of several buckets at one endpoint, which are most
-// likely one account's, if together they may grow past what is free: a cap is for
-// one bucket, and the allowance for the account.
+// likely one account's, if together they may grow past the default cap: a cap is
+// for one bucket, and what a service has free is for the account.
 func warnSharedAccount(w io.Writer, replicas []config.ReplicaConfig) {
 	type account struct {
 		names []string
@@ -157,9 +157,13 @@ func warnSharedAccount(w io.Writer, replicas []config.ReplicaConfig) {
 	}
 	for _, at := range endpoints {
 		if a := accounts[at]; len(a.names) > 1 && a.limit > freeGB {
-			fmt.Fprintf(w, "WARNING: the replicas %s share an endpoint, and their limits add up to %.1f GB. A provider's "+
-				"free storage (10 GB on R2) is for the whole account: lower limit_gb to stay within it\n",
-				strings.Join(a.names, " and "), a.limit)
+			free := "What a provider has free, if anything, is for the whole account"
+			if strings.HasSuffix(at, ".r2.cloudflarestorage.com") {
+				free = "The 10 GB that R2 has free are for the whole account"
+			}
+			fmt.Fprintf(w, "WARNING: the replicas %s share an endpoint, and their limits add up to %.1f GB. "+
+				"%s: lower limit_gb to stay within it\n",
+				strings.Join(a.names, " and "), a.limit, free)
 		}
 	}
 }

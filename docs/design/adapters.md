@@ -16,7 +16,7 @@
 
 | Part | Interface | The one implementation | What still ties it to one service |
 |---|---|---|---|
-| Storage | `backend.Backend` | a local folder, S3 | The region defaults to `auto`, which is R2's. The 9 GB default cap and some messages assume R2 |
+| Storage | `backend.Backend` | a local folder, S3 | Nothing. Only R2 has been tried with a real account. Without a region satchel sends `auto`, which is R2's, except to Amazon, whose address names the region |
 | Machines | `compute.Provider` | `internal/provider/vast` | Leases and records name a machine `vast:<number>`. Messages name Vast and its console, and so do the config and `--to vast` |
 | Network | `agent.Node` and `agent.Network` for connections, `networkAdmin` in `internal/cli/services.go`, with `move.Mesh` as the part that a move needs, for keys and devices, `network.Peer` for who is calling | `internal/mesh`, with Tailscale | The key in `TS_AUTHKEY`, the config and the messages. The SSH server and the forwards are in `internal/mesh` too, though they need little of it |
 | Containers | `runtime.Runtime` | Docker | Settings and messages name Docker. Only the home machine uses it |
@@ -208,25 +208,27 @@ Sizes are changed lines, tests included. They are rough guesses from the size of
 
 | Step | What | Size | Needs from the user |
 |---|---|---|---|
-| 1 | **Storage, neutral, with Amazon S3**: ask for a region instead of assuming `auto`, neutral messages, the shared storage tests, a setup guide | small, about 600 | an AWS account and a bucket key for the test |
+| 1 | **Storage, neutral, with Amazon S3**. Done: the region, messages, the shared storage tests against a real S3 server on the test machine, a [setup guide](../other-storage.md). Left: the test with Amazon itself | done | an AWS account and a bucket key for the test |
 | 2 | **Azure Blob** | medium, about 1,000 | an Azure storage account |
-| 3 | **Compute, neutral**. Done: own types, IDs as text, start script moved. Left: the new config with the old one still read, leases that name the provider (`vast:` is also written out in `internal/session` and `internal/agent/secrets.go`), messages, the shared tests | medium, about 700 left | decision 1 |
+| 3 | **Compute, neutral**. Done: own types, IDs as text, start script moved. Left: the new config with the old one still read, leases that name the provider (`vast:` is also written out in `internal/session` and `internal/agent/secrets.go`), messages, the shared tests | medium, about 700 left | nothing |
 | 4 | **A second compute provider: RunPod** | medium, about 1,000 | an account and approval for a paid test |
-| 5 | **Network, neutral**. Done: outside tests, only `internal/cli/services.go` imports `internal/mesh`. Left: the SSH server and the forwards on any network | small, about 300 left | decision 3 |
+| 5 | **Network, neutral**. Done: outside tests, only `internal/cli/services.go` imports `internal/mesh`. Left: the SSH server and the forwards on any network | small, about 300 left | nothing |
 | 6 | **SSH network**, with access through home | large, about 2,500 | approval for a paid test |
-| 7 | **Azure machines**, if wanted | large, about 2,000 | quota for GPU machines and approval for a paid test |
+| 7 | **Azure machines**. Not planned | large, about 2,000 | quota for GPU machines and approval for a paid test |
 
 Steps 1 and 2 don't depend on the others. Step 3 comes before 4 and 7, and step 5 before 6. Each step is a branch of its own that can be merged and used by itself.
 
 **To test in step 1:** whether Amazon S3 works with the way satchel names buckets in addresses. Amazon's documentation says that this way is still supported.
 
+**To settle in step 2:** the link with which a rented machine downloads satchel. An S3 key can sign a link for that one file. An Azure token (`sas_token`) can't, so the link would hold the whole token, and Vast would see it. With the account's key at home, satchel could sign such a link, and a limited token for each rental as well, but that key opens the whole storage account.
+
 **To test in step 2:** whether an Azure token with only the "create" right stops overwriting. Its table of rights suggests so. That would fit the limited keys proposal.
 
-I recommend RunPod as the second provider, although Azure may be wanted sooner: it is the smaller step, and it shows whether the interface really is neutral. If Azure machines are needed soon, step 7 can take its place, at about twice the size.
+## Decisions of the maintainer
 
-## Decisions for the maintainer
+Made on 2026-12-26:
 
-1. **Are adapters inside the binary what you mean by plug-in based?** Someone else could then only add a service by contributing it to satchel, or by building their own copy.
-2. **Is Azure needed for storage only, or for GPU machines too?** That decides between step 4 and step 7.
-3. **How much should work without Tailscale?** Moves only (step 6 without the access part, about half the size), moves and access through home (as proposed), or is a server of your own with Headscale enough?
-4. **Should the 9 GB cap stay the default for every paid storage service?** I suggest yes.
+1. Services are built into satchel and chosen in the config. Someone else adds one by contributing it, or by building their own copy.
+2. Azure is for storage only, so step 7 isn't planned.
+3. The basic features have to work without Tailscale: step 6.
+4. The 9 GB cap is the default for every paid storage service.

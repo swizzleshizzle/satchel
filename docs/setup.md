@@ -66,7 +66,7 @@ This creates three things in `~/.satchel`:
 
 `init` never overwrites an existing `root.key` or `config.toml`. Set `SATCHEL_HOME` to use a folder other than `~/.satchel`.
 
-Now open `~/.satchel/config.toml`. Add the R2 replica at the end:
+Now open `~/.satchel/config.toml`. Add the R2 replica at the end ([other storage](other-storage.md), such as Amazon S3, works the same way):
 
 ```toml
 [[replicas]]

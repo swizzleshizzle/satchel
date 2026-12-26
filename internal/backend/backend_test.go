@@ -547,10 +547,10 @@ func startUpload(t *testing.T, b *S3, key string, parts ...int) {
 	t.Helper()
 	ctx := context.Background()
 	core := minio.Core{Client: b.client}
-	id, err := core.NewMultipartUpload(ctx, testBucket, key, minio.PutObjectOptions{})
+	id, err := core.NewMultipartUpload(ctx, b.bucket, key, minio.PutObjectOptions{})
 	require.NoError(t, err)
 	for i, size := range parts {
-		_, err := core.PutObjectPart(ctx, testBucket, key, id, i+1,
+		_, err := core.PutObjectPart(ctx, b.bucket, key, id, i+1,
 			bytes.NewReader(make([]byte, size)), int64(size), minio.PutObjectPartOptions{})
 		require.NoError(t, err)
 	}
@@ -1007,6 +1007,45 @@ func TestNewS3(t *testing.T) {
 		require.NoError(t, err, endpoint)
 		assert.True(t, strings.HasPrefix(link, want), "%s: %s", endpoint, link)
 		assert.Contains(t, link, "%2Fauto%2Fs3%2F", "empty region means auto")
+	}
+}
+
+// Amazon refuses a request that is signed for another region than the bucket's.
+func TestS3Region(t *testing.T) {
+	for _, c := range []struct{ endpoint, region, host, signed string }{
+		{"account.r2.cloudflarestorage.com", "", "account.r2.cloudflarestorage.com", "auto"},
+		{"minio.example.com:9000", "home-1", "minio.example.com:9000", "home-1"},
+		{"s3.eu-west-1.amazonaws.com", "", "s3.dualstack.eu-west-1.amazonaws.com", "eu-west-1"},
+		{"https://S3.eu-west-1.amazonaws.com/", "eu-west-1", "s3.dualstack.eu-west-1.amazonaws.com", "eu-west-1"},
+		{"s3.dualstack.eu-west-1.amazonaws.com", "", "s3.dualstack.eu-west-1.amazonaws.com", "eu-west-1"},
+		{"s3.amazonaws.com", "", "s3.dualstack.us-east-1.amazonaws.com", "us-east-1"},
+		{"s3.amazonaws.com", "ap-southeast-2", "s3.dualstack.ap-southeast-2.amazonaws.com", "ap-southeast-2"},
+	} {
+		rc := s3Config(c.endpoint)
+		rc.Region = c.region
+		b, err := NewS3(rc)
+		require.NoError(t, err, c.endpoint)
+		link, err := b.PresignGet(t.Context(), "a", time.Minute)
+		require.NoError(t, err, c.endpoint)
+		assert.True(t, strings.HasPrefix(link, "https://"+c.host+"/satchel-test/a?"), "%s: %s", c.endpoint, link)
+		assert.Contains(t, link, "%2F"+c.signed+"%2Fs3%2F", c.endpoint)
+	}
+	for _, c := range []struct{ endpoint, region, want string }{
+		{"satchel-test.s3.eu-west-1.amazonaws.com", "", "bucket's name"},
+		{"s3.eu-west-1.amazonaws.com", "eu-west-2", "not the one that endpoint names"},
+		{"s3.eu-west-1.amazonaws.com", "auto", "not the one that endpoint names"},
+		{"s3.amazonaws.com", "auto", "knows Amazon to have"},
+		{"s3.xx-nowhere-9.amazonaws.com", "", "knows Amazon to have"},
+		{"s3-odd.amazonaws.com", "", "region is empty"},
+		{"s3.amazonaws.com", testSecret, "knows Amazon to have"},
+	} {
+		rc := s3Config(c.endpoint)
+		rc.Region = c.region
+		_, err := NewS3(rc)
+		assert.ErrorContains(t, err, c.want, c.endpoint)
+		if err != nil {
+			assert.NotContains(t, err.Error(), testSecret)
+		}
 	}
 }
 

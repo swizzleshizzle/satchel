@@ -320,8 +320,16 @@ func TestCapsOfOneAccountAreAddedUp(t *testing.T) {
 		if c.warns {
 			assert.Contains(t, out.String(), "a and b")
 			assert.Contains(t, out.String(), "18.0 GB")
+			assert.NotContains(t, out.String(), "R2")
 		}
 	}
+}
+
+func TestFreeStorageIsNamedForR2Only(t *testing.T) {
+	at := config.ReplicaConfig{Kind: "s3", Endpoint: "https://account.r2.cloudflarestorage.com"}
+	var out bytes.Buffer
+	warnSharedAccount(&out, []config.ReplicaConfig{at, at})
+	assert.Contains(t, out.String(), "The 10 GB that R2 has free are for the whole account")
 }
 
 // fleet is the machines on a Vast account.

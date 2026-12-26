@@ -2,12 +2,15 @@ package backend
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -37,9 +40,12 @@ func NewS3(rc config.ReplicaConfig) (*S3, error) {
 		}
 	}
 	address, secure := rc.Address()
-	region := rc.Region
-	if region == "" {
-		region = "auto"
+	region, err := s3Region(rc, address)
+	if err != nil {
+		return nil, fmt.Errorf("replica %q: %w", rc.Name, err)
+	}
+	if isAmazon(address) {
+		address = strings.ToLower(address) // or the library does not know it
 	}
 	transport, err := minio.DefaultTransport(secure)
 	if err != nil {
@@ -58,7 +64,57 @@ func NewS3(rc config.ReplicaConfig) (*S3, error) {
 		// pasted by mistake, so it is deliberately not wrapped.
 		return nil, fmt.Errorf("replica %q: invalid endpoint: want host or host:port, optionally after http:// or https://", rc.Name)
 	}
-	return &S3{name: rc.Name, bucket: rc.Bucket, client: client}, nil
+	s := &S3{name: rc.Name, bucket: rc.Bucket, client: client}
+	if isAmazon(address) {
+		// The library picks Amazon's address by the region, and for one that it
+		// does not know it silently takes us-east-1.
+		u, err := client.PresignedGetObject(context.Background(), rc.Bucket, "a", time.Minute, nil)
+		if err != nil || !strings.Contains(u.Hostname(), region) {
+			return nil, fmt.Errorf("replica %q: region is not one that satchel knows Amazon to have", rc.Name)
+		}
+	}
+	return s, nil
+}
+
+func isAmazon(address string) bool {
+	host := hostOf(address)
+	return strings.HasSuffix(host, ".amazonaws.com") || strings.HasSuffix(host, ".amazonaws.com.cn")
+}
+
+func hostOf(address string) string {
+	host, _, _ := strings.Cut(strings.ToLower(address), ":")
+	return host
+}
+
+// amazonHost is the address of one of Amazon's regions, or without a region the
+// one that stands for us-east-1.
+var amazonHost = regexp.MustCompile(`^s3(?:[.-]dualstack|-fips)?(?:[.-]([a-z]{2}(?:-[a-z]+)+-[0-9]+))?\.amazonaws\.com(?:\.cn)?$`)
+
+// s3Region is the region that requests are signed for. Amazon refuses any but the
+// bucket's own; R2 calls its only one auto, and others mostly take whatever they get.
+// Its errors do not quote the config, where a key may be in the wrong place.
+func s3Region(rc config.ReplicaConfig, address string) (string, error) {
+	if !isAmazon(address) {
+		return cmp.Or(rc.Region, "auto"), nil
+	}
+	if strings.HasPrefix(hostOf(address), strings.ToLower(rc.Bucket)+".") {
+		return "", errors.New("endpoint has the bucket's name in it: leave that out, as in s3.eu-west-1.amazonaws.com")
+	}
+	var named string
+	if m := amazonHost.FindStringSubmatch(hostOf(address)); m != nil {
+		named = cmp.Or(m[1], "us-east-1")
+		// This address was once used for buckets of every region.
+		if m[1] == "" && rc.Region != "" {
+			named = rc.Region
+		}
+	}
+	switch {
+	case named == "" && rc.Region == "":
+		return "", errors.New("region is empty: give the one that the bucket is in, such as eu-west-1")
+	case named != "" && rc.Region != "" && named != rc.Region:
+		return "", errors.New("region is not the one that endpoint names")
+	}
+	return cmp.Or(rc.Region, named), nil
 }
 
 // strictNotFound stops a 404 from something that is not the storage service,
