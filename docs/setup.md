@@ -222,6 +222,17 @@ A move to Vast needs a running session, an `s3` replica with at least 1 GB free 
 | `--disk` | `--to vast` | disk to rent in GB |
 | `--image` | `--to local` | the image the session was made from, if it is not `base_image`; a [fixed one](#a-fixed-image) |
 
+### After a rental
+
+The owner of a rented machine could have copied your R2 key. Replace it once the session is home:
+
+1. In Cloudflare, make a new token as in [getting-access.md](getting-access.md#2-cloudflare-r2), step 5.
+2. Put its two values into `access_key` and `secret_key` in `~/.satchel/config.toml`.
+3. Run `satchel snapshot demo` for each session that is running here. It hands the new key to the session and uses it.
+4. Delete the old token in Cloudflare. If another session is still on a rented machine, wait until it is home: it saves with the old key.
+
+If you don't trust the host, also sign out of the logins the session had, such as Claude Code's. [SECURITY.md](../SECURITY.md) says what else a past host could do.
+
 ## When a move goes wrong
 
 **A move goes on without its terminal.** If you close the window or lose the connection, it continues. It writes a log on the home machine, in `~/.satchel/logs/move-<name>-<time>.log`.
@@ -239,7 +250,7 @@ A move that fails by itself rolls back the same way. If it could not finish the 
 
 If `satchel ls` shows `vast:<id>` as the holder, the session lives on that machine: `satchel move demo --to local` brings it back. If a command refuses because of a leftover container, its message says what to do.
 
-**`satchel up demo --take-over`** is for a rented machine that is gone. satchel asks Vast first, and refuses while the machine still exists and can run. It starts the last snapshot here, and **you lose the work done since that snapshot**. Every file in `secret_files` is missing too, Claude Code's login among them: log in again, or take the contents from the [kept copies](#secret-files) before your next move replaces them.
+**`satchel up demo --take-over`** is for a rented machine that is gone. satchel asks Vast first, and refuses while a machine that it started for the session still exists and can run. A machine that is only offline is cut off for good by this, even if it comes back. It starts the last snapshot here, and **you lose the work done since that snapshot**. Every file in `secret_files` is missing too, Claude Code's login among them: log in again, or take the contents from the [kept copies](#secret-files) before your next move replaces them.
 
 **If the rented machine runs but satchel can't reach the session on it**, first try again in a while. If it stays that way, end the machine yourself, or it goes on billing:
 
@@ -251,6 +262,18 @@ satchel up demo --take-over      # starts the last snapshot here
 `satchel ls` shows the ID as `vast:<id>`. `destroy` refuses while a move of the session is running.
 
 **If satchel keeps saying that a machine may be billing** although you ended it in Vast's console, it can't check that, because the Vast key is missing or refused. The message names the note to delete.
+
+**If `satchel ls` warns of a device that satchel didn't start**, something in your Tailscale network carries satchel's tag without satchel knowing it. Harmless causes are a second satchel installation in the same network, a container you just removed, or a command that was killed. If none of these fits, remove the device in the Tailscale admin console and [replace your storage key](#after-a-rental).
+
+**If a move home says that a machine was not destroyed**, satchel couldn't confirm that the machine belongs to this session. It may go on billing. Look at it in the Vast console and end it there if it is yours.
+
+**If satchel says that a session's record names a machine it didn't start**, or refuses to destroy a machine because it was rented for another session, don't work around it. A past host with your storage key could have changed that record, to make you end the wrong machine. Compare the numbers with the Vast console, end there what you no longer need, and [replace your storage key](#after-a-rental).
+
+**If satchel lists files that the snapshot lacks**, these files hold the secrets of the session's agent, which must not travel. Some machine images write them to files such as `/etc/environment`. Put your own settings in another file.
+
+**If satchel says that a record of a start is damaged**, the message names the file and what to do. It never deletes the file by itself, because a rented machine may depend on it.
+
+**If satchel says that an agent can't prove who it is**, it sends that machine nothing. A session that an older version of satchel started is refused too: remove its container, and `satchel up demo` makes it again from the last snapshot. Work since that snapshot is lost, so save it with the older version first.
 
 ## After a reboot
 
@@ -269,3 +292,9 @@ Your Claude Code login is still there, also after a move home. Only a session th
 ## Back up the first copy
 
 Every session's container can read and write the whole folder `~/.satchel/replica`, not only its own part. A move home also brings the files and the job from the rented machine. A hostile rented host could therefore delete both copies of your data after that: the one in R2, whose key it had, and the one at home. If your work matters, back up `~/.satchel/replica` regularly to a place that containers can't reach, such as another computer or a disk you unplug.
+
+## Keep satchel's own folder
+
+`~/.satchel/agents` holds a secret for each session's current container or machine. With it, satchel tells the machine it started from any other. **If you lose that folder while a session is on a rented machine, satchel can't reach the session any more.** Then only `satchel destroy <id> --force` and `satchel up demo --take-over` are left, and the work since the last snapshot is lost. Sessions running at home aren't affected.
+
+Include all of `~/.satchel` in your backup, and keep that backup as private as the folder: it holds all your keys.
