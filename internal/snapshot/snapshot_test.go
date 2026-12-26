@@ -1240,10 +1240,10 @@ func TestCaptureStoresAShrunkFileAsRead(t *testing.T) {
 	st, r := newStore(t)
 	root := newRoot(t)
 	base := scan(t, root)
-	// Longer than two chunks can be, so that the first is stored long before the
-	// end is read.
-	whole := random(t, 20<<20)
-	const left = 10 << 20
+	// Chunks are stored beside the reading, so on a busy machine the file is read
+	// on for a while before it is cut. The cut is far behind that.
+	whole := random(t, 72<<20)
+	const left = 64 << 20
 	put(t, root, "log", whole)
 	var once sync.Once
 	r.onExists = func() {
