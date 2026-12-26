@@ -1035,7 +1035,7 @@ func TestRestoreRefusedWhileAJobRuns(t *testing.T) {
 }
 
 func TestErrorKindsSurviveTheAPI(t *testing.T) {
-	for _, target := range []error{store.ErrStorageLimit, job.ErrStopTimeout, job.ErrNotSaved, snapshot.ErrNoSnapshot, envdiff.ErrBusy, job.ErrRunning, job.ErrNoJob, ErrBusy, ErrNotConfigured} {
+	for _, target := range []error{store.ErrStorageLimit, store.ErrNoSpace, job.ErrStopTimeout, job.ErrNotSaved, snapshot.ErrNoSnapshot, envdiff.ErrBusy, job.ErrRunning, job.ErrNoJob, ErrBusy, ErrNotConfigured} {
 		data, err := json.Marshal((&Server{}).failure(errors.Join(errors.New("while testing"), target)))
 		require.NoError(t, err)
 		var f Failure

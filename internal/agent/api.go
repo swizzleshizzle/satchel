@@ -248,6 +248,7 @@ var kinds = []struct {
 	err  error
 }{
 	{"storage_limit", store.ErrStorageLimit},
+	{"no_space", store.ErrNoSpace},
 	{"stop_timeout", job.ErrStopTimeout},
 	{"not_saved", job.ErrNotSaved},
 	{"no_snapshot", snapshot.ErrNoSnapshot},
