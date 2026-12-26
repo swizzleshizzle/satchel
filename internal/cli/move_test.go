@@ -211,3 +211,16 @@ func TestDestroyTakesTheLockOfTheSessionOnRecord(t *testing.T) {
 		"left alone")
 	assert.Empty(t, p.destroyed)
 }
+
+func TestDestroyEndsAMachineOnRecordWhateverItsLabel(t *testing.T) {
+	r := newRig(t)
+	r.lease("vast:2")
+	r.h.starts = starts.New(filepath.Join(r.h.dir, startsFolder)) // where destroy looks
+	r.started("satchel-demo-22222222", "vast:2")
+	p := &rentals{all: []vast.Instance{{ID: 2}}}
+	r.h.rentals = p
+	require.ErrorContains(t, r.destroy(2, false), "`satchel destroy 2 --force`")
+	assert.Empty(t, p.destroyed)
+	require.NoError(t, r.destroy(2, true))
+	assert.Equal(t, []int64{2}, p.destroyed)
+}

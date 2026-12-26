@@ -113,7 +113,8 @@ func forceOut(id, name string) string {
 }
 
 // DestroyStray ends a rented machine of satchel's that no session holds, or with
-// force also one that does. Not even that ends one that was rented for a session
+// force also one that does. It is satchel's if home noted its start or its label
+// says so, as a label can be changed in Vast. Not even that ends one that was rented for a session
 // if the lease of another names it: the other's host may have written that, to
 // have it ended.
 func (m *Mover) DestroyStray(ctx context.Context, id int64, held map[int64][]string, force bool) error {
@@ -123,13 +124,24 @@ func (m *Mover) DestroyStray(ctx context.Context, id int64, held map[int64][]str
 		return m.clean(err)
 	}
 	i := slices.IndexFunc(all, func(in vast.Instance) bool { return in.ID == id })
-	switch {
-	case i < 0:
+	if i < 0 {
 		return fmt.Errorf("there is no instance %d", id)
-	case !strings.HasPrefix(all[i].Label, labelPrefix):
-		return fmt.Errorf("instance %d was not rented by satchel: its label is %q", id, all[i].Label)
 	}
+	var owners []string // more than one only if the label and home's record differ
 	if owner, ok := LabelSession(all[i].Label); ok {
+		owners = append(owners, owner)
+	}
+	recorded, unread := m.Starts.All()
+	for name, of := range recorded {
+		if slices.ContainsFunc(of, starts.Rented(id, all[i].Label)) {
+			owners = append(owners, name)
+		}
+	}
+	if len(owners) == 0 && !strings.HasPrefix(all[i].Label, labelPrefix) {
+		return errors.Join(fmt.Errorf("instance %d was not rented by satchel: its label is %q, and there is no record of "+
+			"starting it. If it is to go, end it in the Vast console", id, all[i].Label), unread)
+	}
+	for _, owner := range owners {
 		for _, name := range names {
 			if name != owner {
 				return fmt.Errorf("instance %d was rented for session %q, but the lease of session %q names it, which only a "+

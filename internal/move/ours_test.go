@@ -155,3 +155,41 @@ func TestTheMachineThatTheLeaseNamesOutlivesTheNote(t *testing.T) {
 	w.hasNot("destroy 7")
 	assert.NoFileExists(t, note(w))
 }
+
+// Home's own record of the start counts as much as a label, which can be changed
+// in Vast.
+func TestDestroyEndsAMachineThatHomeStarted(t *testing.T) {
+	ctx := context.Background()
+	for _, label := range []string{"", "my own server", "satchel-changed"} {
+		t.Run(label, func(t *testing.T) {
+			w := newWorld(t).rented()
+			w.labels[rentedID] = label
+			held := map[int64][]string{rentedID: {"demo"}}
+			require.ErrorContains(t, w.m.DestroyStray(ctx, rentedID, held, false), "runs on instance 7")
+			// Whatever lease names it, it is demo's.
+			for _, held := range [][]string{{"other"}, {"demo", "other"}} {
+				err := w.m.DestroyStray(ctx, rentedID, map[int64][]string{rentedID: held}, true)
+				require.ErrorContains(t, err, `was rented for session "demo", but the lease of session "other" names it`)
+			}
+			w.hasNot("destroy 7")
+			require.NoError(t, w.m.DestroyStray(ctx, rentedID, held, true))
+			w.has("destroy 7")
+		})
+	}
+
+	// If the label names another session, it may be that one's after all.
+	w := newWorld(t).rented()
+	w.labels[rentedID] = "satchel-other-0badcafe"
+	for _, name := range []string{"demo", "other"} {
+		require.ErrorContains(t, w.m.DestroyStray(ctx, rentedID, map[int64][]string{rentedID: {name}}, true), "Nothing was destroyed")
+	}
+	w.hasNot("destroy 7")
+
+	w = newWorld(t).rented()
+	w.labels[rentedID] = ""
+	require.NoError(t, w.m.Starts.Remove("demo", "satchel-demo-0badcafe"))
+	err := w.m.DestroyStray(ctx, rentedID, map[int64][]string{rentedID: {"demo"}}, true)
+	require.ErrorContains(t, err, "not rented by satchel")
+	assert.ErrorContains(t, err, "Vast console")
+	w.hasNot("destroy 7")
+}
