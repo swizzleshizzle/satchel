@@ -24,6 +24,7 @@ import (
 	"satchel/internal/runtime"
 	"satchel/internal/session"
 	"satchel/internal/starts"
+	"satchel/internal/store"
 )
 
 const (
@@ -92,7 +93,8 @@ type world struct {
 
 	ran        bool // whether the job ran before the move
 	room       int64
-	size       int64 // of the newest snapshot
+	disks      []store.Disk // of the replicas here
+	size       int64        // of the newest snapshot
 	offers     []vast.Offer
 	status     string // of the rented instance
 	images     map[string]string
@@ -638,7 +640,8 @@ type data struct{ w *world }
 func (data) Keys(name string) (crypt.Domain, error) {
 	return crypt.SessionDomain(crypt.Key{1}, name), session.ValidName(name)
 }
-func (d data) Room(ctx context.Context) (int64, error) { return d.w.room, d.w.event(ctx, "room") }
+func (d data) Room(ctx context.Context) (int64, error)     { return d.w.room, d.w.event(ctx, "room") }
+func (d data) Disks(context.Context) ([]store.Disk, error) { return d.w.disks, nil }
 func (d data) Latest(context.Context, string) (Saved, error) {
 	return Saved{Image: image, Size: d.w.size}, nil
 }

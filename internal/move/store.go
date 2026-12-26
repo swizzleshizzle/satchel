@@ -38,6 +38,9 @@ func (s Stored) Keys(name string) (crypt.Domain, error) { return s.Domain(name) 
 // Room implements Data.
 func (s Stored) Room(ctx context.Context) (int64, error) { return s.Store.Room(ctx) }
 
+// Disks implements Data.
+func (s Stored) Disks(ctx context.Context) ([]store.Disk, error) { return s.Store.Disks(ctx) }
+
 // Get implements Leases.
 func (s Stored) Get(ctx context.Context, name string) (session.Lease, error) {
 	d, err := s.Domain(name)

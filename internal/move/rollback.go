@@ -79,7 +79,7 @@ func (v *toVast) restoreLease(ctx context.Context) error {
 		return nil
 	}
 	m := v.m
-	if err := m.putBack(ctx, &patience{}, v.name, "local", v.holder()); err != nil {
+	if err := m.putBack(ctx, &patience{}, leaseRefused, v.name, "local", v.holder()); err != nil {
 		return fmt.Errorf("the session is on this machine, but its lease could not be written back and reads %s, "+
 			"where the rented machine would be %s: once the storage works again, the next `satchel run`, `stop` or "+
 			"`snapshot` writes it, as does `satchel up %s --take-over`: %w",

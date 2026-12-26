@@ -21,6 +21,7 @@ import (
 	"satchel/internal/runtime"
 	"satchel/internal/session"
 	"satchel/internal/starts"
+	"satchel/internal/store"
 )
 
 const (
@@ -90,6 +91,8 @@ type Data interface {
 	Keys(name string) (crypt.Domain, error)
 	// Room is the least space left on a capped replica.
 	Room(ctx context.Context) (int64, error)
+	// Disks are those of the replicas on this machine, as this user finds them.
+	Disks(ctx context.Context) ([]store.Disk, error)
 	Latest(ctx context.Context, name string) (Saved, error)
 	// WarnStorage warns of replicas that are nearly full.
 	WarnStorage(ctx context.Context)
@@ -240,9 +243,9 @@ func (m *Mover) setLease(ctx context.Context, name, from, to string) error {
 
 // putBack writes the old lease again after a write of the new one failed, which
 // may have reached some replicas. It has succeeded only if a write has: what a
-// read says may change with the replica that answers.
-func (m *Mover) putBack(ctx context.Context, p *patience, name, from, to string) error {
-	return m.persist(ctx, p, "put the lease back", leaseRefused, func(ctx context.Context) error {
+// read says may change with the replica that answers. refused is as for persist.
+func (m *Mover) putBack(ctx context.Context, p *patience, refused func(error) bool, name, from, to string) error {
+	return m.persist(ctx, p, "put the lease back", refused, func(ctx context.Context) error {
 		l, err := m.Leases.Get(ctx, name)
 		if err != nil {
 			return err

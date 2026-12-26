@@ -3,6 +3,7 @@ package move
 import (
 	"context"
 	"errors"
+	"syscall"
 	"time"
 
 	"satchel/internal/agent"
@@ -12,6 +13,7 @@ import (
 	"satchel/internal/provider/vast"
 	"satchel/internal/session"
 	"satchel/internal/starts"
+	"satchel/internal/store"
 )
 
 // What undoes a move, or finishes one whose lease has moved, is tried for as long
@@ -62,6 +64,15 @@ func (m *Mover) persist(ctx context.Context, p *patience, what string, refused f
 func meshRefused(err error) bool  { return errors.Is(err, mesh.ErrRefused) }
 func vastRefused(err error) bool  { return errors.Is(err, vast.ErrAuth) }
 func leaseRefused(err error) bool { return errors.Is(err, session.ErrLeased) }
+
+// noRoom reports that a disk here is full, whether satchel saw it coming or not.
+func noRoom(err error) bool {
+	return errors.Is(err, store.ErrNoSpace) || errors.Is(err, syscall.ENOSPC)
+}
+
+// leaseRefusedOrNoRoom is for as long as the container here holds the room that
+// the lease needs.
+func leaseRefusedOrNoRoom(err error) bool { return leaseRefused(err) || noRoom(err) }
 
 // agentRefused reports that an agent has said no, and will say it again. Busy is
 // not that, nor is its not knowing who asks.

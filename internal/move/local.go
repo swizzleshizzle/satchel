@@ -32,6 +32,9 @@ type toLocal struct {
 	// that the move was finished instead; stranded that it reads otherwise.
 	stuck    error
 	stranded bool
+	// owed is that the lease is still to be put back, once the container here is
+	// gone and the room that it holds is free.
+	owed bool
 }
 
 // ToLocal moves the session from its rented machine to this one. Until the lease
@@ -197,6 +200,10 @@ func (l *toLocal) setUp(ctx context.Context) error {
 	if err := m.pushSecrets(ctx, a, l.secrets); err != nil {
 		return err
 	}
+	l.step = "make sure of room for the lease here"
+	if err := l.checkLeaseRoom(ctx); err != nil {
+		return err
+	}
 	l.step = "move the lease"
 	if err := ctx.Err(); err != nil {
 		return err
@@ -204,11 +211,33 @@ func (l *toLocal) setUp(ctx context.Context) error {
 	return l.moveLease(ctx)
 }
 
+// leaseRoom is what has to be free on the disk of each replica here before the
+// lease is touched. It is far more than a lease takes, as others write too.
+const leaseRoom = 16 << 20
+
+// checkLeaseRoom refuses to touch the lease if a disk here is as good as full. The
+// restore can have done that: it writes as root, which may use the last of a disk
+// that this user cannot.
+func (l *toLocal) checkLeaseRoom(ctx context.Context) error {
+	disks, err := l.m.Data.Disks(ctx)
+	if err != nil {
+		return err
+	}
+	for _, d := range disks {
+		if d.Free < leaseRoom {
+			return fmt.Errorf("%w for the lease in replica %q: %d bytes are free on its disk, and %d are needed",
+				store.ErrNoSpace, d.Replicas[0], d.Free, leaseRoom)
+		}
+	}
+	return nil
+}
+
 // moveLease writes that the session is here. A write that fails and cannot be
 // taken back must not leave a lease that says local beside a session that lives
 // on the host: `up` would start a second copy and `destroy` end the only good
 // one. So if it reads local the move is finished, and if not the job is left
-// stopped, with both copies alike.
+// stopped, with both copies alike. If it is only room that is missing, rollBack
+// tries again without the container here.
 func (l *toLocal) moveLease(ctx context.Context) error {
 	m := l.m
 	err := m.setLease(ctx, l.name, l.holder, "local")
@@ -216,7 +245,7 @@ func (l *toLocal) moveLease(ctx context.Context) error {
 		return err
 	}
 	ctx = context.WithoutCancel(ctx)
-	back := m.putBack(ctx, &patience{}, l.name, l.holder, "local")
+	back := m.putBack(ctx, &patience{}, leaseRefusedOrNoRoom, l.name, l.holder, "local")
 	if back == nil {
 		return err
 	}
@@ -227,13 +256,35 @@ func (l *toLocal) moveLease(ctx context.Context) error {
 			l.holder, l.holder, l.name, errors.Join(err, back))
 		return nil
 	}
+	if noRoom(back) {
+		l.owed = true
+		return errors.Join(err, back)
+	}
+	return errors.Join(err, l.strand(reads, back))
+}
+
+// settle puts the lease back that moveLease could not for lack of room.
+func (l *toLocal) settle(ctx context.Context, p *patience) error {
+	m, refused := l.m, leaseRefused
+	// If the container could not be removed, waiting frees nothing.
+	if state, err := m.Runtime.State(ctx, containerName(l.name)); err != nil || state != (runtime.State{}) {
+		refused = leaseRefusedOrNoRoom
+	}
+	if back := m.putBack(ctx, p, refused, l.name, l.holder, "local"); back != nil {
+		return l.strand(m.reads(ctx, l.name), back)
+	}
+	return nil
+}
+
+// strand gives up on the lease, which reads as given.
+func (l *toLocal) strand(reads string, back error) error {
 	l.stranded = true
-	return errors.Join(err, fmt.Errorf("the lease could not be written back and reads %s; replicas may disagree. "+
+	return fmt.Errorf("the lease could not be written back and reads %s; replicas may disagree. "+
 		"The session stays on %s with its job stopped, so that neither copy runs ahead of the other. Once the storage "+
 		"works, run `satchel move %s --to local` again, which writes the lease to every replica. If that says the "+
 		"lease is local already, `satchel up %s --take-over` starts the session here from the snapshot just saved, and `satchel "+
 		"destroy %d` ends the rented machine: %w",
-		reads, l.holder, l.name, l.name, l.instance, back))
+		reads, l.holder, l.name, l.name, l.instance, back)
 }
 
 // rollBack leaves the session on the rented machine. The container made here
@@ -247,6 +298,11 @@ func (l *toLocal) rollBack(ctx context.Context, cause error) error {
 		m.say("Interrupted. Rolling back...")
 	} else {
 		m.say("The move failed (%s): %v\nRolling back...", l.step, cause)
+	}
+	if l.owed {
+		if err := l.settle(ctx, p); err != nil {
+			cause = errors.Join(cause, err)
+		}
 	}
 	var failed []error
 	if l.wasRunning && !l.stranded {
@@ -267,6 +323,10 @@ func (l *toLocal) rollBack(ctx context.Context, cause error) error {
 		err = fmt.Errorf("%w\nThe work is safe on the rented machine, but could not be saved because a replica is "+
 			"at its LimitGB. Raise limit_gb for that replica in the config (storage beyond your provider's free "+
 			"allowance may cost money), then move again", err)
+	}
+	// The rented machine has no replica on its own disk, so it is one here.
+	if noRoom(cause) {
+		err = fmt.Errorf("%w\nFree some space on this machine, then move again", err)
 	}
 	m.say("The session is still on instance %d, which is still billing.", l.instance)
 	if undone := errors.Join(failed...); undone != nil {
