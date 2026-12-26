@@ -379,7 +379,7 @@ func TestProofUnderTheAddressesOfATailnet(t *testing.T) {
 		h := newHarness(t)
 		require.NoError(t, h.s.load())
 		srv := httptest.NewUnstartedServer(h.s.handler(allowAll))
-		srv.Config.ConnContext = arrivedAt
+		srv.Config.ConnContext = arrivedAt(&fakeNode{})
 		srv.Listener = localAt{srv.Listener, net.TCPAddrFromAddrPort(netip.MustParseAddrPort(arrived))}
 		srv.Start()
 		t.Cleanup(srv.Close)

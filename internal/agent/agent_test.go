@@ -30,6 +30,7 @@ import (
 	"satchel/internal/envdiff"
 	"satchel/internal/job"
 	"satchel/internal/mesh"
+	"satchel/internal/network"
 	"satchel/internal/proof"
 	"satchel/internal/snapshot"
 	"satchel/internal/store"
@@ -45,8 +46,8 @@ const (
 )
 
 var (
-	cliPeer  = mesh.Peer{Tags: []string{"tag:satchel-cli"}}
-	userPeer = mesh.Peer{Login: "you@example.com"}
+	cliPeer  = network.Peer{Home: true}
+	userPeer = network.Peer{Login: "you@example.com"}
 )
 
 // testProof is the secret of every agent in these tests, and testPeer the address
@@ -64,26 +65,26 @@ func (k knows) Secrets() (map[string]proof.Secret, error) {
 func (knows) Proven(string, string) error { return nil }
 
 // network has one peer, whatever name is asked for.
-type network struct {
+type fakeNetwork struct {
 	asked func(hostname string)
 	dial  func(ctx context.Context) (net.Conn, error)
 }
 
-func (n network) LookupSession(_ context.Context, hostname string) ([]string, error) {
+func (n fakeNetwork) LookupSession(_ context.Context, hostname string) ([]string, error) {
 	if n.asked != nil {
 		n.asked(hostname)
 	}
 	return []string{testPeer}, nil
 }
 
-func (n network) DialSession(ctx context.Context, _, _ string) (net.Conn, string, error) {
+func (n fakeNetwork) DialSession(ctx context.Context, _, _ string) (net.Conn, string, error) {
 	conn, err := n.dial(ctx)
 	return conn, "device", err
 }
 
 // at is a network whose peer is srv.
-func at(srv *httptest.Server) network {
-	return network{dial: func(ctx context.Context) (net.Conn, error) {
+func at(srv *httptest.Server) fakeNetwork {
+	return fakeNetwork{dial: func(ctx context.Context) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
 	}}
 }
@@ -92,7 +93,7 @@ func at(srv *httptest.Server) network {
 func startAPI(t *testing.T, h http.Handler) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewUnstartedServer(h)
-	srv.Config.ConnContext = arrivedAt
+	srv.Config.ConnContext = arrivedAt(&fakeNode{})
 	srv.Start()
 	t.Cleanup(srv.Close)
 	return srv
@@ -116,7 +117,7 @@ type fakeNode struct {
 
 	mu       sync.Mutex
 	control  net.Addr
-	peers    map[string]mesh.Peer // by remote address; "" is everyone else
+	peers    map[string]network.Peer // by remote address; "" is everyone else
 	whoErr   error
 	renames  []string
 	closed   bool
@@ -137,20 +138,23 @@ func (n *fakeNode) Listen(string, string) (net.Listener, error) {
 	return ln, err
 }
 
-func (n *fakeNode) WhoIs(ctx context.Context, remote string) (mesh.Peer, error) {
+func (n *fakeNode) Identify(ctx context.Context, remote string) (network.Peer, error) {
 	if _, ok := ctx.Deadline(); !ok {
-		return mesh.Peer{}, errors.New("WhoIs without a deadline")
+		return network.Peer{}, errors.New("Identify without a deadline")
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.whoErr != nil {
-		return mesh.Peer{}, n.whoErr
+		return network.Peer{}, n.whoErr
 	}
 	if p, ok := n.peers[remote]; ok {
 		return p, nil
 	}
 	return n.peers[""], nil
 }
+
+// ProofPeer is as on a tailnet.
+func (n *fakeNode) ProofPeer(conn net.Conn) (string, bool) { return mesh.LocalPeer(conn) }
 
 func (n *fakeNode) Rename(_ context.Context, hostname string) error {
 	n.mu.Lock()
@@ -189,7 +193,7 @@ func (n *fakeNode) Forward(ctx context.Context, port int, allow func(string) boo
 	return nil
 }
 
-func (n *fakeNode) SOCKS(ctx context.Context) error {
+func (n *fakeNode) SOCKS(ctx context.Context, _ string) error {
 	n.mu.Lock()
 	n.socks++
 	n.mu.Unlock()
@@ -200,10 +204,10 @@ func (n *fakeNode) SOCKS(ctx context.Context) error {
 	return nil
 }
 
-func (n *fakeNode) setPeer(p mesh.Peer, err error) {
+func (n *fakeNode) setPeer(p network.Peer, err error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.peers, n.whoErr = map[string]mesh.Peer{"": p}, err
+	n.peers, n.whoErr = map[string]network.Peer{"": p}, err
 }
 
 // services reports what is being served: SOCKS, SSH and the forwarded ports.
@@ -249,7 +253,7 @@ func newHarness(t *testing.T) *harness {
 
 	h := &harness{t: t, root: filepath.Join(tmp, "root")}
 	require.NoError(t, os.MkdirAll(h.root, 0o755))
-	s := New(Options{Session: "demo", Hostname: "satchel-demo", AuthKey: "tskey-first", Proof: testProof})
+	s := New(Options{Session: "demo", Hostname: "satchel-demo", AuthKey: "tskey-first", Proof: testProof}, nil)
 	s.Root = h.root
 	s.ShmDir = filepath.Join(tmp, "shm")
 	s.basePath = filepath.Join(tmp, "lib", "base.json")
@@ -281,7 +285,7 @@ func (h *harness) join(_ context.Context, hostname, key, stateDir string) (Node,
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.leftIn = append(h.leftIn, names)
-	n := &fakeNode{hostname: hostname, key: key, peers: map[string]mesh.Peer{"": cliPeer}, forwards: map[int]func(string) bool{}}
+	n := &fakeNode{hostname: hostname, key: key, peers: map[string]network.Peer{"": cliPeer}, forwards: map[int]func(string) bool{}}
 	h.nodes = append(h.nodes, n)
 	if len(h.fail) > 0 {
 		err, h.fail = h.fail[0], h.fail[1:]
@@ -358,7 +362,7 @@ func (h *harness) dial(ctx context.Context) (net.Conn, error) {
 }
 
 func (h *harness) client() *Client {
-	return newTestClient(network{dial: h.dial, asked: func(hostname string) {
+	return newTestClient(fakeNetwork{dial: h.dial, asked: func(hostname string) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.dialled = append(h.dialled, hostname)
@@ -794,7 +798,7 @@ func answers(t *testing.T, fail int, reply func(w http.ResponseWriter, r *http.R
 	dials := 0
 	srv := startAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == provePath {
-			New(Options{Proof: testProof}).handleProve(w, r)
+			New(Options{Proof: testProof}, nil).handleProve(w, r)
 			return
 		}
 		mu.Lock()
@@ -807,7 +811,7 @@ func answers(t *testing.T, fail int, reply func(w http.ResponseWriter, r *http.R
 		}
 		reply(w, r)
 	}))
-	return newTestClient(network{dial: func(ctx context.Context) (net.Conn, error) {
+	return newTestClient(fakeNetwork{dial: func(ctx context.Context) (net.Conn, error) {
 		mu.Lock()
 		dials++
 		first := dials == 1
@@ -882,7 +886,7 @@ func TestUserAccessClosedBeforeConfigure(t *testing.T) {
 	h.run()
 	n, c := h.node(), h.client()
 	n.mu.Lock()
-	n.peers = map[string]mesh.Peer{"": cliPeer, "user": userPeer, "tagged": {Tags: []string{"tag:satchel"}},
+	n.peers = map[string]network.Peer{"": cliPeer, "user": userPeer, "tagged": {},
 		"stranger": {Login: "someone-else@example.com"}}
 	n.mu.Unlock()
 
@@ -1315,7 +1319,7 @@ func TestStatusNamesTheHolderAcrossARestart(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "vast:7", st.Holder)
 
-	again := New(Options{Session: "demo", Hostname: "satchel-demo"})
+	again := New(Options{Session: "demo", Hostname: "satchel-demo"}, nil)
 	again.statePath = h.s.statePath
 	require.NoError(t, again.loadSession())
 	assert.Equal(t, "vast:7", again.status().Holder)

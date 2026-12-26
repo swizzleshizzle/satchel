@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -14,9 +13,7 @@ import (
 
 	"satchel/internal/compute"
 	"satchel/internal/config"
-	"satchel/internal/mesh"
 	"satchel/internal/move"
-	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
 	"satchel/internal/starts"
@@ -38,13 +35,14 @@ func newDestroyCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				if e.config.Vast.APIKey == "" {
-					return errors.New("there is no api_key under [vast] in the config")
+				rentals := rentalsFor(e.config)
+				if rentals == nil {
+					return errNoRentals
 				}
 				return runDestroy(cmd.Context(), cmd.OutOrStdout(), e.config, config.Dir(),
-					move.Stored{Store: e.store, Domain: e.domain}, vast.New(e.config.Vast, nil),
+					move.Stored{Store: e.store, Domain: e.domain}, rentals,
 					runtime.NewDocker(runtime.Exec(e.config.DockerBin, e.config.DockerHost)),
-					mesh.NewAPI(cmd.Context(), e.config.Tailscale), id, force)
+					networkFor(cmd.Context(), e.config, nil), id, force)
 			}()
 			if err != nil {
 				return fmt.Errorf("destroy: %w", err)

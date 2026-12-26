@@ -53,9 +53,10 @@ type AgentAPI interface {
 	Promote(ctx context.Context, hostname string) error
 }
 
-// Mesh is what a move does with the tailnet; *mesh.API is one.
+// Mesh is what a move does with the network of the sessions.
 type Mesh interface {
-	MintKey(ctx context.Context, tags []string, ttl time.Duration) (string, error)
+	// SessionKey returns a key that one agent can join with.
+	SessionKey(ctx context.Context, ttl time.Duration) (string, error)
 	DeleteDeviceByHostname(ctx context.Context, hostname string) error
 	// DeleteDevice removes the device with this ID, if there still is one.
 	DeleteDevice(ctx context.Context, id string) error

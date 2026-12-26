@@ -9,7 +9,7 @@ import (
 	"unicode"
 
 	"satchel/internal/compute"
-	"satchel/internal/mesh"
+	"satchel/internal/network"
 	"satchel/internal/session"
 	"satchel/internal/starts"
 )
@@ -21,7 +21,7 @@ const maxDeviceName = 260
 // that satchel started has proved itself, as a rented host can leave one behind.
 // It is beside what the command is for, so it takes a few seconds at most and a
 // failure is only said. rentals may be nil.
-func (h home) warnUnknown(ctx context.Context, w io.Writer, list func(ctx context.Context) ([]mesh.SessionDevice, error),
+func (h home) warnUnknown(ctx context.Context, w io.Writer, list func(ctx context.Context) ([]network.Device, error),
 	rentals compute.Provider) {
 	ctx, cancel := context.WithTimeout(ctx, straysWait)
 	defer cancel()
@@ -41,12 +41,12 @@ func (h home) warnUnknown(ctx context.Context, w io.Writer, list func(ctx contex
 
 // unknownDevices may return devices beside an error: it is then not known which of
 // them are those of the sessions whose records it is about.
-func (h home) unknownDevices(ctx context.Context, list func(ctx context.Context) ([]mesh.SessionDevice, error),
-	rentals compute.Provider) ([]mesh.SessionDevice, error) {
+func (h home) unknownDevices(ctx context.Context, list func(ctx context.Context) ([]network.Device, error),
+	rentals compute.Provider) ([]network.Device, error) {
 	all, err := list(ctx)
 	// Before the starts are read: a command that is over by now has noted the
 	// device there. One that still runs may be waiting for it.
-	all = slices.DeleteFunc(all, func(d mesh.SessionDevice) bool {
+	all = slices.DeleteFunc(all, func(d network.Device) bool {
 		name := strings.TrimSuffix(strings.TrimPrefix(d.Hostname, containerName("")), "-incoming")
 		return session.ValidName(name) == nil && h.locked(name)
 	})
@@ -79,15 +79,15 @@ func (h home) unknownDevices(ctx context.Context, list func(ctx context.Context)
 			}
 		}
 	}
-	all = slices.DeleteFunc(all, func(d mesh.SessionDevice) bool { return known[d.ID] })
+	all = slices.DeleteFunc(all, func(d network.Device) bool { return known[d.ID] })
 	if len(all) == 0 {
 		return nil, unread
 	}
 	// A command that ended meanwhile may have deleted its device and then what was
 	// noted of it. If this fails, a device too many is better than none.
 	if now, err := list(ctx); err == nil {
-		all = slices.DeleteFunc(all, func(d mesh.SessionDevice) bool {
-			return !slices.ContainsFunc(now, func(still mesh.SessionDevice) bool { return still.ID == d.ID })
+		all = slices.DeleteFunc(all, func(d network.Device) bool {
+			return !slices.ContainsFunc(now, func(still network.Device) bool { return still.ID == d.ID })
 		})
 	}
 	return all, unread

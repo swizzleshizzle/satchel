@@ -9,6 +9,8 @@ import (
 	"slices"
 
 	"tailscale.com/net/tsaddr"
+
+	"satchel/internal/network"
 )
 
 // How the CLI reaches the agent of a session. A name proves nothing: the network
@@ -91,7 +93,7 @@ func LocalPeer(conn net.Conn) (string, bool) {
 }
 
 func addrOf(addr net.Addr) (netip.Addr, bool) {
-	text, ok := addrText(addr)
+	text, ok := network.AddrText(addr)
 	if !ok {
 		return netip.Addr{}, false
 	}

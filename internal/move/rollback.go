@@ -366,7 +366,7 @@ func (m *Mover) reconnect(ctx context.Context, p *patience, session string, a Ag
 		if err := m.Starts.Unplug(ctx, session, m.Mesh.DeleteDevice, starts.Here); err != nil {
 			return err
 		}
-		key, err := m.Mesh.MintKey(ctx, []string{"tag:satchel"}, agentKeyLifetime)
+		key, err := m.Mesh.SessionKey(ctx, agentKeyLifetime)
 		if err != nil {
 			return err
 		}

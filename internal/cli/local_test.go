@@ -153,7 +153,7 @@ func newRig(t *testing.T) *rig {
 // rigTailnet is what a move that is not made here would use.
 type rigTailnet struct{ r *rig }
 
-func (n rigTailnet) MintKey(ctx context.Context, _ []string, _ time.Duration) (string, error) {
+func (n rigTailnet) SessionKey(ctx context.Context, _ time.Duration) (string, error) {
 	return n.r.h.mint(ctx)
 }
 func (n rigTailnet) DeleteDeviceByHostname(ctx context.Context, hostname string) error {

@@ -299,7 +299,7 @@ func TestSnapshotWithoutAParentFollowsTheLatest(t *testing.T) {
 }
 
 func TestSessionFile(t *testing.T) {
-	assert.True(t, envdiff.DefaultExcludes().Match(New(Options{}).statePath), "never part of a snapshot")
+	assert.True(t, envdiff.DefaultExcludes().Match(New(Options{}, nil).statePath), "never part of a snapshot")
 
 	h := newHarness(t)
 	c := h.serve(allowAll)

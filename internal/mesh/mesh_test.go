@@ -25,6 +25,7 @@ import (
 	"tailscale.com/tailcfg"
 
 	"satchel/internal/config"
+	"satchel/internal/network"
 )
 
 const wait = 5 * time.Second
@@ -201,7 +202,7 @@ func TestSessionDevicesAreThoseWithTheTag(t *testing.T) {
 	})
 	got, err := a.SessionDevices(t.Context())
 	require.NoError(t, err)
-	assert.Equal(t, []SessionDevice{{ID: "n1", Name: "a.example.ts.net", Hostname: "a"}}, got)
+	assert.Equal(t, []network.Device{{ID: "n1", Name: "a.example.ts.net", Hostname: "a"}}, got)
 }
 
 func TestDeleteDeviceByID(t *testing.T) {
@@ -252,20 +253,20 @@ func TestDeleteDeviceAlreadyGone(t *testing.T) {
 	assert.NoError(t, a.DeleteDeviceByHostname(t.Context(), "h"))
 }
 
-func TestAllowControl(t *testing.T) {
-	assert.True(t, AllowControl(Peer{Tags: []string{"tag:satchel-cli"}}))
-	assert.False(t, AllowControl(Peer{Tags: []string{"tag:satchel"}}))
-	assert.False(t, AllowControl(Peer{Login: "you@example.com"}))
-	assert.False(t, AllowControl(Peer{}))
-}
-
-func TestAllowUser(t *testing.T) {
-	logins := []string{"you@example.com"}
-	assert.True(t, AllowUser(Peer{Login: "You@Example.com"}, logins))
-	assert.False(t, AllowUser(Peer{Login: "friend@example.com"}, logins))
-	assert.False(t, AllowUser(Peer{Login: "you@example.com", Tags: []string{"tag:satchel-cli"}}, logins))
-	assert.False(t, AllowUser(Peer{Login: "you@example.com"}, nil))
-	assert.False(t, AllowUser(Peer{}, []string{""}))
+func TestVouch(t *testing.T) {
+	for name, tc := range map[string]struct {
+		peer Peer
+		want network.Peer
+	}{
+		"home":                    {Peer{Tags: []string{"tag:satchel-cli"}}, network.Peer{Home: true}},
+		"home, with a login":      {Peer{Login: "you@example.com", Tags: []string{"tag:satchel-cli"}}, network.Peer{Home: true}},
+		"a session":               {Peer{Tags: []string{"tag:satchel"}}, network.Peer{}},
+		"a session, with a login": {Peer{Login: "you@example.com", Tags: []string{"tag:satchel"}}, network.Peer{}},
+		"a user's device":         {Peer{Login: "you@example.com"}, network.Peer{Login: "you@example.com"}},
+		"unknown":                 {Peer{}, network.Peer{}},
+	} {
+		assert.Equal(t, tc.want, vouch(tc.peer), name)
+	}
 }
 
 func TestWhoIsFailsClosed(t *testing.T) {
@@ -594,11 +595,11 @@ func (l noAddrListener) Accept() (net.Conn, error) {
 var noAddrs = map[string]net.Addr{"nil": nil, "nil pointer": (*net.TCPAddr)(nil)}
 
 func TestPeerAddr(t *testing.T) {
-	addr, ok := PeerAddr(addrConn{addr: &net.TCPAddr{IP: net.IPv4(100, 64, 0, 1), Port: 5}})
+	addr, ok := network.RemoteAddr(addrConn{addr: &net.TCPAddr{IP: net.IPv4(100, 64, 0, 1), Port: 5}})
 	assert.True(t, ok)
 	assert.Equal(t, "100.64.0.1:5", addr)
 	for name, none := range noAddrs {
-		addr, ok := PeerAddr(addrConn{addr: none})
+		addr, ok := network.RemoteAddr(addrConn{addr: none})
 		assert.False(t, ok, name)
 		assert.Empty(t, addr, name)
 	}
@@ -722,7 +723,7 @@ func TestRefusalsThatAreForGood(t *testing.T) {
 		api := testAPI(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) })
 		err := api.DeleteDeviceByHostname(t.Context(), "satchel-demo")
 		require.Error(t, err)
-		assert.Equal(t, forGood, errors.Is(err, ErrRefused), "%d", code)
+		assert.Equal(t, forGood, errors.Is(err, network.ErrRefused), "%d", code)
 	}
 }
 

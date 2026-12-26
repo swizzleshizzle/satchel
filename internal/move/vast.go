@@ -137,7 +137,7 @@ func (v *toVast) prepare(ctx context.Context, q compute.Need) error {
 
 // HostReplicas is what a rented machine is told of: never a local replica.
 func HostReplicas(all []config.ReplicaConfig) []config.ReplicaConfig {
-	return slices.DeleteFunc(slices.Clone(all), func(r config.ReplicaConfig) bool { return r.Kind != "s3" })
+	return slices.DeleteFunc(slices.Clone(all), func(r config.ReplicaConfig) bool { return !r.Remote() })
 }
 
 func (v *toVast) upToLease(ctx context.Context) error {
@@ -257,7 +257,7 @@ func (v *toVast) rent(ctx context.Context) error {
 	if err := m.Mesh.DeleteDeviceByHostname(ctx, containerName(v.name)+incoming); err != nil {
 		return err
 	}
-	key, err := m.Mesh.MintKey(ctx, []string{"tag:satchel"}, agentKeyLifetime)
+	key, err := m.Mesh.SessionKey(ctx, agentKeyLifetime)
 	if err != nil {
 		return err
 	}

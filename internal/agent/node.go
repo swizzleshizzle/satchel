@@ -21,7 +21,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"satchel/internal/crypt"
-	"satchel/internal/mesh"
+	"satchel/internal/network"
 )
 
 const (
@@ -31,37 +31,25 @@ const (
 	drainTime = 2 * time.Second
 )
 
-// Node is the agent's place in the tailnet, and what it serves there. Each
+// Node is the agent's place in the network, and what it serves there. Each
 // service runs until its context ends.
 type Node interface {
 	Listen(network, addr string) (net.Listener, error)
-	WhoIs(ctx context.Context, remoteAddr string) (mesh.Peer, error)
+	// Identify returns who is at remoteAddr, or the zero Peer and an error.
+	Identify(ctx context.Context, remoteAddr string) (network.Peer, error)
+	// ProofPeer is what the agent's proof is tied to: the name by which the other
+	// end of conn, a connection made to this node, knows it. The other end gets the
+	// same from the LookupSession of its Network.
+	ProofPeer(conn net.Conn) (string, bool)
 	Rename(ctx context.Context, hostname string) error
 	Close() error
 	SSH(ctx context.Context, hostKey gossh.Signer, allow func(remoteAddr string) bool) error
 	Forward(ctx context.Context, port int, allow func(remoteAddr string) bool) error
-	SOCKS(ctx context.Context) error
+	SOCKS(ctx context.Context, addr string) error
 }
 
-type meshNode struct{ *mesh.Node }
-
-func (n meshNode) SSH(ctx context.Context, hostKey gossh.Signer, allow func(string) bool) error {
-	return mesh.SSH(ctx, n.Node, hostKey, allow)
-}
-
-func (n meshNode) Forward(ctx context.Context, port int, allow func(string) bool) error {
-	return mesh.Forward(ctx, n.Node, port, allow)
-}
-
-func (n meshNode) SOCKS(ctx context.Context) error { return mesh.SOCKS(ctx, n.Node, socksAddr) }
-
-func startNode(ctx context.Context, hostname, authKey, stateDir string) (Node, error) {
-	n, err := mesh.Start(ctx, hostname, authKey, stateDir)
-	if err != nil {
-		return nil, err
-	}
-	return meshNode{n}, nil
-}
+// Join takes a node's place in the network.
+type Join func(ctx context.Context, hostname, authKey, stateDir string) (Node, error)
 
 // hostKey is the session's SSH host key, the same on whatever machine it is, so
 // that ssh does not warn of an attack after a move.
@@ -79,10 +67,10 @@ func hostKey(d crypt.Domain) (gossh.Signer, error) {
 }
 
 // whois identifies a peer, never waiting long to be told.
-func whois(n Node, remoteAddr string) (mesh.Peer, error) {
+func whois(n Node, remoteAddr string) (network.Peer, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), whoisTimeout)
 	defer cancel()
-	return n.WhoIs(ctx, remoteAddr)
+	return n.Identify(ctx, remoteAddr)
 }
 
 // allowUser is the access rule of SSH and forwards on n. It reads the logins at
@@ -98,7 +86,7 @@ func (s *Server) allowUser(n Node) func(remoteAddr string) bool {
 			log.Printf("refused: %v", err)
 			return false
 		}
-		return mesh.AllowUser(peer, c.AllowedLogins)
+		return peer.IsUser(c.AllowedLogins)
 	}
 }
 
@@ -110,7 +98,7 @@ func allowControl(n Node) access {
 			log.Printf("not served: %v", err)
 			return false, err
 		}
-		return mesh.AllowControl(peer), nil
+		return peer.Home, nil
 	}
 }
 
@@ -124,7 +112,7 @@ func (l peerListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		if addr, ok := mesh.PeerAddr(conn); ok {
+		if addr, ok := network.RemoteAddr(conn); ok {
 			return peerConn{conn, peerAddr(addr)}, nil
 		}
 		// There is nothing to learn from how closing it goes.
@@ -168,7 +156,7 @@ func (s *Server) startServices(ctx context.Context, n Node) (*services, error) {
 	v.ctx, v.cancel = context.WithCancel(ctx)
 	v.http = &http.Server{
 		Handler:           s.guarded(allowControl(n)),
-		ConnContext:       arrivedAt,
+		ConnContext:       arrivedAt(n),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       time.Minute,
 		IdleTimeout:       2 * time.Minute,
@@ -178,7 +166,7 @@ func (s *Server) startServices(ctx context.Context, n Node) (*services, error) {
 			log.Printf("control API: %v", err)
 		}
 	})
-	v.serve("SOCKS proxy", func() error { return n.SOCKS(v.ctx) })
+	v.serve("SOCKS proxy", func() error { return n.SOCKS(v.ctx, socksAddr) })
 	return v, nil
 }
 

@@ -52,6 +52,9 @@ type ReplicaConfig struct {
 	LimitGB float64 `toml:"limit_gb"`
 }
 
+// Remote reports a replica that machines other than this one can reach.
+func (r ReplicaConfig) Remote() bool { return r.Kind == "s3" }
+
 // Address returns the host, with the port if any, of an s3 replica's endpoint,
 // and whether it is reached over https, which it is unless it says http://.
 func (r ReplicaConfig) Address() (address string, secure bool) {

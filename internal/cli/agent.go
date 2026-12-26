@@ -35,7 +35,7 @@ func newAgentCmd() *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, os.Interrupt)
 			defer stop()
-			return agent.New(o).Run(ctx)
+			return agent.New(o, joinAsAgent).Run(ctx)
 		},
 	}, &cobra.Command{
 		Use:   "rekey",

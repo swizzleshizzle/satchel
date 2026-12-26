@@ -10,29 +10,34 @@ import (
 	"time"
 
 	"satchel/internal/agent"
-	"satchel/internal/mesh"
 	"satchel/internal/proof"
 )
 
 // cliKeyLifetime only has to last until the node has joined.
 const cliKeyLifetime = 5 * time.Minute
 
+// networkNode is a place in the network that agents can be reached from.
+type networkNode interface {
+	agent.Network
+	Close() error
+}
+
 // cliNode is the CLI's own place in the tailnet, for as long as one command
-// runs. Agents take orders from its tag only.
+// runs. Agents take orders only from such a one.
 type cliNode struct {
-	node *mesh.Node
+	node networkNode
 	dir  string // the node's identity, which is not kept
 }
 
 func startCLINode(ctx context.Context,
-	mint func(ctx context.Context, tags []string, ttl time.Duration) (string, error),
-	start func(ctx context.Context, hostname, authKey, stateDir string) (*mesh.Node, error),
+	mint func(ctx context.Context, ttl time.Duration) (string, error),
+	start func(ctx context.Context, hostname, authKey, stateDir string) (networkNode, error),
 ) (*cliNode, error) {
 	var suffix [4]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
 		return nil, fmt.Errorf("name the CLI's node: %w", err)
 	}
-	key, err := mint(ctx, []string{"tag:satchel-cli"}, cliKeyLifetime)
+	key, err := mint(ctx, cliKeyLifetime)
 	if err != nil {
 		return nil, err
 	}

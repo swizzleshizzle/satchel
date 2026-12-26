@@ -18,7 +18,6 @@ import (
 	"satchel/internal/compute"
 	"satchel/internal/config"
 	"satchel/internal/move"
-	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 )
 
@@ -102,8 +101,8 @@ func runMove(ctx context.Context, h home, name string, o moveOptions) (err error
 	if _, err := h.domain(name); err != nil { // checks the name
 		return err
 	}
-	if h.config.Vast.APIKey == "" {
-		return errors.New("there is no api_key under [vast] in the config")
+	if h.rentals == nil {
+		return errNoRentals
 	}
 	unlock, err := h.lock(name)
 	if err != nil {
@@ -133,12 +132,11 @@ func runMove(ctx context.Context, h home, name string, o moveOptions) (err error
 		return err
 	}
 	defer done()
-	provider := vast.New(h.config.Vast, nil)
 	stored := move.Stored{Store: h.store, Domain: h.domain}
-	h.warnStrays(ctx, log, name, stored, provider)
+	h.warnStrays(ctx, log, name, stored, h.rentals)
 
 	m := &move.Mover{
-		Runtime: h.containers, Provider: provider, Mesh: h.tailnet,
+		Runtime: h.containers, Provider: h.rentals, Mesh: h.tailnet,
 		Agents: func(hostname, holder string) move.AgentAPI { return agents(hostname, holder) },
 		Starts: h.starts, Leases: stored, Cfg: h.config, Program: h.program(), HomeCPU: homeCPU, Log: log,
 		Data: moveData{stored, h}, Home: moveHome{h},

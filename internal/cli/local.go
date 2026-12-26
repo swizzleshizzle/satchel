@@ -25,10 +25,8 @@ import (
 	"satchel/internal/config"
 	"satchel/internal/crypt"
 	"satchel/internal/job"
-	"satchel/internal/mesh"
 	"satchel/internal/move"
 	"satchel/internal/proof"
-	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/starts"
 	"satchel/internal/store"
@@ -111,34 +109,29 @@ func loadHome(cmd *cobra.Command) (home, error) {
 		return home{}, fmt.Errorf("find the satchel binary: %w", err)
 	}
 	started := starts.New(filepath.Join(config.Dir(), startsFolder))
-	api := mesh.NewAPI(cmd.Context(), e.config.Tailscale)
-	api.OnRecord = started.HasDevice
-	var rentals compute.Provider
-	if e.config.Vast.APIKey != "" {
-		rentals = vast.New(e.config.Vast, nil)
-	}
+	net := networkFor(cmd.Context(), e.config, started.HasDevice)
 	return home{
-		rentals:    rentals,
+		rentals:    rentalsFor(e.config),
 		config:     e.config,
 		dir:        config.Dir(),
 		backends:   e.replicas,
-		tailnet:    api,
+		tailnet:    net,
 		store:      e.store,
 		domain:     e.domain,
 		containers: runtime.NewDocker(runtime.Exec(e.config.DockerBin, e.config.DockerHost)),
 		bin:        bin,
 		starts:     started,
 		join: func(ctx context.Context) (func(string, proof.Known) sessionAgent, func() error, error) {
-			n, err := startCLINode(ctx, api.MintKey, mesh.Start)
+			n, err := startCLINode(ctx, net.HomeKey, joinAsHome)
 			if err != nil {
 				return nil, nil, err
 			}
 			return func(hostname string, known proof.Known) sessionAgent { return n.Agent(hostname, known) }, n.Close, nil
 		},
 		mint: func(ctx context.Context) (string, error) {
-			return api.MintKey(ctx, []string{"tag:satchel"}, agentKeyLifetime)
+			return net.SessionKey(ctx, agentKeyLifetime)
 		},
-		forget:     api.DeleteDeviceByHostname,
+		forget:     net.DeleteDeviceByHostname,
 		retryEvery: 2 * time.Second,
 		retryFor:   time.Minute,
 		scanFor:    idleWait,

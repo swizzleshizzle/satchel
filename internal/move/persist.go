@@ -9,7 +9,7 @@ import (
 	"satchel/internal/agent"
 	"satchel/internal/compute"
 	"satchel/internal/job"
-	"satchel/internal/mesh"
+	"satchel/internal/network"
 	"satchel/internal/proof"
 	"satchel/internal/session"
 	"satchel/internal/starts"
@@ -61,7 +61,7 @@ func (m *Mover) persist(ctx context.Context, p *patience, what string, refused f
 	}
 }
 
-func meshRefused(err error) bool  { return errors.Is(err, mesh.ErrRefused) }
+func meshRefused(err error) bool  { return errors.Is(err, network.ErrRefused) }
 func vastRefused(err error) bool  { return errors.Is(err, compute.ErrAuth) }
 func leaseRefused(err error) bool { return errors.Is(err, session.ErrLeased) }
 

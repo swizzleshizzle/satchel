@@ -24,6 +24,7 @@ import (
 	"tailscale.com/util/dnsname"
 
 	"satchel/internal/config"
+	"satchel/internal/network"
 )
 
 const (
@@ -34,17 +35,14 @@ const (
 	maxKeyLifetime = 30 * time.Minute
 )
 
-// ErrRefused is matched by errors that trying again will not mend.
-var ErrRefused = errors.New("tailscale refused")
-
 func definite(code int) bool {
 	return code >= 400 && code < 500 && code != http.StatusRequestTimeout && code != http.StatusTooManyRequests
 }
 
-// refusal is an error that matches ErrRefused without saying so again.
+// refusal is an error that matches network.ErrRefused without saying so again.
 type refusal struct{ error }
 
-func (refusal) Is(target error) bool { return target == ErrRefused }
+func (refusal) Is(target error) bool { return target == network.ErrRefused }
 
 // API calls the part of the Tailscale API that satchel needs. Its errors never
 // hold a key, secret or token.
@@ -167,7 +165,7 @@ type statusError struct {
 	message string
 }
 
-func (e *statusError) Is(target error) bool { return target == ErrRefused && definite(e.code) }
+func (e *statusError) Is(target error) bool { return target == network.ErrRefused && definite(e.code) }
 
 func (e *statusError) Error() string {
 	if e.message == "" {
@@ -235,6 +233,16 @@ type createKeyRequest struct {
 	ExpirySeconds int64 `json:"expirySeconds"`
 }
 
+// SessionKey returns a key that one agent of a session can join with.
+func (a *API) SessionKey(ctx context.Context, ttl time.Duration) (string, error) {
+	return a.MintKey(ctx, []string{tagSession}, ttl)
+}
+
+// HomeKey returns a key that satchel on the home machine can join with.
+func (a *API) HomeKey(ctx context.Context, ttl time.Duration) (string, error) {
+	return a.MintKey(ctx, []string{tagCLI}, ttl)
+}
+
 // MintKey creates a single-use auth key for an ephemeral, preauthorized node
 // with the given tags. The key lasts ttl, at most 30 minutes.
 func (a *API) MintKey(ctx context.Context, tags []string, ttl time.Duration) (string, error) {
@@ -277,22 +285,16 @@ func (a *API) devices(ctx context.Context) ([]device, error) {
 	return reply.Devices, nil
 }
 
-// SessionDevice is a device with the session tag. Whoever runs it chose its names.
-type SessionDevice struct {
-	ID             string // what DeleteDevice takes
-	Name, Hostname string
-}
-
 // SessionDevices returns every device with the session tag.
-func (a *API) SessionDevices(ctx context.Context) ([]SessionDevice, error) {
+func (a *API) SessionDevices(ctx context.Context) ([]network.Device, error) {
 	devices, err := a.devices(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var all []SessionDevice
+	var all []network.Device
 	for _, d := range devices {
 		if slices.Contains(d.Tags, tagSession) {
-			all = append(all, SessionDevice{ID: d.NodeID, Name: d.Name, Hostname: d.Hostname})
+			all = append(all, network.Device{ID: d.NodeID, Name: d.Name, Hostname: d.Hostname})
 		}
 	}
 	return all, nil

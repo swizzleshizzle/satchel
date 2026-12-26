@@ -12,7 +12,6 @@ import (
 
 	"satchel/internal/compat"
 	"satchel/internal/job"
-	"satchel/internal/mesh"
 )
 
 // The control API.
@@ -120,17 +119,19 @@ func (s *Server) accept(begin func() error) http.HandlerFunc {
 
 type arrivedKey struct{}
 
-// arrivedAt notes with each connection the address that its other end dialled.
-func arrivedAt(ctx context.Context, conn net.Conn) context.Context {
-	peer, ok := mesh.LocalPeer(conn)
-	if !ok {
-		return ctx
+// arrivedAt notes with each connection to n what the proof is tied to on it.
+func arrivedAt(n Node) func(ctx context.Context, conn net.Conn) context.Context {
+	return func(ctx context.Context, conn net.Conn) context.Context {
+		peer, ok := n.ProofPeer(conn)
+		if !ok {
+			return ctx
+		}
+		return context.WithValue(ctx, arrivedKey{}, peer)
 	}
-	return context.WithValue(ctx, arrivedKey{}, peer)
 }
 
 // handleProve shows home that this is the agent it started. The address the
-// question arrived at is part of the answer, so an impostor cannot use it.
+// question arrived at, or whatever the network has for it, is part of the answer, so an impostor cannot use it.
 func (s *Server) handleProve(w http.ResponseWriter, r *http.Request) {
 	var req proofRequest
 	if !s.decode(w, r, maxBody, &req) {

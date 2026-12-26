@@ -542,7 +542,7 @@ func (p provider) Destroy(ctx context.Context, id string) error {
 
 type tailnet struct{ w *world }
 
-func (n tailnet) MintKey(ctx context.Context, _ []string, _ time.Duration) (string, error) {
+func (n tailnet) SessionKey(ctx context.Context, _ time.Duration) (string, error) {
 	if err := n.w.event(ctx, "mint"); err != nil {
 		return "", err
 	}

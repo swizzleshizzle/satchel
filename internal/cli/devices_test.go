@@ -14,23 +14,23 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"satchel/internal/compute"
-	"satchel/internal/mesh"
+	"satchel/internal/network"
 	"satchel/internal/proof"
 	"satchel/internal/starts"
 )
 
 // tagged lists these devices, by ID and hostname, at every look.
-func tagged(devices ...string) func(context.Context) ([]mesh.SessionDevice, error) {
-	return func(context.Context) (all []mesh.SessionDevice, err error) {
+func tagged(devices ...string) func(context.Context) ([]network.Device, error) {
+	return func(context.Context) (all []network.Device, err error) {
 		for _, d := range devices {
 			id, hostname, _ := strings.Cut(d, " ")
-			all = append(all, mesh.SessionDevice{ID: id, Hostname: hostname, Name: hostname + ".example.ts.net"})
+			all = append(all, network.Device{ID: id, Hostname: hostname, Name: hostname + ".example.ts.net"})
 		}
 		return all, nil
 	}
 }
 
-func (r *rig) unknown(list func(context.Context) ([]mesh.SessionDevice, error), rentals compute.Provider) string {
+func (r *rig) unknown(list func(context.Context) ([]network.Device, error), rentals compute.Provider) string {
 	var out bytes.Buffer
 	r.h.warnUnknown(context.Background(), &out, list, rentals)
 	return out.String()
@@ -79,7 +79,7 @@ func TestTheDeviceOfARunningCommandIsNotWarnedOf(t *testing.T) {
 
 func TestADeviceThatIsGoneByNowIsNotWarnedOf(t *testing.T) {
 	looks := 0
-	out := newRig(t).unknown(func(ctx context.Context) ([]mesh.SessionDevice, error) {
+	out := newRig(t).unknown(func(ctx context.Context) ([]network.Device, error) {
 		if looks++; looks == 1 {
 			return tagged("n1 a", "n2 b")(ctx)
 		}
@@ -90,8 +90,8 @@ func TestADeviceThatIsGoneByNowIsNotWarnedOf(t *testing.T) {
 }
 
 func TestUnknownDeviceNamesCannotSteerTheTerminal(t *testing.T) {
-	out := newRig(t).unknown(func(context.Context) ([]mesh.SessionDevice, error) {
-		return []mesh.SessionDevice{{ID: "n1", Name: "a\x1b[2J\nWARNING: b" + strings.Repeat("c", 5000)}}, nil
+	out := newRig(t).unknown(func(context.Context) ([]network.Device, error) {
+		return []network.Device{{ID: "n1", Name: "a\x1b[2J\nWARNING: b" + strings.Repeat("c", 5000)}}, nil
 	}, nil)
 	assert.NotContains(t, out, "\x1b")
 	assert.Equal(t, 1, strings.Count(out, "\n"))
@@ -100,11 +100,11 @@ func TestUnknownDeviceNamesCannotSteerTheTerminal(t *testing.T) {
 
 func TestTheLookForUnknownDevicesFailsQuietly(t *testing.T) {
 	r := newRig(t)
-	assert.Contains(t, r.unknown(func(context.Context) ([]mesh.SessionDevice, error) {
+	assert.Contains(t, r.unknown(func(context.Context) ([]network.Device, error) {
 		return nil, errors.New("tailscale is down")
 	}, nil), "could not look for tailnet devices that satchel does not know: tailscale is down")
 	var left time.Duration
-	r.unknown(func(ctx context.Context) ([]mesh.SessionDevice, error) {
+	r.unknown(func(ctx context.Context) ([]network.Device, error) {
 		end, ok := ctx.Deadline()
 		require.True(t, ok)
 		left = time.Until(end)

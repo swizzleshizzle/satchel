@@ -6,11 +6,12 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"reflect"
 	"strconv"
 	"sync"
 	"syscall"
 	"time"
+
+	"satchel/internal/network"
 )
 
 // serve handles each connection of ln until ctx is cancelled. It then closes ln
@@ -56,23 +57,6 @@ func temporary(err error) bool {
 	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ECONNABORTED)
 }
 
-// PeerAddr returns the address of the other end of conn, and false if it has
-// none, in which case the connection must be refused. gVisor's connections
-// return nil once reset.
-func PeerAddr(conn net.Conn) (string, bool) { return addrText(conn.RemoteAddr()) }
-
-// addrText is the text of an address that may be missing.
-func addrText(addr net.Addr) (string, bool) {
-	if addr == nil {
-		return "", false
-	}
-	// An interface can be non-nil and still hold a nil pointer.
-	if v := reflect.ValueOf(addr); v.Kind() == reflect.Pointer && v.IsNil() {
-		return "", false
-	}
-	return addr.String(), true
-}
-
 // Forward serves the node's port by connecting to the same port on localhost,
 // for the peers that allow accepts.
 func Forward(ctx context.Context, n *Node, port int, allow func(remoteAddr string) bool) error {
@@ -85,7 +69,7 @@ func Forward(ctx context.Context, n *Node, port int, allow func(remoteAddr strin
 	}
 	backend := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	err = serve(ctx, ln, func(ctx context.Context, conn net.Conn) {
-		if remote, ok := PeerAddr(conn); !ok || !allow(remote) {
+		if remote, ok := network.RemoteAddr(conn); !ok || !allow(remote) {
 			return
 		}
 		// Nothing listening yet is ordinary; the caller just sees the

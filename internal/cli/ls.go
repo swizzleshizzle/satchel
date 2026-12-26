@@ -13,12 +13,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"satchel/internal/backend"
-	"satchel/internal/compute"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
-	"satchel/internal/mesh"
 	"satchel/internal/move"
-	"satchel/internal/provider/vast"
 	"satchel/internal/session"
 	"satchel/internal/snapshot"
 	"satchel/internal/starts"
@@ -38,15 +35,14 @@ func newListCmd() *cobra.Command {
 				err = runList(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), e.store, e.domain, time.Now())
 				warnSharedAccount(cmd.ErrOrStderr(), e.config.Replicas)
 				h := home{dir: config.Dir(), starts: starts.New(filepath.Join(config.Dir(), startsFolder))}
-				var rentals compute.Provider
-				// Without a key nothing can have been rented.
-				if e.config.Vast.APIKey != "" {
-					rentals = vast.New(e.config.Vast, nil)
+				rentals := rentalsFor(e.config)
+				// Without one nothing can have been rented.
+				if rentals != nil {
 					h.warnStrays(cmd.Context(), cmd.ErrOrStderr(), "", move.Stored{Store: e.store, Domain: e.domain}, rentals)
 				}
 				if e.config.Tailscale.OAuthClientID != "" {
 					h.warnUnknown(cmd.Context(), cmd.ErrOrStderr(),
-						mesh.NewAPI(cmd.Context(), e.config.Tailscale).SessionDevices, rentals)
+						networkFor(cmd.Context(), e.config, nil).SessionDevices, rentals)
 				}
 			}
 			if err != nil {
@@ -142,7 +138,7 @@ func warnSharedAccount(w io.Writer, replicas []config.ReplicaConfig) {
 	accounts := map[string]account{}
 	var endpoints []string
 	for _, r := range replicas {
-		if r.Kind != "s3" {
+		if !r.Remote() {
 			continue
 		}
 		at := strings.ToLower(strings.TrimSuffix(r.Endpoint, "/"))

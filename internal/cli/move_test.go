@@ -33,7 +33,7 @@ func TestOneCommandPerSessionAtATime(t *testing.T) {
 		"stop":     func() error { return runStop(context.Background(), r.h, "demo") },
 		"snapshot": func() error { return runSnapshot(context.Background(), r.h, "demo") },
 		"move": func() error {
-			r.h.config.Vast.APIKey = "vast-KEY"
+			r.h.rentals = &rentals{}
 			return runMove(context.Background(), r.h, "demo", moveOptions{to: "vast"})
 		},
 	} {

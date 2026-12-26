@@ -17,6 +17,8 @@ import (
 	"github.com/gliderlabs/ssh"
 	gossh "golang.org/x/crypto/ssh"
 	"golang.org/x/sys/unix"
+
+	"satchel/internal/network"
 )
 
 const (
@@ -61,7 +63,7 @@ func SSH(ctx context.Context, n *Node, hostKey gossh.Signer, allow func(remoteAd
 		HostSigners: []ssh.Signer{hostKey},
 		// Returning nil closes the connection before the handshake.
 		ConnCallback: func(sctx ssh.Context, conn net.Conn) net.Conn {
-			remote, ok := PeerAddr(conn)
+			remote, ok := network.RemoteAddr(conn)
 			if !ok || !allow(remote) {
 				return nil
 			}

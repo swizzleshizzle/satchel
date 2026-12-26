@@ -85,7 +85,7 @@ type Server struct {
 	keyReadTimeout                                          time.Duration
 	applying                                                func(*configuration)
 	jobs                                                    *job.Manager
-	start                                                   func(ctx context.Context, hostname, authKey, stateDir string) (Node, error)
+	start                                                   Join
 	run                                                     func(ctx context.Context, args ...string) ([]byte, error)
 	joinTimeout, retryMin, retryMax                         time.Duration
 
@@ -133,8 +133,9 @@ type Server struct {
 	current   *services // nil while there is no node
 }
 
-// New returns an agent with the paths it has in a container.
-func New(o Options) *Server {
+// New returns an agent with the paths it has in a container. It joins its network
+// with join.
+func New(o Options, join Join) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		Root:        "/",
@@ -146,7 +147,7 @@ func New(o Options) *Server {
 		logPath:     "/var/log/satchel.log",
 		cpuinfo:     "/proc/cpuinfo",
 		jobs:        job.New(""),
-		start:       startNode,
+		start:       join,
 		run:         runCommand,
 		joinTimeout: 2 * time.Minute,
 
