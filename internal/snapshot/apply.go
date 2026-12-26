@@ -386,7 +386,9 @@ func copiesWithoutRoom(ctx context.Context, st *store.Store, disks []*disk, file
 			}
 			// The files may take the last byte, the copies not.
 			keep := backend.Space{Size: d.size}.Reserve()
-			if d.left -= lacking(files, has, d.block); d.left < keep {
+			if need := lacking(files, has, d.block); need <= d.left-keep {
+				d.left -= need
+			} else {
 				without = append(without, name)
 			}
 			break

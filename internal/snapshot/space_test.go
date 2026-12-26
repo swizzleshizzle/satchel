@@ -371,3 +371,24 @@ func TestCaptureRefusesWhatTheDiskOfAReplicaCannotHold(t *testing.T) {
 		})
 	}
 }
+
+// Copies that are left out take no room from those of another replica.
+func TestApplyMakesTheCopiesThatFit(t *testing.T) {
+	const keep = 1 << 30
+	for range 10 { // the replicas may be looked at in any order
+		first, second, far := backend.NewLocal("first", t.TempDir()), backend.NewLocal("second", t.TempDir()), newReplica(t, "far")
+		both := store.New([]backend.Backend{second, far}, nil, testPol)
+		large, little := stored(t, both, "/large", random(t, 16*testBlock)), stored(t, store.New([]backend.Backend{far}, nil, testPol), "/little", "x")
+		st := store.New([]backend.Backend{first, second, far}, nil, testPol)
+		was := diskSpace
+		diskSpace = func(int) (space, error) {
+			// The files take 17 blocks, and the little one's copy no more than two.
+			return space{free: 17*testBlock + keep + 2*testBlock, block: testBlock, inodes: unlimited, size: 1 << 40}, nil
+		}
+		err := apply(st, newRoot(t), Index{Entries: []Entry{large, little}})
+		diskSpace = was
+		require.NoError(t, err)
+		assert.Zero(t, objects(t, first))
+		assert.Equal(t, 2, objects(t, second))
+	}
+}
