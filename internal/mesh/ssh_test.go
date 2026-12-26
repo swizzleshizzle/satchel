@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -629,6 +630,26 @@ func TestSSHShellAlreadyGoneLeavesJob(t *testing.T) {
 			assertStays(t, pids["job"])
 		})
 	}
+}
+
+// A busy machine can be late to tell that the shell has ended. What it left
+// behind is not signalled then either.
+func TestHangUpAsksWhetherTheShellHasEnded(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "sleep 300 >/dev/null 2>&1 & echo $!")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	out, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	text, err := io.ReadAll(out)
+	require.NoError(t, err)
+	job, err := strconv.Atoi(strings.TrimSpace(string(text)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = syscall.Kill(job, syscall.SIGKILL) })
+	awaitExit(cmd.Process.Pid)
+	t.Cleanup(func() { _ = cmd.Wait() })
+
+	hangUp(cmd.Process.Pid, &shellOutput{close: func() {}}, make(chan struct{}))
+	assertStays(t, job)
 }
 
 func goroutinesIn(function string) bool {

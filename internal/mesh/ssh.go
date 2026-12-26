@@ -286,6 +286,14 @@ func awaitExit(pid int) {
 	}
 }
 
+// hasExited reports whether the process has exited, leaving it to be reaped.
+func hasExited(pid int) bool {
+	var info unix.Siginfo
+	err := unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT|unix.WNOHANG, nil)
+	// Without a process that has exited, info stays empty.
+	return err != nil || info.Signo != 0
+}
+
 // hangUp deals with a lost connection, to the same effect as under sshd. A
 // running shell's group gets SIGHUP; an interactive shell passes it on to its
 // jobs, which have groups of their own. What ignores it, such as tmux or a
@@ -294,10 +302,9 @@ func awaitExit(pid int) {
 // streams are closed either way, which hangs up a terminal.
 func hangUp(pid int, out *shellOutput, exited <-chan struct{}) {
 	defer out.close()
-	select {
-	case <-exited:
+	// Asked here, as exited can be a moment late.
+	if hasExited(pid) {
 		return
-	default:
 	}
 	_ = syscall.Kill(-pid, syscall.SIGHUP)
 	// The terminal stays open until the shell has gone: a bash that finds it
