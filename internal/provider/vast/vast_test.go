@@ -574,8 +574,8 @@ func TestIDsAreNumbers(t *testing.T) {
 	c, f := reply(t, 200, `{}`)
 	for _, id := range []string{"", "x", "5/../6", "5?a=b"} {
 		_, err := c.Get(context.Background(), id)
-		assert.Error(t, err, id)
-		assert.Error(t, c.Destroy(context.Background(), id), id)
+		assert.ErrorContains(t, err, "get instance "+id+":")
+		assert.ErrorContains(t, c.Destroy(context.Background(), id), "destroy instance "+id+":")
 		_, err = c.Create(context.Background(), id, createRequest())
 		assert.Error(t, err, id)
 		assert.NotErrorIs(t, err, compute.ErrCreateUnclear)

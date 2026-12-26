@@ -1,5 +1,7 @@
 // Package compute is what satchel needs of a service that rents machines out. It
-// knows no such service: each has a package of its own that implements Provider.
+// calls no such service: each has a package of its own that implements Provider. Two
+// things here are still as Vast.ai has them: holders start with "vast:", and IDs
+// are numbers.
 package compute
 
 import (

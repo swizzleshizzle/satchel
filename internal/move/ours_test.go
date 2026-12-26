@@ -144,6 +144,19 @@ func TestAForgedLeaseDoesNotSpareTheMachineOfARollback(t *testing.T) {
 	}
 }
 
+// No machine has the ID 0, which stands for none in a note.
+func TestALeaseThatNamesNoMachineIsWrittenBack(t *testing.T) {
+	w, _ := stuckRollback(t)
+	clear(w.on)
+	w.m.note("demo", Undone{Label: w.requests[0].Label})
+	w.setHolder("vast:0")
+	w.events = nil
+	require.NoError(t, w.m.Finish(context.Background(), "demo"))
+	w.has("destroy 7")
+	assert.NoFileExists(t, note(w))
+	assert.Equal(t, "local", w.holder())
+}
+
 // If only the label was noted, the machine can be the one that the lease names.
 func TestTheMachineThatTheLeaseNamesOutlivesTheNote(t *testing.T) {
 	w, _ := stuckRollback(t)

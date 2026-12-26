@@ -433,11 +433,11 @@ func (c *Client) Get(ctx context.Context, id string) (compute.Instance, error) {
 	fail := func(err error) (compute.Instance, error) {
 		return compute.Instance{}, fmt.Errorf("get instance %s: %w", id, err)
 	}
-	id, err := compute.Number(id)
+	number, err := compute.Number(id)
 	if err != nil {
 		return fail(err)
 	}
-	status, data, err := c.read(ctx, http.MethodGet, instancePath(id), nil)
+	status, data, err := c.read(ctx, http.MethodGet, instancePath(number), nil)
 	if err != nil {
 		return fail(err)
 	}
@@ -458,7 +458,7 @@ func (c *Client) Get(ctx context.Context, id string) (compute.Instance, error) {
 	if err := json.Unmarshal(answer.Instances, &in); err != nil {
 		return fail(fmt.Errorf("decode the answer: %w", err))
 	}
-	if strconv.FormatInt(in.ID, 10) != id {
+	if strconv.FormatInt(in.ID, 10) != number {
 		return fail(fmt.Errorf("the answer is about instance %d", in.ID))
 	}
 	return in.instance(), nil
@@ -518,11 +518,11 @@ func (c *Client) Destroy(ctx context.Context, id string) error {
 	fail := func(err error) error {
 		return fmt.Errorf("destroy instance %s: %w", id, err)
 	}
-	id, err := compute.Number(id)
+	number, err := compute.Number(id)
 	if err != nil {
 		return fail(err)
 	}
-	req, err := c.request(ctx, http.MethodDelete, instancePath(id), nil)
+	req, err := c.request(ctx, http.MethodDelete, instancePath(number), nil)
 	if err != nil {
 		return fail(err)
 	}
@@ -541,7 +541,7 @@ func (c *Client) Destroy(ctx context.Context, id string) error {
 		return fail(err)
 	}
 
-	_, getErr := c.Get(ctx, id)
+	_, getErr := c.Get(ctx, number)
 	switch {
 	case errors.Is(getErr, errNoInstance):
 		return nil

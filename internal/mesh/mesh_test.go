@@ -52,6 +52,25 @@ func TestMintKeyRequestShape(t *testing.T) {
 	assert.Equal(t, "tskey-x", key)
 }
 
+// With the other's tag, a rented machine could control every agent.
+func TestKeysCarryTheTagOfWhoTheyAreFor(t *testing.T) {
+	var body string
+	a := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		body = string(data)
+		io.WriteString(w, `{"key":"tskey-x"}`)
+	})
+	for tag, mint := range map[string]func(context.Context, time.Duration) (string, error){
+		"tag:satchel": a.SessionKey, "tag:satchel-cli": a.HomeKey,
+	} {
+		_, err := mint(t.Context(), 10*time.Minute)
+		require.NoError(t, err)
+		assert.Contains(t, body, `"tags":["`+tag+`"]`)
+		assert.Contains(t, body, `"expirySeconds":600`)
+	}
+}
+
 func TestMintKeyRejectsBadInput(t *testing.T) {
 	a := testAPI(t, func(w http.ResponseWriter, r *http.Request) { t.Error("request sent") })
 	// Tailscale reads an expiry of 0 as 90 days, and a key that lives long is

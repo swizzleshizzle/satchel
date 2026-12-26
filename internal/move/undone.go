@@ -143,7 +143,7 @@ func (m *Mover) Finish(ctx context.Context, name string) error {
 	defer cancel()
 	l, lease := m.Leases.Get(ctx, name)
 	if lease == nil {
-		if l.Holder != "local" && l.Holder != compute.Holder(u.Instance) {
+		if l.Holder != "local" && l.Holder != compute.Holder(cmp.Or(u.Instance, "0")) {
 			// The session has moved on since, or a rented host says so: the machine is
 			// no longer needed either way, unless it is the one that the lease names.
 			err := m.destroyNoted(ctx, u, l.Holder)

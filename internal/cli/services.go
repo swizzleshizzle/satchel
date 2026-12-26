@@ -14,7 +14,7 @@ import (
 	"satchel/internal/provider/vast"
 )
 
-// Which services satchel uses is decided here: nothing else imports the packages
+// Which services satchel uses is decided here: outside tests nothing else imports the packages
 // of Vast.ai and Tailscale. For storage backend.Open decides, by the kind of a
 // replica, and for containers NewDocker is the only one.
 

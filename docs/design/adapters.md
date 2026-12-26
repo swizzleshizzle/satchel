@@ -18,10 +18,10 @@
 |---|---|---|---|
 | Storage | `backend.Backend` | a local folder, S3 | The region defaults to `auto`, which is R2's. The 9 GB default cap and some messages assume R2 |
 | Machines | `compute.Provider` | `internal/provider/vast` | Leases and records name a machine `vast:<number>`. Messages name Vast and its console, and so do the config and `--to vast` |
-| Network | `agent.Node` and `agent.Network` for connections, `move.Mesh` for keys and devices, `network.Peer` for who is calling | `internal/mesh`, with Tailscale | The key in `TS_AUTHKEY`, the config and the messages. The SSH server and the forwards are in `internal/mesh` too, though they need little of it |
+| Network | `agent.Node` and `agent.Network` for connections, `networkAdmin` in `internal/cli/services.go`, with `move.Mesh` as the part that a move needs, for keys and devices, `network.Peer` for who is calling | `internal/mesh`, with Tailscale | The key in `TS_AUTHKEY`, the config and the messages. The SSH server and the forwards are in `internal/mesh` too, though they need little of it |
 | Containers | `runtime.Runtime` | Docker | Settings and messages name Docker. Only the home machine uses it |
 
-Which service is used is decided in one place, `internal/cli/services.go`, and for storage in `backend.Open`. No other code imports the packages of Vast or Tailscale.
+Which service is used is decided in one place, `internal/cli/services.go`, for storage in `backend.Open`, and for containers where the CLI calls `runtime.NewDocker`. Outside tests, no other code imports the packages of Vast or Tailscale.
 
 A lease already names its holder as `vast:<id>`. Leases can become `<compute>:<id>` without changing the ones that exist.
 
@@ -41,7 +41,7 @@ The names are suggestions. The promises are what matters, because the shared tes
 
 ### Storage
 
-`backend.Backend` stays as it is: `Put`, `Get`, `Exists`, `List`, `Usage`, and no delete.
+`backend.Backend` stays as it is: `Name`, `Put`, `Get`, `Exists`, `List`, `Usage`, and no delete.
 
 Promises:
 
@@ -204,15 +204,15 @@ On top of these, one full move away and home for each compute adapter and each n
 
 ## Order of work
 
-Sizes are changed lines, tests included. They are rough guesses from the size of today's code: the Vast client is about 600 lines, the S3 one about 300, `internal/mesh` about 1,300, all without tests.
+Sizes are changed lines, tests included. They are rough guesses from the size of today's code: the Vast client is about 600 lines, the S3 one about 300, `internal/mesh` about 1,600, all without tests.
 
 | Step | What | Size | Needs from the user |
 |---|---|---|---|
 | 1 | **Storage, neutral, with Amazon S3**: ask for a region instead of assuming `auto`, neutral messages, the shared storage tests, a setup guide | small, about 600 | an AWS account and a bucket key for the test |
 | 2 | **Azure Blob** | medium, about 1,000 | an Azure storage account |
-| 3 | **Compute, neutral**. Done: own types, IDs as text, start script moved. Left: the new config with the old one still read, leases that name the provider, messages, the shared tests | medium, about 700 left | decision 1 |
+| 3 | **Compute, neutral**. Done: own types, IDs as text, start script moved. Left: the new config with the old one still read, leases that name the provider (`vast:` is also written out in `internal/session` and `internal/agent/secrets.go`), messages, the shared tests | medium, about 700 left | decision 1 |
 | 4 | **A second compute provider: RunPod** | medium, about 1,000 | an account and approval for a paid test |
-| 5 | **Network, neutral**. Done: only `internal/cli/services.go` imports `internal/mesh`. Left: the SSH server and the forwards on any network | small, about 300 left | decision 3 |
+| 5 | **Network, neutral**. Done: outside tests, only `internal/cli/services.go` imports `internal/mesh`. Left: the SSH server and the forwards on any network | small, about 300 left | decision 3 |
 | 6 | **SSH network**, with access through home | large, about 2,500 | approval for a paid test |
 | 7 | **Azure machines**, if wanted | large, about 2,000 | quota for GPU machines and approval for a paid test |
 

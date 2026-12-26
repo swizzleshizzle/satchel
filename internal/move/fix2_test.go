@@ -232,7 +232,6 @@ func TestANoteWithoutAContainerIsDropped(t *testing.T) {
 	assert.NoFileExists(t, note(w))
 }
 
-// A leftover of a write that was cut off is no session's.
 // A satchel from before the ID was text reads the notes too.
 func TestNotesKeepTheirForm(t *testing.T) {
 	for text, u := range map[string]Undone{
@@ -251,6 +250,7 @@ func TestNotesKeepTheirForm(t *testing.T) {
 	}
 }
 
+// A leftover of a write that was cut off is no session's.
 func TestNotesAreFoundByTheirNames(t *testing.T) {
 	dir := t.TempDir()
 	text := []byte(`{"instance":7,"label":"satchel-demo-0badcafe"}`)
