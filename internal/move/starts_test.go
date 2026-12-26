@@ -3,6 +3,7 @@ package move
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -156,6 +157,7 @@ func TestTheDeviceOfAGivenUpMachineIsDeletedByID(t *testing.T) {
 // A kill can come between the end of a machine and that of its device.
 func TestSweepClearsUpAfterMachinesThatAreGone(t *testing.T) {
 	w := newWorld(t).rented()
+	require.NoError(t, w.m.Starts.Known("demo", "vast:7").Proven("satchel-demo-0badcafe", "n-rental"))
 	gone := starts.Start{ID: "satchel-demo-01dc0ffe", Holder: "vast:5", Secret: proof.New(), Devices: []string{"n-old"}}
 	unclear := starts.Start{ID: "satchel-demo-02dc0ffe", Secret: proof.New()}
 	w.started(gone)
@@ -176,4 +178,129 @@ func TestSweepClearsUpAfterMachinesThatAreGone(t *testing.T) {
 	w.fail("list", errors.New("no answer"))
 	w.m.Sweep(context.Background(), "demo")
 	assert.ElementsMatch(t, []string{"vast:7", "vast:5"}, w.holders())
+}
+
+// The rollback cannot hear the agent here without its secret, and must not take
+// that for a lost one.
+func TestALostRecordCostsTheAgentHereNoDevice(t *testing.T) {
+	w := newWorld(t)
+	w.fail(arriving+" restore", errors.New("boom"))
+	w.on["unpause "+home] = func(context.Context) error { return w.m.Starts.Remove("demo", "run-home") }
+	require.ErrorIs(t, w.toVast(), proof.ErrUnknown)
+	w.has("unpause " + home)
+	w.hasNot("delete "+home, "rekey "+home)
+}
+
+// joinedAndCutOff is a session here, with the machine that a killed move left
+// behind: it has joined the tailnet, but has not proved itself.
+func joinedAndCutOff(t *testing.T) *world {
+	w := newWorld(t)
+	require.NoError(t, w.m.Starts.Known("demo", "local").Proven("run-home", "n-home"))
+	secret := proof.New()
+	w.boot(vast.CreateRequest{Label: "satchel-demo-0badcafe",
+		Env: map[string]string{"SATCHEL_HOSTNAME": arriving, "SATCHEL_PROOF": string(secret)}})
+	w.started(starts.Start{ID: "satchel-demo-0badcafe", Holder: "vast:7", Secret: secret})
+	return w
+}
+
+// No ID is known of a device that has never proved itself, only its name.
+func TestAMachineThatNeverProvedItselfLosesItsDevice(t *testing.T) {
+	ctx := context.Background()
+	for what, end := range map[string]func(w *world) error{
+		"destroy": func(w *world) error { return w.m.DestroyStray(ctx, rentedID, nil, false) },
+		"sweep": func(w *world) error {
+			w.instances[rentedID].gone = true
+			w.m.Sweep(ctx, "demo")
+			return nil
+		},
+		"finish": func(w *world) error {
+			w.m.note("demo", Undone{Instance: rentedID, Label: "satchel-demo-0badcafe"})
+			return w.m.Finish(ctx, "demo")
+		},
+	} {
+		t.Run(what, func(t *testing.T) {
+			w := joinedAndCutOff(t)
+			require.NoError(t, end(w))
+			assert.NotContains(t, w.devices, arriving)
+			assert.Contains(t, w.devices, home)
+			assert.Equal(t, []string{"local"}, w.holders())
+		})
+	}
+	t.Run("not while it is there", func(t *testing.T) {
+		w := joinedAndCutOff(t)
+		w.m.Sweep(ctx, "demo")
+		assert.Contains(t, w.devices, arriving)
+	})
+	t.Run("again if it fails", func(t *testing.T) {
+		w := joinedAndCutOff(t)
+		w.fail("delete unproven "+arriving, errors.New("no answer"))
+		require.NoError(t, w.m.DestroyStray(ctx, rentedID, nil, false))
+		assert.Contains(t, w.log.String(), "WARNING")
+		assert.ElementsMatch(t, []string{"local", "vast:7"}, w.holders())
+		w.on = map[string]func(context.Context) error{}
+		w.m.Sweep(ctx, "demo")
+		assert.NotContains(t, w.devices, arriving)
+		assert.Equal(t, []string{"local"}, w.holders())
+	})
+}
+
+// The name is also that of a copy that a move has not finished with.
+func TestADeviceThatMayBeInUseIsLeftAlone(t *testing.T) {
+	ctx := context.Background()
+	left := func(t *testing.T, w *world, x *machine) {
+		w.devices[arriving] = x
+		require.NoError(t, w.m.DestroyStray(ctx, rentedID, nil, false))
+		assert.Same(t, x, w.devices[arriving])
+	}
+	t.Run("the container here", func(t *testing.T) {
+		w := joinedAndCutOff(t)
+		left(t, w, w.containers[home])
+		assert.Equal(t, []string{"local"}, w.holders(), "it is known whose the name is")
+	})
+	for what, id := range map[string]string{"the container here, unproven": "run-home", "the container here, unknown": ""} {
+		t.Run(what, func(t *testing.T) {
+			w := joinedAndCutOff(t)
+			require.NoError(t, w.m.Starts.Remove("demo", "run-home"))
+			if id != "" {
+				w.started(starts.Start{ID: id, Holder: "local", Secret: proof.New()})
+			}
+			left(t, w, w.containers[home])
+			assert.Contains(t, w.holders(), "vast:7", "a later sweep tries again")
+			assert.Contains(t, w.log.String(), "WARNING")
+		})
+	}
+	t.Run("another machine", func(t *testing.T) {
+		w := joinedAndCutOff(t)
+		other := &machine{id: "other", node: arriving, hostname: arriving}
+		w.instances[8], w.labels[8] = other, "satchel-demo-02dc0ffe"
+		w.started(starts.Start{ID: "satchel-demo-02dc0ffe", Holder: "vast:8", Secret: proof.New()})
+		left(t, w, other)
+		assert.ElementsMatch(t, []string{"local", "vast:7", "vast:8"}, w.holders())
+		// Once neither is there, nothing is in doubt.
+		other.gone = true
+		w.m.Sweep(ctx, "demo")
+		assert.NotContains(t, w.devices, arriving)
+		assert.Equal(t, []string{"local"}, w.holders())
+	})
+}
+
+// Before the machine that has the files is destroyed.
+func TestMovesWarnOfFilesNotSaved(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		w := newWorld(t)
+		move, last := w.toVast, "pause "+home
+		if local {
+			w = newWorld(t).rented()
+			move, last = w.toLocal, "destroy 7"
+		}
+		w.notSaved = []string{"/root/.bashrc"}
+		warned := false
+		w.on[last] = func(context.Context) error {
+			warned = strings.Contains(w.log.String(), "WARNING") && strings.Contains(w.log.String(), "/root/.bashrc")
+			return nil
+		}
+		require.NoError(t, move())
+		w.has(last)
+		assert.True(t, warned, "local: %v", local)
+	}
 }

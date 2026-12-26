@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"satchel/internal/job"
 	"satchel/internal/proof"
 )
 
@@ -73,6 +77,7 @@ func everything(ctx context.Context, c *Client, s Settings) map[string]error {
 		"status": status, "wait": waited, "fetch": fetched, "facts": facts, "stop": stopped,
 		"configure": c.Configure(ctx, s), "secrets": c.PushSecrets(ctx, []SecretFile{{Path: "/a", Data: []byte("b")}}),
 		"restore": c.Restore(ctx), "snapshot": c.Snapshot(ctx), "resume": c.ResumeJob(ctx),
+		"start":   c.StartJob(ctx, job.Spec{Command: []string{"a"}}),
 		"promote": c.Promote(ctx, "satchel-demo"),
 	}
 }
@@ -266,4 +271,120 @@ func TestTheProofSecretStaysWithTheAgent(t *testing.T) {
 		return err
 	}))
 	assert.NotContains(t, h.s.failure(errors.New("x "+string(testProof))).Message, string(testProof))
+}
+
+// unnotable is home with a full disk.
+type unnotable struct{ knows }
+
+func (unnotable) Proven(string, string) error { return errors.New("no space left on device") }
+
+func TestAProofThatCannotBeNotedIsNotCalledAWrongOne(t *testing.T) {
+	h := newHarness(t)
+	h.serve(allowAll)
+	c := NewClient(at(startAPI(t, h.s.handler(allowAll))), unnotable{knows(testProof)}, "satchel-demo")
+	err := c.Configure(t.Context(), settings(t))
+	assert.ErrorContains(t, err, "proved itself, but that could not be noted")
+	assert.ErrorContains(t, err, "no space left on device")
+	assert.NotContains(t, err.Error(), "has not proved")
+	assert.Nil(t, h.s.configured())
+}
+
+// A refusal that nothing will change must not be waited on while a machine bills.
+func TestAWaitEndsWithARefusalThatStays(t *testing.T) {
+	refusing := func(code int) func(context.Context) (net.Conn, error) {
+		return at(startAPI(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeReply(w, code, Failure{Message: "no"})
+		}))).dial
+	}
+	silent := func(context.Context) (net.Conn, error) { return nil, errors.New("no route") }
+	no, older, busy := refusing(http.StatusForbidden), refusing(http.StatusNotFound), refusing(http.StatusServiceUnavailable)
+	for what, c := range map[string]struct {
+		first, second func(context.Context) (net.Conn, error)
+		devices       map[string]string
+		ends          bool
+	}{
+		"not allowed":              {first: no, ends: true},
+		"an older agent":           {first: older, ends: true},
+		"at both of its addresses": {first: no, second: no, devices: map[string]string{"a": "n1", "b": "n1"}, ends: true},
+		"it could not tell":        {first: busy},
+		// The other one may be the agent, which is still coming up.
+		"beside another device":        {first: no, second: no, devices: map[string]string{"a": "n1", "b": "n2"}},
+		"beside one that is not heard": {first: no, second: silent, devices: map[string]string{"a": "n1", "b": "n1"}},
+	} {
+		t.Run(what, func(t *testing.T) {
+			p := peers{order: []string{"a"}, dials: map[string]func(context.Context) (net.Conn, error){"a": c.first}, devices: c.devices}
+			if c.second != nil {
+				p.order, p.dials["b"] = append(p.order, "b"), c.second
+			}
+			cl := newTestClient(p)
+			cl.refusedFor = 10 * tick
+			timeout := 60 * tick
+			if c.ends {
+				timeout = wait
+			}
+			_, err := cl.WaitState(t.Context(), "idle", timeout)
+			require.Error(t, err)
+			assert.Equal(t, c.ends, !errors.Is(err, context.DeadlineExceeded), "%v", err)
+			// The last poll may have been cut short by the end of the wait.
+			if c.ends {
+				assert.ErrorContains(t, err, "has not proved")
+			}
+		})
+	}
+}
+
+// Each time from another device, it is not the same refusal.
+func TestARefusalFromAnotherDeviceIsANewOne(t *testing.T) {
+	n := 0
+	devices := map[string]string{}
+	srv := at(startAPI(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeReply(w, http.StatusForbidden, Failure{Message: "no"})
+	})))
+	cl := newTestClient(peers{order: []string{"a"}, devices: devices, dials: map[string]func(context.Context) (net.Conn, error){
+		"a": func(ctx context.Context) (net.Conn, error) {
+			n++
+			devices["a"] = fmt.Sprint("n", n)
+			return srv.dial(ctx)
+		}}})
+	cl.refusedFor = 10 * tick
+	_, err := cl.WaitState(t.Context(), "idle", 60*tick)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+// localAt is a listener whose connections say that they arrived at local, as those
+// of a tailnet node say its address.
+type localAt struct {
+	net.Listener
+	local net.Addr
+}
+
+type localConn struct {
+	net.Conn
+	local net.Addr
+}
+
+func (l localAt) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	return localConn{conn, l.local}, err
+}
+
+func (c localConn) LocalAddr() net.Addr { return c.local }
+
+// Both ends have to call the address the same, or no agent could prove itself. The
+// peers are as mesh.LookupSession returns them, which its own test shows.
+func TestProofUnderTheAddressesOfATailnet(t *testing.T) {
+	for peer, arrived := range map[string]string{
+		"100.64.0.1": "100.64.0.1:7777", "fd7a:115c:a1e0::1": "[fd7a:115c:a1e0:0::1]:7777",
+	} {
+		h := newHarness(t)
+		require.NoError(t, h.s.load())
+		srv := httptest.NewUnstartedServer(h.s.handler(allowAll))
+		srv.Config.ConnContext = arrivedAt
+		srv.Listener = localAt{srv.Listener, net.TCPAddrFromAddrPort(netip.MustParseAddrPort(arrived))}
+		srv.Start()
+		t.Cleanup(srv.Close)
+		c := newTestClient(peers{order: []string{peer}, dials: map[string]func(context.Context) (net.Conn, error){peer: at(srv).dial}})
+		_, err := c.Status(t.Context())
+		assert.NoError(t, err, peer)
+	}
 }

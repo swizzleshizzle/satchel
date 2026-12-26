@@ -68,6 +68,8 @@ type world struct {
 	m       *Mover
 	log     bytes.Buffer
 
+	notSaved []string // what the agents say that a snapshot lacks
+
 	mu     sync.Mutex
 	events []string
 	// on replaces what an event returns; the event then changes nothing if it
@@ -578,6 +580,22 @@ func (n tailnet) DeleteDevice(ctx context.Context, id string) error {
 	return nil
 }
 
+func (n tailnet) DeleteUnproven(ctx context.Context, hostname string, known func(id string) bool) error {
+	if err := n.w.event(ctx, "delete unproven "+hostname); err != nil {
+		return err
+	}
+	if err := n.w.reach(); err != nil {
+		return err
+	}
+	n.w.mu.Lock()
+	defer n.w.mu.Unlock()
+	if x := n.w.devices[hostname]; x != nil && !known(deviceOf(x)) {
+		x.node = ""
+		delete(n.w.devices, hostname)
+	}
+	return nil
+}
+
 // deviceOf is the ID of the device that a machine has.
 func deviceOf(x *machine) string { return "n-" + x.id }
 
@@ -771,7 +789,7 @@ func (p *peer) WaitState(ctx context.Context, want string, _ time.Duration) (age
 	if err != nil {
 		return agent.Status{}, err
 	}
-	return agent.Status{State: want, Snapshot: x.snapshot, LeftOut: p.w.leftOut}, nil
+	return agent.Status{State: want, Snapshot: x.snapshot, NotSaved: p.w.notSaved, LeftOut: p.w.leftOut}, nil
 }
 func (p *peer) StopJob(ctx context.Context) (bool, error) {
 	x, err := p.ask(ctx, "stop")

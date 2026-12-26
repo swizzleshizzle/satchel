@@ -73,11 +73,14 @@ func (s *Store) read(name, id string) (Start, error) {
 	}
 	st := Start{ID: id}
 	// The decoder's own message is left out: it may quote the secret.
-	if json.Unmarshal(data, &st) != nil {
-		return Start{}, fmt.Errorf("the record %s is damaged", path)
+	bad := json.Unmarshal(data, &st) != nil
+	if !bad {
+		_, err = proof.Parse(string(st.Secret))
 	}
-	if _, err := proof.Parse(string(st.Secret)); err != nil {
-		return Start{}, fmt.Errorf("the record %s is damaged: %w", path, err)
+	if bad || err != nil {
+		return Start{}, fmt.Errorf("the record %s is damaged. Delete the file. If it was of the container here, that is "+
+			"all: its secret is read from docker again. If it was of a rented machine, satchel cannot reach that any more: "+
+			"copy your work out over your own ssh, then use `satchel destroy <instance> --force`", path)
 	}
 	return st, nil
 }
@@ -101,7 +104,20 @@ func (s *Store) Add(name string, st Start) error {
 	if err := s.write(name, st); err != nil {
 		return fmt.Errorf("note the start of the agent: %w", err)
 	}
+	s.removeLeftovers(name)
 	return nil
+}
+
+// removeLeftovers removes what a kill left half written, which holds a secret as
+// well. s.mu must be held, and name have been checked. What cannot be removed is tried again the next time.
+func (s *Store) removeLeftovers(name string) {
+	dir := filepath.Join(s.dir, name)
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 }
 
 // change does nothing to a start that has been removed.
@@ -135,6 +151,7 @@ func (s *Store) Remove(name, id string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.removeLeftovers(name)
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("forget the start of the agent: %w", err)
 	}
@@ -208,8 +225,8 @@ func (s *Store) Of(name string) ([]Start, error) {
 	}
 	var all []Start
 	for _, e := range entries {
-		// One that was being written when satchel was killed.
-		if strings.HasPrefix(e.Name(), ".") {
+		// One that was being written when satchel was killed, or what an editor left.
+		if !validID.MatchString(e.Name()) {
 			continue
 		}
 		st, err := s.read(name, e.Name())
@@ -225,22 +242,38 @@ func (s *Store) Of(name string) ([]Start, error) {
 	return all, nil
 }
 
-// All returns the starts of every session, by its name.
+// All returns the starts of every session, by its name. Beside an error it returns
+// those of the sessions that could be read.
 func (s *Store) All() (map[string][]Start, error) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("read which agents satchel has started: %w", err)
 	}
 	all := map[string][]Start{}
+	var failed []error
 	for _, e := range entries {
 		if session.ValidName(e.Name()) != nil {
 			continue
 		}
-		if all[e.Name()], err = s.Of(e.Name()); err != nil {
-			return nil, err
+		of, err := s.Of(e.Name())
+		if err != nil {
+			failed = append(failed, err)
+			continue
+		}
+		all[e.Name()] = of
+	}
+	return all, errors.Join(failed...)
+}
+
+// HasDevice reports whether an agent of any session has proved itself from device.
+func (s *Store) HasDevice(device string) (bool, error) {
+	all, err := s.All()
+	for _, of := range all {
+		if slices.ContainsFunc(of, func(st Start) bool { return slices.Contains(st.Devices, device) }) {
+			return true, nil
 		}
 	}
-	return all, nil
+	return false, err
 }
 
 // Known is the session's agents on holder, for a client that is to talk to no
@@ -272,11 +305,15 @@ func (k known) Secrets() (map[string]proof.Secret, error) {
 	if len(secrets) > 0 {
 		return secrets, nil
 	}
-	where := k.holder
-	if where == "" {
+	where, still := k.holder, ""
+	switch k.holder {
+	case Local:
+	case "":
 		where = "any machine"
+	default:
+		still = ". While that machine runs, your own ssh into the session still works, so copy your work out before you destroy it"
 	}
-	return nil, fmt.Errorf("%w (session %q on %s, looked for in %s)", proof.ErrUnknown, k.name, where, k.store.dir)
+	return nil, fmt.Errorf("%w (session %q on %s, looked for in %s)%s", proof.ErrUnknown, k.name, where, k.store.dir, still)
 }
 
 func (k known) Proven(id, device string) error {

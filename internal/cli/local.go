@@ -109,7 +109,9 @@ func loadHome(cmd *cobra.Command) (home, error) {
 	if err != nil {
 		return home{}, fmt.Errorf("find the satchel binary: %w", err)
 	}
+	started := starts.New(filepath.Join(config.Dir(), startsFolder))
 	api := mesh.NewAPI(cmd.Context(), e.config.Tailscale)
+	api.OnRecord = started.HasDevice
 	var rentals move.Provider
 	if e.config.Vast.APIKey != "" {
 		rentals = vast.New(e.config.Vast, nil)
@@ -124,7 +126,7 @@ func loadHome(cmd *cobra.Command) (home, error) {
 		domain:     e.domain,
 		containers: runtime.NewDocker(runtime.Exec(e.config.DockerBin, e.config.DockerHost)),
 		bin:        bin,
-		starts:     starts.New(filepath.Join(config.Dir(), startsFolder)),
+		starts:     started,
 		join: func(ctx context.Context) (func(string, proof.Known) sessionAgent, func() error, error) {
 			n, err := startCLINode(ctx, api.MintKey, mesh.Start)
 			if err != nil {
@@ -214,8 +216,11 @@ func (h home) recall(ctx context.Context, name string) error {
 	if err := h.starts.Add(name, starts.Start{ID: id, Holder: starts.Local, Secret: secret}); err != nil {
 		return err
 	}
-	return h.starts.Retire(ctx, name, h.tailnet.DeleteDevice,
-		func(st starts.Start) bool { return starts.Here(st) && st.ID != id })
+	if err := h.starts.Retire(ctx, name, h.tailnet.DeleteDevice,
+		func(st starts.Start) bool { return starts.Here(st) && st.ID != id }); err != nil {
+		fmt.Fprintln(h.errOut, "WARNING: could not clear up after an earlier container of the session:", err)
+	}
+	return nil
 }
 
 // docker is how the user is told to run it: the first one on PATH may be another.

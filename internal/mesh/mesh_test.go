@@ -725,3 +725,91 @@ func TestRefusalsThatAreForGood(t *testing.T) {
 		assert.Equal(t, forGood, errors.Is(err, ErrRefused), "%d", code)
 	}
 }
+
+// `ls` always needs a new token, and must not wait for it longer than it wants to.
+func TestATokenIsNotWaitedForPastTheContext(t *testing.T) {
+	over := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-over }))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(over) })
+	a := NewAPI(t.Context(), config.TailscaleConfig{OAuthClientID: "my-id", OAuthClientSecret: "my-secret"})
+	a.BaseURL = srv.URL
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := a.SessionDevices(ctx)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
+// Tailscale makes the name in the tailnet from a cleaned form of the hostname, so
+// another spelling holds the same name.
+func TestDeleteDeviceByHostnameFindsOtherSpellings(t *testing.T) {
+	for what, c := range map[string]struct {
+		device  string
+		onFile  string
+		unread  bool
+		deleted bool
+	}{
+		"another spelling":   {`"hostname":"Satchel_Demo","name":"satchel-demo.example.ts.net","tags":["tag:satchel"]`, "", false, true},
+		"on record":          {`"hostname":"Satchel_Demo","name":"satchel-demo.example.ts.net","tags":["tag:satchel"]`, "n1", false, false},
+		"records unreadable": {`"hostname":"Satchel_Demo","name":"satchel-demo.example.ts.net","tags":["tag:satchel"]`, "", true, false},
+		"the user's":         {`"hostname":"Satchel_Demo","name":"satchel-demo.example.ts.net"`, "", false, false},
+		// As the second satchel-x is satchel-x-1, which is also the session x-1.
+		"another hostname":  {`"hostname":"satchel-other","name":"satchel-demo.example.ts.net","tags":["tag:satchel"]`, "", false, false},
+		"another name":      {`"hostname":"Satchel_Demo","name":"satchel-demo-1.example.ts.net","tags":["tag:satchel"]`, "", false, false},
+		"the very hostname": {`"hostname":"satchel-demo","name":"satchel-demo-1.example.ts.net","tags":["tag:satchel"]`, "n1", true, true},
+	} {
+		t.Run(what, func(t *testing.T) {
+			deleted := false
+			a := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					deleted = true
+					return
+				}
+				io.WriteString(w, `{"devices":[{"nodeId":"n1",`+c.device+`}]}`)
+			})
+			a.OnRecord = func(id string) (bool, error) {
+				if c.unread {
+					return false, errors.New("damaged")
+				}
+				return id == c.onFile, nil
+			}
+			require.NoError(t, a.DeleteDeviceByHostname(t.Context(), "satchel-demo"))
+			assert.Equal(t, c.deleted, deleted)
+		})
+	}
+}
+
+func TestDeleteUnproven(t *testing.T) {
+	const tagged = `,"tags":["tag:satchel"]`
+	for what, c := range map[string]struct {
+		device  string
+		deleted bool
+	}{
+		"by hostname":      {`"nodeId":"n2","hostname":"satchel-demo-incoming","name":"satchel-demo-incoming-1.example.ts.net"` + tagged, true},
+		"another spelling": {`"nodeId":"n2","hostname":"Satchel_Demo-incoming","name":"satchel-demo-incoming.example.ts.net"` + tagged, true},
+		"known":            {`"nodeId":"n1","hostname":"satchel-demo-incoming","name":"satchel-demo-incoming.example.ts.net"` + tagged, false},
+		"the user's":       {`"nodeId":"n2","hostname":"satchel-demo-incoming","name":"satchel-demo-incoming.example.ts.net"`, false},
+		"another name":     {`"nodeId":"n2","hostname":"satchel-demo","name":"satchel-demo.example.ts.net"` + tagged, false},
+	} {
+		t.Run(what, func(t *testing.T) {
+			deleted := false
+			a := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					deleted = true
+					return
+				}
+				io.WriteString(w, `{"devices":[{`+c.device+`}]}`)
+			})
+			require.NoError(t, a.DeleteUnproven(t.Context(), "satchel-demo-incoming", func(id string) bool { return id == "n1" }))
+			assert.Equal(t, c.deleted, deleted)
+		})
+	}
+	a := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		io.WriteString(w, `{"devices":[{"id":"1","hostname":"satchel-demo-incoming"`+tagged+`}]}`)
+	})
+	assert.Error(t, a.DeleteUnproven(t.Context(), "satchel-demo-incoming", func(string) bool { return false }),
+		"without its ID it cannot be told from a known one")
+}

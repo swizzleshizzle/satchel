@@ -91,6 +91,8 @@ type Server struct {
 
 	session string
 	proof   proof.Secret
+	// startedWith is the secrets in the environment that it was started with.
+	startedWith []string
 
 	// ctx is what operations run under; cancel ends them.
 	ctx    context.Context
@@ -118,6 +120,7 @@ type Server struct {
 	secrets   []string       // everything that must not appear in a message
 	state     string
 	snapshot  string
+	notSaved  []string            // the files that snapshot lacks; replaced, never changed
 	partial   bool                // a restore has not finished
 	own       bool                // the tree here is the session's own
 	renamed   string              // the hostname a rename gave, if any
@@ -161,7 +164,12 @@ func New(o Options) *Server {
 		rekeys:   make(chan rekey),
 		stops:    map[string]*Stopped{},
 	}
-	s.keepOut(o.AuthKey, string(o.Proof))
+	for _, secret := range []string{o.AuthKey, string(o.Proof)} {
+		if secret != "" {
+			s.startedWith = append(s.startedWith, secret)
+		}
+	}
+	s.keepOut(s.startedWith...)
 	return s
 }
 

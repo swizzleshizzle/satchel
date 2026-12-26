@@ -2,17 +2,25 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/restic/chunker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"satchel/internal/agent"
+	"satchel/internal/backend"
 	"satchel/internal/job"
 	"satchel/internal/move"
 	"satchel/internal/proof"
 	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/starts"
+	"satchel/internal/store"
 )
 
 // accepted is whom the client for hostname takes for the agent.
@@ -123,11 +131,13 @@ func TestTakeOverDeletesTheDeviceOfTheRentedMachine(t *testing.T) {
 	assert.Len(t, all, 2, "the machine is still there, if dead")
 
 	r.h.rentals = noRentals{}
+	require.NoError(t, r.asked["satchel-demo"].Proven(r.state.RunID, "n1"))
 	require.NoError(t, r.up(true))
 	all, err = r.h.starts.Of("demo")
 	require.NoError(t, err)
 	require.Len(t, all, 1, "now it is gone, so it is forgotten")
 	assert.Equal(t, starts.Local, all[0].Holder)
+	assert.Equal(t, []string{"satchel-demo-incoming"}, r.unproven, "no ID was noted any more")
 }
 
 // deadRental is Vast with one machine, which will not run again.
@@ -148,3 +158,177 @@ func (noRentals) Get(context.Context, int64) (vast.Instance, error) {
 	return vast.Instance{}, vast.ErrNoInstance
 }
 func (noRentals) List(context.Context) ([]vast.Instance, error) { return nil, nil }
+
+// watchedTailnet calls before ahead of each delete by ID.
+type watchedTailnet struct {
+	rigTailnet
+	before func(id string)
+}
+
+// rentedAway is a session on a rented machine that is dead, or only looks so.
+func rentedAway(t *testing.T) *rig {
+	r := newRig(t)
+	r.lease("vast:7")
+	r.save(r.h.config.BaseImage)
+	r.h.rentals = deadRental{}
+	r.started("satchel-demo-0badcafe", "vast:7", "n7")
+	return r
+}
+
+// A rented agent cannot be given a new key, so while the lease names its machine
+// it must keep its device: an offline host can come back.
+func TestTakeOverUnplugsOnlyOnceTheLeaseIsHere(t *testing.T) {
+	r := rentedAway(t)
+	r.h.tailnet = watchedTailnet{rigTailnet{r}, func(string) { assert.Equal(t, "local", r.holder()) }}
+	require.NoError(t, r.up(true))
+	assert.Contains(t, r.unplugged, "n7")
+}
+
+func TestTakeOverGoesOnIfTheDeviceCannotBeDeleted(t *testing.T) {
+	r := rentedAway(t)
+	r.fail["unplug"] = errors.New("tailscale is down")
+	require.NoError(t, r.up(true))
+	assert.Equal(t, "local", r.holder())
+	assert.Contains(t, r.errOut.String(), "WARNING")
+	assert.Contains(t, r.errOut.String(), "tailscale is down")
+
+	// The next command that clears up tries again, once the machine is gone.
+	r.fail["unplug"], r.unplugged = nil, nil
+	r.h.sweep(context.Background(), "demo")
+	assert.Empty(t, r.unplugged)
+	r.h.rentals = noRentals{}
+	r.h.sweep(context.Background(), "demo")
+	assert.Equal(t, []string{"n7"}, r.unplugged)
+}
+
+func (w watchedTailnet) DeleteDevice(ctx context.Context, id string) error {
+	w.before(id)
+	return w.rigTailnet.DeleteDevice(ctx, id)
+}
+
+// Without the secret nobody can be heard, which says nothing about the agent.
+func TestARecordThatCannotBeReadCostsNoDevice(t *testing.T) {
+	for what, spoil := range map[string]func(r *rig, dir string){
+		"damaged": func(r *rig, dir string) {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "demo", r.state.RunID), []byte("{}"), 0o600))
+		},
+		"lost, and docker does not say": func(r *rig, dir string) {
+			require.NoError(t, os.RemoveAll(dir))
+			r.fail["proofSecret"] = errors.New("docker is busy")
+		},
+	} {
+		for _, status := range []string{"running", "paused", "exited"} {
+			r, dir := newRig(t), t.TempDir()
+			r.h.starts = starts.New(dir)
+			require.NoError(t, r.newSession())
+			spoil(r, dir)
+			r.state.Status, r.fail["status"], r.forgot = status, errors.New("no answer"), nil
+			r.keys = nil
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			err := runUp(ctx, r.h, "demo", false, "")
+			cancel()
+			assert.ErrorContains(t, err, dir, "%s, %s: it says where to look", what, status)
+			assert.Empty(t, r.forgot, "%s, %s", what, status)
+			assert.Empty(t, r.keys, "%s, %s", what, status)
+		}
+	}
+}
+
+func TestAFailedClearUpIsNotCalledALostSecret(t *testing.T) {
+	r := newRig(t)
+	require.NoError(t, r.newSession())
+	require.NoError(t, r.asked["satchel-demo"].Proven(r.state.RunID, "n1"))
+	r.state.RunID, r.secret = "00112233445566ff", proof.New()
+	r.fail["unplug"] = errors.New("tailscale is down")
+	require.NoError(t, runJob(context.Background(), r.h, "demo", job.Spec{Command: []string{"a"}}))
+	assert.Contains(t, r.errOut.String(), "tailscale is down")
+	assert.NotContains(t, r.errOut.String(), "cannot tell")
+}
+
+// sometimes is a replica that does not answer while away is set.
+type sometimes struct {
+	backend.Backend
+	away *bool
+}
+
+func (s sometimes) Put(ctx context.Context, name string, data []byte) error {
+	if *s.away {
+		return errors.New("no route to the replica")
+	}
+	return s.Backend.Put(ctx, name, data)
+}
+
+func (s sometimes) Get(ctx context.Context, name string) ([]byte, error) {
+	if *s.away {
+		return nil, errors.New("no route to the replica")
+	}
+	return s.Backend.Get(ctx, name)
+}
+
+// asked calls then once Vast has been asked about a machine.
+type asked struct {
+	move.Provider
+	then func()
+}
+
+func (a asked) Get(ctx context.Context, id int64) (vast.Instance, error) {
+	defer a.then()
+	return a.Provider.Get(ctx, id)
+}
+
+// halfTakenOver is a session whose take-over has failed, as the replica that is
+// read first stopped answering: the other one says local, but vast:7 is in effect.
+func halfTakenOver(t *testing.T, rentals move.Provider) (r *rig, away *bool) {
+	r, away = newRig(t), new(bool)
+	r.h.store = store.New([]backend.Backend{sometimes{backend.NewLocal("a", t.TempDir()), away}, backend.NewLocal("b", t.TempDir())},
+		nil, chunker.Pol(r.h.config.ChunkerPol))
+	r.lease("vast:7")
+	r.save(r.h.config.BaseImage)
+	r.h.rentals = asked{rentals, func() { *away = true }}
+	r.started("satchel-demo-0badcafe", "vast:7", "n7")
+	require.Error(t, r.up(true))
+	require.Equal(t, "local", r.holder(), "what the other replica says")
+	return r, away
+}
+
+// An offline host can come back, and is then still the session.
+func TestAFailedTakeOverLeavesTheMachineItsDevice(t *testing.T) {
+	r, away := halfTakenOver(t, deadRental{})
+	assert.NotContains(t, r.unplugged, "n7")
+	r.h.sweep(context.Background(), "demo")
+	assert.NotContains(t, r.unplugged, "n7", "nor by a later command")
+	*away = false
+	assert.Equal(t, "vast:7", r.holder())
+}
+
+// Of a machine that is gone nothing is left to lose, and it can still be taken over.
+func TestAFailedTakeOverOfAMachineThatIsGoneCanBeRepeated(t *testing.T) {
+	r, away := halfTakenOver(t, noRentals{})
+	*away = false
+	r.h.rentals = noRentals{}
+	require.Equal(t, "vast:7", r.holder())
+	require.NoError(t, r.up(true))
+	assert.Equal(t, "local", r.holder())
+}
+
+func TestADamagedRecordStopsATakeOverBeforeTheLease(t *testing.T) {
+	r, dir := newRig(t), t.TempDir()
+	r.h.starts = starts.New(dir)
+	r.lease("vast:7")
+	r.save(r.h.config.BaseImage)
+	r.h.rentals = deadRental{}
+	r.started("satchel-demo-0badcafe", "vast:7", "n7")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "demo", "00112233445566ff"), []byte("{}"), 0o600))
+	assert.ErrorContains(t, r.up(true), "damaged")
+	assert.Equal(t, "vast:7", r.holder())
+	assert.Empty(t, r.unplugged)
+}
+
+func TestSnapshotWarnsOfFilesNotSaved(t *testing.T) {
+	r := newRig(t)
+	require.NoError(t, r.newSession())
+	r.status = agent.Status{State: "ready", NotSaved: []string{"/root/.bashrc"}}
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	assert.Contains(t, r.errOut.String(), "WARNING")
+	assert.Contains(t, r.errOut.String(), "/root/.bashrc")
+}

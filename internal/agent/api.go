@@ -203,11 +203,30 @@ type Status struct {
 	Session      string     `json:"session"`
 	Hostname     string     `json:"hostname"`
 	Holder       string     `json:"holder,omitempty"` // of the Settings; "" if never told
+	// NotSaved are the files that Snapshot lacks, as they hold a secret of the agent's.
+	NotSaved []string `json:"notSaved,omitempty"`
 	// JobRuns counts the jobs started since the agent did.
 	JobRuns int `json:"jobRuns,omitempty"`
 	// LeftOut says that a restore did not copy to a replica on this machine all
 	// that it lacks, for lack of room.
 	LeftOut bool `json:"leftOut,omitempty"`
+}
+
+// maxNotSaved is how many files a warning names.
+const maxNotSaved = 20
+
+// NotSavedWarning tells the user which files the snapshot lacks, or is "" if none.
+func (st Status) NotSavedWarning() string {
+	if len(st.NotSaved) == 0 {
+		return ""
+	}
+	names, more := st.NotSaved, ""
+	if len(names) > maxNotSaved {
+		names, more = names[:maxNotSaved], fmt.Sprintf(" and %d more", len(names)-maxNotSaved)
+	}
+	return fmt.Sprintf("WARNING: the snapshot lacks %s%s: each holds a secret of the agent's own, as when a program writes "+
+		"its environment to a file. If you need more of what is in there, keep that in another file",
+		strings.Join(names, ", "), more)
 }
 
 // Stopped is the result of a stop.

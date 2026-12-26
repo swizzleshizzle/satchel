@@ -31,6 +31,9 @@ const (
 	silenceLimit = 5 * time.Minute
 	// renameWait is how long the new name has to start answering.
 	renameWait = 2 * time.Minute
+	// refusalLimit is how long a wait goes on when the same device keeps refusing
+	// to prove itself. A node that has just joined may not know the CLI's tag yet.
+	refusalLimit = time.Minute
 )
 
 // Client controls one agent over the tailnet. Its errors match, with errors.Is,
@@ -41,6 +44,7 @@ type Client struct {
 	poll   time.Duration // replaced by tests
 
 	statusTimeout time.Duration
+	refusedFor    time.Duration
 
 	mu       sync.Mutex
 	hostname string
@@ -65,6 +69,7 @@ func NewClient(network Network, known proof.Known, hostname string) *Client {
 		hostname:      hostname,
 		poll:          pollEvery,
 		statusTimeout: statusTimeout,
+		refusedFor:    refusalLimit,
 	}
 }
 
@@ -205,14 +210,26 @@ func (c *Client) Promote(ctx context.Context, hostname string) error {
 
 // WaitState polls until the agent is in state want, for at most timeout. It
 // gives up early if the agent reports an error, refuses this machine, is not
-// known here, or has restarted. Polls that get no usable answer are tried again. The status returned is the last one heard.
+// known here, or has restarted, and if the only device of its name keeps refusing
+// to prove itself. Polls that get no usable answer are tried again. The status returned is the last one heard.
 func (c *Client) WaitState(ctx context.Context, want string, timeout time.Duration) (Status, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var last Status
 	var failed error // why the latest poll got nothing
+	var kept refusal // what the only device of the name has said since refused
+	var refused time.Time
 	for {
 		st, err := c.status(ctx)
+		var only *onlyRefusal
+		switch {
+		case !errors.As(err, &only):
+			kept = refusal{}
+		case only.refusal != kept:
+			kept, refused = only.refusal, time.Now()
+		case time.Since(refused) >= c.refusedFor:
+			return last, fmt.Errorf("wait for the agent to be %s: %w", want, err)
+		}
 		switch {
 		case err == nil:
 			last, failed = st, nil
@@ -306,6 +323,9 @@ func (c *Client) status(ctx context.Context) (Status, error) {
 	}
 	st.Session, st.Hostname, st.Job.State = clean(st.Session), clean(st.Hostname), clean(st.Job.State)
 	st.Holder = clean(st.Holder)
+	for i := range st.NotSaved {
+		st.NotSaved[i] = clean(st.NotSaved[i])
+	}
 	if st.Error != nil {
 		st.Error.Message = clean(st.Error.Message)
 	}
@@ -354,6 +374,40 @@ func (c *Client) callFor(ctx context.Context, what, method, path string, in, out
 	return nil
 }
 
+// refusal is a device's definite answer that it will not prove itself.
+type refusal struct {
+	device string
+	code   int
+}
+
+func (r refusal) Error() string { return fmt.Sprintf("%s answered %d", r.device, r.code) }
+
+// onlyRefusal is the failure to reach an agent whose name stands for one device,
+// which refused. If there is another, that may yet be the agent.
+type onlyRefusal struct {
+	error
+	refusal refusal
+}
+
+func (e *onlyRefusal) Unwrap() error { return e.error }
+
+// joined returns the failures of all the peers of a name as one.
+func joined(failed []error) error {
+	err := errors.Join(failed...)
+	var first refusal
+	for i, f := range failed {
+		var r refusal
+		if !errors.As(f, &r) || i > 0 && r != first {
+			return err
+		}
+		first = r
+	}
+	if len(failed) == 0 {
+		return err
+	}
+	return &onlyRefusal{err, first}
+}
+
 // open connects to the agent called hostname, once that has proved who it is.
 func (c *Client) open(ctx context.Context, hostname string, timeout time.Duration) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -374,7 +428,7 @@ func (c *Client) open(ctx context.Context, hostname string, timeout time.Duratio
 		}
 		failed = append(failed, err)
 	}
-	return nil, errors.Join(failed...)
+	return nil, joined(failed)
 }
 
 // reach connects to a peer. If the device there has not yet proved itself at
@@ -399,24 +453,30 @@ func (c *Client) reach(ctx context.Context, hostname, peer string) (net.Conn, er
 		// ask has closed it already, if it was called.
 		_ = conn.Close()
 		if err != nil {
-			return nil, unproven(hostname, peer, err)
+			return nil, unproven(hostname, peer, device, err)
 		}
 	}
 }
 
 // unproven says why the device that answers to an agent's name is not spoken to.
 // What such a device says is no agent's answer, so Answer does not find it.
-func unproven(hostname, peer string, err error) error {
+func unproven(hostname, peer, device string, err error) error {
 	e := &remoteError{}
 	if errors.Is(err, proof.ErrUnknown) {
 		e.kind = proof.ErrUnknown
+	}
+	if code := Answer(err); code == http.StatusForbidden || code == http.StatusNotFound {
+		e.kind = refusal{device, code}
 	}
 	why := err.Error()
 	if Answer(err) == http.StatusNotFound {
 		why = "it cannot, which means that an older satchel started it, and satchel no longer speaks to those"
 	}
-	e.message = clean(fmt.Sprintf("the device that answers as %s, at %s, has not proved to be the agent that satchel "+
-		"started, so it was told nothing: %s", hostname, peer, why))
+	what := "has not proved to be the agent that satchel started, so it was told nothing"
+	if errors.Is(err, proof.ErrNotNoted) {
+		what = "was told nothing"
+	}
+	e.message = clean(fmt.Sprintf("the device that answers as %s, at %s, %s: %s", hostname, peer, what, why))
 	return e
 }
 

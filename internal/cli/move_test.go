@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"satchel/internal/job"
 	"satchel/internal/move"
 	"satchel/internal/provider/vast"
+	"satchel/internal/starts"
 )
 
 func TestOneCommandPerSessionAtATime(t *testing.T) {
@@ -191,4 +194,20 @@ func TestALookAtTheLockRefusesNobody(t *testing.T) {
 	unlock, err = r.h.lock("demo")
 	require.NoError(t, err)
 	unlock()
+}
+
+// A label can be changed in Vast, while what is noted here says whose it is.
+func TestDestroyTakesTheLockOfTheSessionOnRecord(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	r.h.starts = starts.New(filepath.Join(r.h.dir, startsFolder)) // where destroy looks
+	r.started("satchel-demo-22222222", "vast:2")
+	stored := move.Stored{Store: r.h.store, Domain: r.h.domain}
+	p := &rentals{all: []vast.Instance{{ID: 2, Label: "satchel-changed"}}}
+	unlock, err := r.h.lock("demo")
+	require.NoError(t, err)
+	defer unlock()
+	assert.ErrorContains(t, runDestroy(context.Background(), io.Discard, r.h.config, r.h.dir, stored, p, r, r.h.tailnet, 2, false),
+		"left alone")
+	assert.Empty(t, p.destroyed)
 }

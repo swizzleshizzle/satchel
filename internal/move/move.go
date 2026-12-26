@@ -67,6 +67,9 @@ type Mesh interface {
 	DeleteDeviceByHostname(ctx context.Context, hostname string) error
 	// DeleteDevice removes the device with this ID, if there still is one.
 	DeleteDevice(ctx context.Context, id string) error
+	// DeleteUnproven removes the session devices called hostname whose IDs are not
+	// known. It leaves any other device of that name alone, without an error.
+	DeleteUnproven(ctx context.Context, hostname string, known func(id string) bool) error
 }
 
 // Leases says which machine has each session.
@@ -207,6 +210,9 @@ func (m *Mover) save(ctx context.Context, a AgentAPI) (string, error) {
 	st, err := a.WaitState(ctx, "ready", snapshotWait)
 	// After a failure too: a full replica is a likely cause.
 	m.Data.WarnStorage(ctx)
+	if warning := st.NotSavedWarning(); err == nil && warning != "" {
+		m.say("%s", warning)
+	}
 	return st.Snapshot, err
 }
 

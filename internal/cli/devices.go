@@ -28,8 +28,11 @@ func (h home) warnUnknown(ctx context.Context, w io.Writer, list func(ctx contex
 	defer cancel()
 	unknown, err := h.unknownDevices(ctx, list, rentals)
 	if err != nil {
-		fmt.Fprintln(w, "satchel: could not look for tailnet devices that satchel does not know:", err)
-		return
+		what := "could not look for tailnet devices that satchel does not know"
+		if len(unknown) > 0 {
+			what = "some of the devices named below may be known"
+		}
+		fmt.Fprintf(w, "satchel: %s: %v\n", what, err)
 	}
 	for _, d := range unknown {
 		fmt.Fprintf(w, "WARNING: the tailnet device %s (%s) has the tag of a session, but satchel knows no agent on it. "+
@@ -37,6 +40,8 @@ func (h home) warnUnknown(ctx context.Context, w io.Writer, list func(ctx contex
 	}
 }
 
+// unknownDevices may return devices beside an error: it is then not known which of
+// them are those of the sessions whose records it is about.
 func (h home) unknownDevices(ctx context.Context, list func(ctx context.Context) ([]mesh.SessionDevice, error),
 	rentals move.Provider) ([]mesh.SessionDevice, error) {
 	all, err := list(ctx)
@@ -49,10 +54,7 @@ func (h home) unknownDevices(ctx context.Context, list func(ctx context.Context)
 	if err != nil || len(all) == 0 {
 		return nil, err
 	}
-	started, err := h.starts.All()
-	if err != nil {
-		return nil, err
-	}
+	started, unread := h.starts.All()
 	known := map[string]bool{}
 	var there []vast.Instance
 	asked := false
@@ -80,7 +82,7 @@ func (h home) unknownDevices(ctx context.Context, list func(ctx context.Context)
 	}
 	all = slices.DeleteFunc(all, func(d mesh.SessionDevice) bool { return known[d.ID] })
 	if len(all) == 0 {
-		return nil, nil
+		return nil, unread
 	}
 	// A command that ended meanwhile may have deleted its device and then what was
 	// noted of it. If this fails, a device too many is better than none.
@@ -89,7 +91,7 @@ func (h home) unknownDevices(ctx context.Context, list func(ctx context.Context)
 			return !slices.ContainsFunc(now, func(still mesh.SessionDevice) bool { return still.ID == d.ID })
 		})
 	}
-	return all, nil
+	return all, unread
 }
 
 // plainName makes a name that a stranger chose fit for a terminal.

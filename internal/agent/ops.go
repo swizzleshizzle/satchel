@@ -49,7 +49,7 @@ func (s *Server) status() Status {
 	defer s.mu.Unlock()
 	st := Status{
 		State: s.state, Snapshot: s.snapshot, Error: s.lastError, Job: jobStatus, Stop: s.stopped,
-		Session: s.session, Hostname: s.hostname, Holder: s.holder, JobRuns: s.jobs.Runs(),
+		Session: s.session, Hostname: s.hostname, Holder: s.holder, JobRuns: s.jobs.Runs(), NotSaved: s.notSaved,
 		// Before configure nothing is known but what a restore left undone.
 		NeedsRestore: s.partial || s.conf != nil && s.mustRestore() != nil,
 		LeftOut:      s.conf != nil && s.conf.store.LeftOut(),
@@ -301,7 +301,15 @@ func (s *Server) save(ctx context.Context, c *configuration) error {
 		}
 		parent = id
 	}
-	idx, err := snapshot.Capture(ctx, c.store, c.Domain, s.Root, base, envdiff.DefaultExcludes(), c.SecretFiles)
+	notSaved, err := s.variableFiles()
+	if err != nil {
+		return err
+	}
+	ex := envdiff.DefaultExcludes()
+	for _, p := range notSaved {
+		ex = append(ex, envdiff.OnlyFiles+envdiff.Literal(p))
+	}
+	idx, err := snapshot.Capture(ctx, c.store, c.Domain, s.Root, base, ex, c.SecretFiles)
 	if err != nil {
 		return err
 	}
@@ -314,17 +322,17 @@ func (s *Server) save(ctx context.Context, c *configuration) error {
 		return err
 	}
 	// It is saved, and is the next one's parent even if that cannot be noted.
-	s.setSnapshot(m.ID)
+	s.setSnapshot(m.ID, notSaved)
 	return s.record(m.ID, false)
 }
 
-func (s *Server) setSnapshot(id string) {
+func (s *Server) setSnapshot(id string, notSaved []string) {
 	// A record being written must not put the previous ID back.
 	s.recordMu.Lock()
 	defer s.recordMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.snapshot = id
+	s.snapshot, s.notSaved = id, notSaved
 }
 
 // stopJob begins stopping the job, or, given the ID of a stop it already knows,

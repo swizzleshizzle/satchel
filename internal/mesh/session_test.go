@@ -3,6 +3,7 @@ package mesh
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"testing"
@@ -136,5 +137,30 @@ func TestLocalPeerIsWhatTheOtherEndDialled(t *testing.T) {
 	for _, local := range []net.Addr{nil, (*net.TCPAddr)(nil), &net.UnixAddr{Name: "x"}} {
 		_, ok := LocalPeer(&addressed{local: local})
 		assert.False(t, ok)
+	}
+}
+
+// The address can also go to another session's node between the look and the dial.
+// The secret would then be proved by one and the keys sent to the other.
+func TestDialSessionLooksAgainOnceConnected(t *testing.T) {
+	first := map[string]*tailcfg.Node{"100.64.0.1": {StableID: "n1", Tags: []string{"tag:satchel"}}}
+	for what, now := range map[string]*tailcfg.Node{
+		"another session's": {StableID: "n2", Tags: []string{"tag:satchel"}},
+		"no longer tagged":  {StableID: "n1", Tags: []string{"tag:other"}},
+		"nobody's":          nil,
+	} {
+		nodes := maps.Clone(first)
+		n, _, conn := cliAt(t, nodes, nil)
+		dial := n.tailnet
+		n.tailnet = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			delete(nodes, "100.64.0.1")
+			if now != nil {
+				nodes["100.64.0.1"] = now
+			}
+			return dial(ctx, network, addr)
+		}
+		_, _, err := n.DialSession(t.Context(), "100.64.0.1", "7777")
+		assert.Error(t, err, what)
+		assert.True(t, conn.closed, what)
 	}
 }

@@ -574,7 +574,7 @@ func TestRecordWriteKeepsANewerSnapshotID(t *testing.T) {
 		r.Own = true
 		go func() {
 			defer close(set)
-			h.s.setSnapshot(id)
+			h.s.setSnapshot(id, nil)
 		}()
 		// Long enough for it to happen now, if nothing holds it back.
 		select {
