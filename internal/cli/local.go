@@ -110,12 +110,14 @@ func loadHome(cmd *cobra.Command) (home, error) {
 	}
 	started := starts.New(filepath.Join(config.Dir(), startsFolder))
 	net := networkFor(cmd.Context(), e.config, started.HasDevice)
+	// A move.Mesh has no HomeKey, so no session can get one by mistake.
+	var sessions move.Mesh = net
 	return home{
 		rentals:    rentalsFor(e.config),
 		config:     e.config,
 		dir:        config.Dir(),
 		backends:   e.replicas,
-		tailnet:    net,
+		tailnet:    sessions,
 		store:      e.store,
 		domain:     e.domain,
 		containers: runtime.NewDocker(runtime.Exec(e.config.DockerBin, e.config.DockerHost)),
@@ -129,7 +131,7 @@ func loadHome(cmd *cobra.Command) (home, error) {
 			return func(hostname string, known proof.Known) sessionAgent { return n.Agent(hostname, known) }, n.Close, nil
 		},
 		mint: func(ctx context.Context) (string, error) {
-			return net.SessionKey(ctx, agentKeyLifetime)
+			return sessions.SessionKey(ctx, agentKeyLifetime)
 		},
 		forget:     net.DeleteDeviceByHostname,
 		retryEvery: 2 * time.Second,

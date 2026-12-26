@@ -38,7 +38,8 @@ type networkAdmin interface {
 	SessionDevices(ctx context.Context) ([]network.Device, error)
 }
 
-// hasNetwork reports whether the config has what networkFor needs.
+// hasNetwork reports whether a network is set up. networkFor needs more than this
+// looks at, and says what is missing when it is used.
 func hasNetwork(c config.Config) bool { return c.Tailscale.OAuthClientID != "" }
 
 // networkFor contacts nobody yet. onRecord is as for mesh.API, and may be nil.
