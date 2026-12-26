@@ -205,7 +205,7 @@ func TestTheWayOutIsNamed(t *testing.T) {
 		for _, takeOver := range []bool{false, true} {
 			r := newRig(t)
 			r.lease("vast:7")
-			r.h.rentals = rented{in: vast.Instance{ID: 7, Status: "running"}}
+			r.h.rentals = rented{in: vast.Instance{ID: 7, Label: "satchel-demo-0badcafe", Status: "running"}}
 			check(r, "up", func(r *rig) error { return r.up(takeOver) })
 		}
 	}
@@ -395,4 +395,40 @@ func TestAStatusFromVastCannotSteerTheTerminal(t *testing.T) {
 	err := r.up(true)
 	assert.ErrorContains(t, err, `run\x1b[2Jning\nReady`)
 	assert.NotContains(t, err.Error(), "\x1b")
+}
+
+// The number can also be that of a machine which satchel has nothing to do with,
+// and will not end.
+func TestTakeOverIsNotHeldUpByAMachineThatSatchelDidNotRent(t *testing.T) {
+	for label, refusals := range map[string][]string{
+		"my own server":         nil,
+		"satchel-x":             {"running"}, // may be the session's
+		"satchel-demo-0badcafe": {"running"},
+		"": {`its label is ""`, "give it any other label", "Vast console", "`satchel up demo --take-over`",
+			"loses the work since the last snapshot"},
+	} {
+		t.Run(label, func(t *testing.T) {
+			r := newRig(t)
+			r.lease("vast:77")
+			r.save(r.h.config.BaseImage)
+			r.h.rentals = fleet{all: []vast.Instance{{ID: 77, Label: label, Status: "running"}}}
+			err := r.up(true)
+			if refusals == nil {
+				require.NoError(t, err)
+				assert.Equal(t, "local", r.holder())
+				assert.Contains(t, r.out.String(), `its label is "my own server"`)
+				return
+			}
+			for _, want := range append(refusals, "not taken over") {
+				assert.ErrorContains(t, err, want)
+			}
+			assert.Equal(t, "vast:77", r.holder())
+		})
+	}
+	// Home knows better than a label.
+	r := newRig(t)
+	r.lease("vast:77")
+	r.started("satchel-demo-0badcafe", "vast:77")
+	r.h.rentals = fleet{all: []vast.Instance{{ID: 77, Label: "my own server", Status: "running"}}}
+	assert.ErrorContains(t, r.up(true), "not taken over")
 }

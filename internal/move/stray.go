@@ -35,6 +35,16 @@ func LabelSession(label string) (name string, ok bool) {
 	return m[1], true
 }
 
+// Anothers reports whether a label shows that the machine was not rented for the
+// session: it names another one, or is none of satchel's. One that is missing
+// shows nothing.
+func Anothers(label, name string) bool {
+	if owner, ok := LabelSession(label); ok {
+		return owner != name
+	}
+	return label != "" && !strings.HasPrefix(label, labelPrefix)
+}
+
 // Held returns the sessions whose lease names an instance, by instance. They can
 // be several, as a rented host can write any number in its own. It fails if
 // any lease cannot be read: the machine it names must not look left over.

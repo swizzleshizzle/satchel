@@ -477,10 +477,10 @@ func (h home) checkGone(ctx context.Context, name, holder string) error {
 		return err
 	}
 	in, err := h.rentals.Get(ctx, id)
-	// Whatever another session's machine does, it does not run this one.
-	if owner, ok := move.LabelSession(in.Label); err == nil && !known && ok && owner != name {
-		fmt.Fprintf(h.out, "The lease names instance %d, which is not this session's: its label is %q. The session's own is gone.\n",
-			id, in.Label)
+	// Whatever another's machine does, it does not run this session.
+	if err == nil && !known && move.Anothers(in.Label, name) {
+		fmt.Fprintf(h.out, "The lease names instance %d, which is not this session's: its label is %q. No machine of the "+
+			"session's is running.\n", id, in.Label)
 		return nil
 	}
 	switch {
@@ -491,6 +491,11 @@ func (h home) checkGone(ctx context.Context, name, holder string) error {
 	case in.Dead():
 		fmt.Fprintf(h.out, "Instance %d is %s. Work done on it since its last snapshot is lost; `satchel destroy %d` "+
 			"ends it once the session is here.\n", id, in.Status, id)
+	case in.Label == "" && !known:
+		return fmt.Errorf("%s: Vast says it is %q, its label is \"\", and satchel has no record of starting it for the session, so it "+
+			"is not known whose it is. If it is not the session's, give it any other label in the Vast console; if it is, "+
+			"end it there, which loses the work since the last snapshot. `satchel up %s --take-over` then starts that "+
+			"snapshot here", refuse, in.Status, name)
 	default:
 		return fmt.Errorf("%s: Vast says it is %q. `satchel move %s --to local` brings it back. %s", refuse, in.Status,
 			name, move.WayOut(h.starts, holder, name))
