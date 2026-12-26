@@ -340,23 +340,26 @@ func (f fleet) Get(_ context.Context, id int64) (vast.Instance, error) {
 
 // The host can have written the number of a machine that is gone into the lease,
 // or of another session's, while the one that it is runs on.
-func TestTakeOverLooksForTheMachineThatHomeStarted(t *testing.T) {
+func TestTakeOverLooksForTheMachineOfTheSession(t *testing.T) {
 	ours := vast.Instance{ID: 7, Label: "satchel-demo-0badcafe", Status: "running"}
+	dead := vast.Instance{ID: 7, Label: "satchel-demo-0badcafe", Status: "exited"}
 	others := vast.Instance{ID: 9, Label: "satchel-other-0011aabb", Status: "running"}
 	for name, c := range map[string]struct {
 		lease   string
 		there   []vast.Instance
 		unknown bool // home has no record of a start
 		refusal string
-		warned  bool
+		says    string // if it is taken over
 	}{
-		"ours runs on":            {"vast:999", []vast.Instance{ours}, false, "instance 7", false},
-		"beside another's":        {"vast:9", []vast.Instance{ours, others}, false, "instance 7", false},
-		"ours is gone":            {"vast:999", nil, false, "", true},
-		"only another's is there": {"vast:9", []vast.Instance{others}, false, "", true},
-		"no record":               {"vast:999", nil, true, "", true},
-		"no record, but ours":     {"vast:7", []vast.Instance{ours}, true, "running", false},
-		"as it should be":         {"vast:7", nil, false, "", false},
+		"ours runs on":                  {"vast:999", []vast.Instance{ours}, false, "instance 7", ""},
+		"beside another's":              {"vast:9", []vast.Instance{ours, others}, false, "instance 7", ""},
+		"ours is gone":                  {"vast:999", nil, false, "", ""},
+		"only another's is there":       {"vast:9", []vast.Instance{others}, false, "", `"satchel-other-0011aabb"`},
+		"as it should be":               {"vast:7", nil, false, "", ""},
+		"destroyed on satchel's advice": {"vast:7", nil, true, "", ""},
+		"no record, ours runs on":       {"vast:999", []vast.Instance{ours, others}, true, "`satchel destroy 7`", ""},
+		"no record, ours is dead":       {"vast:999", []vast.Instance{dead}, true, "", "WARNING: instance 7"},
+		"no record, the lease's is":     {"vast:7", []vast.Instance{ours}, true, "running", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)
@@ -375,7 +378,10 @@ func TestTakeOverLooksForTheMachineThatHomeStarted(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, "local", r.holder())
-			assert.Equal(t, c.warned, strings.Contains(r.out.String(), "WARNING: satchel has no record of starting"), r.out.String())
+			assert.Contains(t, r.out.String(), c.says)
+			if !strings.HasPrefix(c.says, "WARNING") {
+				assert.NotContains(t, r.out.String(), "WARNING")
+			}
 		})
 	}
 }

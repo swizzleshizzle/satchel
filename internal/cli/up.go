@@ -477,16 +477,11 @@ func (h home) checkGone(ctx context.Context, name, holder string) error {
 		return err
 	}
 	in, err := h.rentals.Get(ctx, id)
-	if !known && (err == nil || errors.Is(err, vast.ErrNoInstance)) {
-		owner, ok := move.LabelSession(in.Label)
-		if anothers := ok && owner != name; anothers || err != nil {
-			fmt.Fprintf(h.out, "WARNING: satchel has no record of starting instance %d for %q, though the lease names it. If the "+
-				"session was on another machine, that may still be billing: look in the Vast console for one labelled "+
-				"satchel-%s-...\n", id, name, name)
-			if anothers {
-				return nil // whatever it does, it does not run this session
-			}
-		}
+	// Whatever another session's machine does, it does not run this one.
+	if owner, ok := move.LabelSession(in.Label); err == nil && !known && ok && owner != name {
+		fmt.Fprintf(h.out, "The lease names instance %d, which is not this session's: its label is %q. The session's own is gone.\n",
+			id, in.Label)
+		return nil
 	}
 	switch {
 	case errors.Is(err, vast.ErrNoInstance):
@@ -503,9 +498,10 @@ func (h home) checkGone(ctx context.Context, name, holder string) error {
 	return nil
 }
 
-// checkOthersGone refuses if a machine that home started for the session is still
-// there, but for the one that the lease names: a rented host can have written
-// another's number into it. known is whether home started the one named.
+// checkOthersGone refuses if a machine of the session is still there, but for the
+// one that the lease names: a rented host can have written another's number into
+// it. The session's are those that home started and, if the one named is not
+// among them, those labelled for it. known is whether home started the one named.
 func (h home) checkOthersGone(ctx context.Context, name, holder, refuse string) (known bool, err error) {
 	all, err := h.starts.Of(name)
 	if err != nil {
@@ -514,17 +510,24 @@ func (h home) checkOthersGone(ctx context.Context, name, holder, refuse string) 
 	named := func(st starts.Start) bool { return st.Holder == holder }
 	known = slices.ContainsFunc(all, named)
 	others := slices.DeleteFunc(all, func(st starts.Start) bool { return named(st) || starts.Here(st) })
-	if len(others) == 0 {
+	if known && len(others) == 0 {
 		return known, nil
 	}
 	there, err := h.rentals.List(ctx)
 	if err != nil {
-		return false, fmt.Errorf("%s: could not ask Vast about the machines started for it: %w", refuse, err)
+		return false, fmt.Errorf("%s: could not ask Vast about the machines rented for it: %w", refuse, err)
 	}
 	for _, in := range there {
-		if !in.Dead() && slices.ContainsFunc(others, starts.Rented(in.ID, in.Label)) {
-			return false, fmt.Errorf("%s: satchel also started instance %d for it, which is still there and may be the one that "+
-				"has the session. If nothing on it is needed, `satchel destroy %d` ends it; then run this again", refuse, in.ID, in.ID)
+		owner, ok := move.LabelSession(in.Label)
+		ours := slices.ContainsFunc(others, starts.Rented(in.ID, in.Label)) || !known && ok && owner == name
+		switch {
+		case !ours || fmt.Sprintf("vast:%d", in.ID) == holder:
+		case in.Dead():
+			fmt.Fprintf(h.out, "WARNING: instance %d, which was also rented for the session, is %s and may still be billing: "+
+				"`satchel destroy %d` ends it\n", in.ID, in.Status, in.ID)
+		default:
+			return false, fmt.Errorf("%s: instance %d was also rented for it, is still there, and may be the one that has the "+
+				"session. If nothing on it is needed, `satchel destroy %d` ends it; then run this again", refuse, in.ID, in.ID)
 		}
 	}
 	return known, nil
