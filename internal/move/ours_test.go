@@ -77,6 +77,8 @@ func TestToLocalAsksAgainIfThereIsNoLabel(t *testing.T) {
 	w.hasNot("destroy 7")
 	assert.ErrorContains(t, err, "may still be billing")
 	assert.ErrorContains(t, err, "no label")
+	assert.ErrorContains(t, err, "end it in the Vast console")
+	assert.NotContains(t, err.Error(), "satchel destroy", "it refuses a machine without a label")
 }
 
 // Not hearing what the label is does not make the machine another's.

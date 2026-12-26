@@ -129,6 +129,9 @@ func (m *Mover) destroyBy(ctx context.Context, id int64, label string, call func
 // errNotOurs refuses to end a machine that was not rented for the session.
 var errNotOurs = errors.New("it was not rented for this session")
 
+// errNoLabel is an answer of Vast's about a machine that does not say whose it is.
+var errNoLabel = errors.New("Vast gives no label")
+
 // destroyLeased makes one try to end the machine that the session's lease names.
 // A rented host can write a lease, and could name any machine on the account, so
 // only one that was rented for the session is ended: home noted so when it rented
@@ -150,7 +153,7 @@ func (m *Mover) destroyLeased(ctx context.Context, id int64, session string) err
 	switch {
 	case slices.ContainsFunc(all, starts.Rented(id, "")) || ok && name == session:
 	case in.Label == "":
-		return fmt.Errorf("Vast gives no label for instance %d, so it is not known whether it was rented for %q", id, session)
+		return fmt.Errorf("%w for instance %d, so it is not known whether it was rented for %q", errNoLabel, id, session)
 	default:
 		return fmt.Errorf("instance %d, which the session's lease names, was not destroyed: %w, as its label in Vast is %q "+
 			"and not %s%s-<8 hex digits>.\nThe machine that the session was on may still be billing: look for it in the "+

@@ -182,8 +182,8 @@ func (m *Mover) destroyNoted(ctx context.Context, u Undone, spared string) error
 // stillBilling ends with what to do about a machine that could not be destroyed.
 func stillBilling(id int64, err error) error {
 	how := fmt.Sprintf("end it with `satchel destroy %d`", id)
-	// With a key that Vast refuses, satchel cannot.
-	if vastRefused(err) {
+	// With a key that Vast refuses satchel cannot, and without a label it will not.
+	if vastRefused(err) || errors.Is(err, errNoLabel) {
 		how = "end it in the Vast console"
 	}
 	return fmt.Errorf("instance %d could not be destroyed: %w\nInstance %d may still be billing: %s", id, err, id, how)
