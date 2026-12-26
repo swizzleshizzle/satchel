@@ -13,10 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"satchel/internal/agent"
+	"satchel/internal/compute"
 	"satchel/internal/config"
 	"satchel/internal/job"
 	"satchel/internal/move"
-	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
 )
@@ -32,7 +32,7 @@ func commands(ctx context.Context) map[string]func(*rig) error {
 
 // A reboot in the middle of a move leaves a machine that no lease names.
 func TestEveryCommandWarnsOfAStray(t *testing.T) {
-	stray := []vast.Instance{{ID: 9, Label: "satchel-demo-0011aabb"}}
+	stray := []compute.Instance{{ID: "9", Label: "satchel-demo-0011aabb"}}
 	all := commands(context.Background())
 	all["up, stopped"] = func(r *rig) error { r.state.Status = "exited"; return r.up(false) }
 	all["up, paused"] = func(r *rig) error { r.state.Status = "paused"; return r.up(false) }
@@ -73,11 +73,11 @@ func TestEveryCommandWarnsOfAStray(t *testing.T) {
 
 // slowRentals does not answer before it has to.
 type slowRentals struct {
-	move.Provider
+	compute.Provider
 	t *testing.T
 }
 
-func (s slowRentals) List(ctx context.Context) ([]vast.Instance, error) {
+func (s slowRentals) List(ctx context.Context) ([]compute.Instance, error) {
 	_, bounded := ctx.Deadline()
 	assert.True(s.t, bounded, "a look for strays must not hold a command up")
 	return nil, context.DeadlineExceeded
@@ -110,13 +110,13 @@ func TestANoteWithoutAContainerIsDropped(t *testing.T) {
 	t.Run("destroy", func(t *testing.T) {
 		r, destroyed := leftover(t)
 		r.state = runtime.State{}
-		require.ErrorContains(t, r.destroy(7, false), "satchel move demo --to local")
+		require.ErrorContains(t, r.destroy("7", false), "satchel move demo --to local")
 		assert.NoFileExists(t, noted(r))
 		assert.Empty(t, *destroyed)
 	})
 }
 
-func (r *rig) destroy(id int64, force bool) error {
+func (r *rig) destroy(id string, force bool) error {
 	return runDestroy(context.Background(), &r.out, r.h.config, r.h.dir,
 		move.Stored{Store: r.h.store, Domain: r.h.domain}, r.h.rentals, r, r.h.tailnet, id, force)
 }
@@ -127,20 +127,20 @@ func TestDestroyForceEndsAMachineThatHoldsTheSession(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)
 			r.lease("vast:7")
-			p := &rentals{all: []vast.Instance{{ID: 7, Label: label}}}
+			p := &rentals{all: []compute.Instance{{ID: "7", Label: label}}}
 			r.h.rentals = p
 
-			err := r.destroy(7, false)
+			err := r.destroy("7", false)
 			require.ErrorContains(t, err, "satchel destroy 7 --force")
 			require.ErrorContains(t, err, "satchel up demo --take-over")
 			unlock, err := r.h.lock("demo")
 			require.NoError(t, err)
-			require.ErrorContains(t, r.destroy(7, true), "left alone", "a move is running")
+			require.ErrorContains(t, r.destroy("7", true), "left alone", "a move is running")
 			unlock()
 			require.Empty(t, p.destroyed)
 
-			require.NoError(t, r.destroy(7, true))
-			assert.Equal(t, []int64{7}, p.destroyed)
+			require.NoError(t, r.destroy("7", true))
+			assert.Equal(t, []string{"7"}, p.destroyed)
 			assert.Contains(t, r.out.String(), "since its last snapshot is lost")
 			assert.Contains(t, r.out.String(), "satchel up demo --take-over")
 		})
@@ -160,10 +160,10 @@ func TestDestroyForceSparesAnotherSessionsMachine(t *testing.T) {
 				require.NoError(t, session.SetLease(context.Background(), r.h.store, d,
 					session.Lease{Session: "other", Holder: "vast:9"}, ""))
 			}
-			p := &rentals{all: []vast.Instance{{ID: 9, Label: "satchel-other-0011aabb"}}}
+			p := &rentals{all: []compute.Instance{{ID: "9", Label: "satchel-other-0011aabb"}}}
 			r.h.rentals = p
 			for _, force := range []bool{false, true} {
-				err := r.destroy(9, force)
+				err := r.destroy("9", force)
 				assert.ErrorContains(t, err, `rented for session "other"`)
 				assert.ErrorContains(t, err, `the lease of session "demo"`)
 				assert.ErrorContains(t, err, "Vast console")
@@ -205,7 +205,7 @@ func TestTheWayOutIsNamed(t *testing.T) {
 		for _, takeOver := range []bool{false, true} {
 			r := newRig(t)
 			r.lease("vast:7")
-			r.h.rentals = rented{in: vast.Instance{ID: 7, Label: "satchel-demo-0badcafe", Status: "running"}}
+			r.h.rentals = rented{in: compute.Instance{ID: "7", Label: "satchel-demo-0badcafe", Status: "running"}}
 			check(r, "up", func(r *rig) error { return r.up(takeOver) })
 		}
 	}
@@ -272,9 +272,9 @@ func TestUpReconnectsAContainerRestartedByHand(t *testing.T) {
 // A second copy of a session that runs elsewhere must not get back on the tailnet.
 func TestUpNeverReconnectsAContainerOfASessionThatIsElsewhere(t *testing.T) {
 	for name, machine := range map[string]rented{
-		"running": {in: vast.Instance{ID: 7, Status: "running"}},
+		"running": {in: compute.Instance{ID: "7", Status: "running"}},
 		// Then only one that answers may be taken for the session.
-		"gone": {err: vast.ErrNoInstance},
+		"gone": {err: compute.ErrNoInstance},
 	} {
 		for _, takeOver := range []bool{false, true} {
 			r := newRig(t)
@@ -326,42 +326,42 @@ func TestCapsOfOneAccountAreAddedUp(t *testing.T) {
 
 // fleet is the machines on a Vast account.
 type fleet struct {
-	move.Provider
-	all []vast.Instance
+	compute.Provider
+	all []compute.Instance
 }
 
-func (f fleet) List(context.Context) ([]vast.Instance, error) { return f.all, nil }
-func (f fleet) Get(_ context.Context, id int64) (vast.Instance, error) {
+func (f fleet) List(context.Context) ([]compute.Instance, error) { return f.all, nil }
+func (f fleet) Get(_ context.Context, id string) (compute.Instance, error) {
 	for _, in := range f.all {
 		if in.ID == id {
 			return in, nil
 		}
 	}
-	return vast.Instance{}, vast.ErrNoInstance
+	return compute.Instance{}, compute.ErrNoInstance
 }
 
 // The host can have written the number of a machine that is gone into the lease,
 // or of another session's, while the one that it is runs on.
 func TestTakeOverLooksForTheMachineOfTheSession(t *testing.T) {
-	ours := vast.Instance{ID: 7, Label: "satchel-demo-0badcafe", Status: "running"}
-	dead := vast.Instance{ID: 7, Label: "satchel-demo-0badcafe", Status: "exited"}
-	others := vast.Instance{ID: 9, Label: "satchel-other-0011aabb", Status: "running"}
+	ours := compute.Instance{ID: "7", Label: "satchel-demo-0badcafe", Status: "running"}
+	dead := compute.Instance{ID: "7", Label: "satchel-demo-0badcafe", Status: "exited", Dead: true}
+	others := compute.Instance{ID: "9", Label: "satchel-other-0011aabb", Status: "running"}
 	for name, c := range map[string]struct {
 		lease   string
-		there   []vast.Instance
+		there   []compute.Instance
 		unknown bool // home has no record of a start
 		refusal string
 		says    string // if it is taken over
 	}{
-		"ours runs on":                  {"vast:999", []vast.Instance{ours}, false, "instance 7", ""},
-		"beside another's":              {"vast:9", []vast.Instance{ours, others}, false, "instance 7", ""},
+		"ours runs on":                  {"vast:999", []compute.Instance{ours}, false, "instance 7", ""},
+		"beside another's":              {"vast:9", []compute.Instance{ours, others}, false, "instance 7", ""},
 		"ours is gone":                  {"vast:999", nil, false, "", ""},
-		"only another's is there":       {"vast:9", []vast.Instance{others}, false, "", `"satchel-other-0011aabb"`},
+		"only another's is there":       {"vast:9", []compute.Instance{others}, false, "", `"satchel-other-0011aabb"`},
 		"as it should be":               {"vast:7", nil, false, "", ""},
 		"destroyed on satchel's advice": {"vast:7", nil, true, "", ""},
-		"no record, ours runs on":       {"vast:999", []vast.Instance{ours, others}, true, "`satchel destroy 7`", ""},
-		"no record, ours is dead":       {"vast:999", []vast.Instance{dead}, true, "", "WARNING: instance 7"},
-		"no record, the lease's is":     {"vast:7", []vast.Instance{ours}, true, "running", ""},
+		"no record, ours runs on":       {"vast:999", []compute.Instance{ours, others}, true, "`satchel destroy 7`", ""},
+		"no record, ours is dead":       {"vast:999", []compute.Instance{dead}, true, "", "WARNING: instance 7"},
+		"no record, the lease's is":     {"vast:7", []compute.Instance{ours}, true, "running", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)
@@ -391,7 +391,7 @@ func TestTakeOverLooksForTheMachineOfTheSession(t *testing.T) {
 func TestAStatusFromVastCannotSteerTheTerminal(t *testing.T) {
 	r := newRig(t)
 	r.lease("vast:7")
-	r.h.rentals = rented{in: vast.Instance{ID: 7, Status: "run\x1b[2Jning\nReady"}}
+	r.h.rentals = rented{in: compute.Instance{ID: "7", Status: "run\x1b[2Jning\nReady"}}
 	err := r.up(true)
 	assert.ErrorContains(t, err, `run\x1b[2Jning\nReady`)
 	assert.NotContains(t, err.Error(), "\x1b")
@@ -411,7 +411,7 @@ func TestTakeOverIsNotHeldUpByAMachineThatSatchelDidNotRent(t *testing.T) {
 			r := newRig(t)
 			r.lease("vast:77")
 			r.save(r.h.config.BaseImage)
-			r.h.rentals = fleet{all: []vast.Instance{{ID: 77, Label: label, Status: "running"}}}
+			r.h.rentals = fleet{all: []compute.Instance{{ID: "77", Label: label, Status: "running"}}}
 			err := r.up(true)
 			if refusals == nil {
 				require.NoError(t, err)
@@ -429,6 +429,6 @@ func TestTakeOverIsNotHeldUpByAMachineThatSatchelDidNotRent(t *testing.T) {
 	r := newRig(t)
 	r.lease("vast:77")
 	r.started("satchel-demo-0badcafe", "vast:77")
-	r.h.rentals = fleet{all: []vast.Instance{{ID: 77, Label: "my own server", Status: "running"}}}
+	r.h.rentals = fleet{all: []compute.Instance{{ID: "77", Label: "my own server", Status: "running"}}}
 	assert.ErrorContains(t, r.up(true), "not taken over")
 }

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"satchel/internal/provider/vast"
+	"satchel/internal/compute"
 	"satchel/internal/starts"
 )
 
@@ -43,7 +43,7 @@ func (v *toVast) rollBack(ctx context.Context, cause error) error {
 		m.say("The move failed (%s): %v\nRolling back; this can take a while.", v.step, cause)
 	}
 	// Before anything, so that a rollback that is killed is finished later.
-	if v.instance != 0 || v.unclear {
+	if v.instance != "" || v.unclear {
 		m.note(v.name, Undone{Instance: v.instance, Label: v.label})
 	}
 
@@ -90,26 +90,26 @@ func (v *toVast) restoreLease(ctx context.Context) error {
 
 func (v *toVast) destroyRented(ctx context.Context) error {
 	switch {
-	case v.instance != 0:
+	case v.instance != "":
 		return v.m.destroy(ctx, v.instance, v.label)
 	case v.unclear:
 		return v.m.destroyLabelled(ctx, v.label)
 	}
 	// Nothing was rented.
-	return v.m.Starts.Retire(ctx, v.name, v.m.Mesh.DeleteDevice, starts.Rented(0, v.label))
+	return v.m.Starts.Retire(ctx, v.name, v.m.Mesh.DeleteDevice, starts.Rented("", v.label))
 }
 
 // destroy ends a rented machine, trying again for a long while. label is its
 // label, or "" if that is not known.
-func (m *Mover) destroy(ctx context.Context, id int64, label string) error {
+func (m *Mover) destroy(ctx context.Context, id string, label string) error {
 	return m.destroyBy(ctx, id, label, func(ctx context.Context) error { return m.Provider.Destroy(ctx, id) })
 }
 
 // destroyBy is destroy with the call that ends the machine.
-func (m *Mover) destroyBy(ctx context.Context, id int64, label string, call func(ctx context.Context) error) error {
-	m.say("Destroying instance %d...", id)
+func (m *Mover) destroyBy(ctx context.Context, id string, label string, call func(ctx context.Context) error) error {
+	m.say("Destroying instance %s...", id)
 	refused := func(err error) bool { return vastRefused(err) || errors.Is(err, errNotOurs) }
-	err := m.persist(ctx, &patience{}, fmt.Sprintf("destroy instance %d", id), refused,
+	err := m.persist(ctx, &patience{}, fmt.Sprintf("destroy instance %s", id), refused,
 		func(ctx context.Context) error {
 			ctx, cancel := context.WithTimeout(ctx, cleanupWait)
 			defer cancel()
@@ -121,7 +121,7 @@ func (m *Mover) destroyBy(ctx context.Context, id int64, label string, call func
 	if err != nil {
 		return stillBilling(id, err)
 	}
-	m.say("Instance %d is destroyed.", id)
+	m.say("Instance %s is destroyed.", id)
 	m.ended(ctx, id, label)
 	return nil
 }
@@ -137,9 +137,9 @@ var errNoLabel = errors.New("Vast gives no label")
 // only one that was rented for the session is ended: home noted so when it rented
 // it, or its label says so. Not hearing the label is an error like any other, and
 // can be tried again, as is an answer without one.
-func (m *Mover) destroyLeased(ctx context.Context, id int64, session string) error {
+func (m *Mover) destroyLeased(ctx context.Context, id string, session string) error {
 	in, err := m.Provider.Get(ctx, id)
-	if errors.Is(err, vast.ErrNoInstance) {
+	if errors.Is(err, compute.ErrNoInstance) {
 		return nil
 	}
 	if err != nil {
@@ -153,9 +153,9 @@ func (m *Mover) destroyLeased(ctx context.Context, id int64, session string) err
 	switch {
 	case slices.ContainsFunc(all, starts.Rented(id, "")) || ok && name == session:
 	case in.Label == "":
-		return fmt.Errorf("%w for instance %d, so it is not known whether it was rented for %q", errNoLabel, id, session)
+		return fmt.Errorf("%w for instance %s, so it is not known whether it was rented for %q", errNoLabel, id, session)
 	default:
-		return fmt.Errorf("instance %d, which the session's lease names, was not destroyed: %w, as its label in Vast is %q "+
+		return fmt.Errorf("instance %s, which the session's lease names, was not destroyed: %w, as its label in Vast is %q "+
 			"and not %s%s-<8 hex digits>.\nThe machine that the session was on may still be billing: look for it in the "+
 			"Vast console and end it there. `satchel ls` also lists the rented machines of satchel's that no session holds",
 			id, errNotOurs, in.Label, labelPrefix, session)
@@ -166,7 +166,7 @@ func (m *Mover) destroyLeased(ctx context.Context, id int64, session string) err
 // ended forgets the agent of a rented machine that is gone, and deletes its
 // device, which a host can keep alive elsewhere. The number is no other machine's,
 // so any session's may be looked at. What fails is tried again by Sweep.
-func (m *Mover) ended(ctx context.Context, id int64, label string) {
+func (m *Mover) ended(ctx context.Context, id string, label string) {
 	ctx, cancel := context.WithTimeout(ctx, cleanupWait)
 	defer cancel()
 	all, err := m.Starts.All()
@@ -175,7 +175,7 @@ func (m *Mover) ended(ctx context.Context, id int64, label string) {
 		failed = append(failed, m.retire(ctx, name, starts.Rented(id, label)))
 	}
 	if err := errors.Join(append(failed, err)...); err != nil {
-		m.say("WARNING: could not clear up after the agent of instance %d, which the next move or `satchel up` "+
+		m.say("WARNING: could not clear up after the agent of instance %s, which the next move or `satchel up` "+
 			"tries again: %v", id, err)
 	}
 }
@@ -210,7 +210,7 @@ func (m *Mover) sweep(ctx context.Context, name string) error {
 	}
 	return m.retire(ctx, name, func(st starts.Start) bool {
 		return earlier(st) &&
-			!slices.ContainsFunc(there, func(in vast.Instance) bool { return starts.Rented(in.ID, in.Label)(st) })
+			!slices.ContainsFunc(there, func(in compute.Instance) bool { return starts.Rented(in.ID, in.Label)(st) })
 	})
 }
 

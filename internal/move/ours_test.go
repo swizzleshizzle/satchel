@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"satchel/internal/provider/vast"
+	"satchel/internal/compute"
 )
 
 // forgetsTheRental loses home's own note of the rented machine during the move:
@@ -104,8 +104,8 @@ func TestToLocalWithoutAnAnswerAboutTheMachine(t *testing.T) {
 		want string // of the error, or none
 	}{
 		"no answer":     {errNoAnswer, "satchel destroy 7"},
-		"a refused key": {vast.ErrAuth, "end it in the Vast console"},
-		"gone already":  {vast.ErrNoInstance, ""},
+		"a refused key": {compute.ErrAuth, "end it in the Vast console"},
+		"gone already":  {compute.ErrNoInstance, ""},
 	} {
 		w := newWorld(t).rented()
 		w.fail("get 7", c.err)
@@ -164,11 +164,11 @@ func TestDestroyEndsAMachineThatHomeStarted(t *testing.T) {
 		t.Run(label, func(t *testing.T) {
 			w := newWorld(t).rented()
 			w.labels[rentedID] = label
-			held := map[int64][]string{rentedID: {"demo"}}
+			held := map[string][]string{rentedID: {"demo"}}
 			require.ErrorContains(t, w.m.DestroyStray(ctx, rentedID, held, false), "runs on instance 7")
 			// Whatever lease names it, it is demo's.
 			for _, held := range [][]string{{"other"}, {"demo", "other"}} {
-				err := w.m.DestroyStray(ctx, rentedID, map[int64][]string{rentedID: held}, true)
+				err := w.m.DestroyStray(ctx, rentedID, map[string][]string{rentedID: held}, true)
 				require.ErrorContains(t, err, `was rented for session "demo", but the lease of session "other" names it`)
 			}
 			w.hasNot("destroy 7")
@@ -181,14 +181,14 @@ func TestDestroyEndsAMachineThatHomeStarted(t *testing.T) {
 	w := newWorld(t).rented()
 	w.labels[rentedID] = "satchel-other-0badcafe"
 	for _, name := range []string{"demo", "other"} {
-		require.ErrorContains(t, w.m.DestroyStray(ctx, rentedID, map[int64][]string{rentedID: {name}}, true), "Nothing was destroyed")
+		require.ErrorContains(t, w.m.DestroyStray(ctx, rentedID, map[string][]string{rentedID: {name}}, true), "Nothing was destroyed")
 	}
 	w.hasNot("destroy 7")
 
 	w = newWorld(t).rented()
 	w.labels[rentedID] = ""
 	require.NoError(t, w.m.Starts.Remove("demo", "satchel-demo-0badcafe"))
-	err := w.m.DestroyStray(ctx, rentedID, map[int64][]string{rentedID: {"demo"}}, true)
+	err := w.m.DestroyStray(ctx, rentedID, map[string][]string{rentedID: {"demo"}}, true)
 	require.ErrorContains(t, err, "not rented by satchel")
 	assert.ErrorContains(t, err, "Vast console")
 	w.hasNot("destroy 7")

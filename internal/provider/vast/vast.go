@@ -19,21 +19,25 @@ import (
 	"strings"
 	"time"
 
+	"satchel/internal/compute"
 	"satchel/internal/config"
 	"satchel/internal/proof"
 )
 
+// These match the errors of the same names in compute, and say whose they are.
 var (
-	// ErrOfferGone means nothing was rented and another offer may work.
-	ErrOfferGone = errors.New("vast: the offer is gone")
-	// ErrCreateUnclear means a machine may be running and billing: the caller
-	// must look for the label.
-	ErrCreateUnclear = errors.New("vast: a machine may or may not have been rented")
-	// ErrNoInstance means the instance no longer exists.
-	ErrNoInstance = errors.New("vast: no such instance")
-	// ErrAuth means Vast did not accept the API key.
-	ErrAuth = errors.New("vast: the API key was not accepted")
+	errOfferGone     = said{compute.ErrOfferGone}
+	errCreateUnclear = said{compute.ErrCreateUnclear}
+	errNoInstance    = said{compute.ErrNoInstance}
+	errAuth          = said{compute.ErrAuth}
 )
+
+type said struct{ error }
+
+func (e said) Error() string { return "vast: " + e.error.Error() }
+func (e said) Unwrap() error { return e.error }
+
+var _ compute.Provider = (*Client)(nil)
 
 const (
 	// hostingDatacenter is Vast's hosting_type for datacenter machines.
@@ -43,121 +47,34 @@ const (
 	minInetDownMbps = 200
 	searchLimit     = 64
 	maxOnstart      = 4048
-	labelPrefix     = "satchel-"
 	maxBody         = 8 << 20
 	maxMessage      = 200
 	// At 25 instances a page, far more than an account here would hold.
 	maxPages = 100
-
-	envBinURL  = "SATCHEL_BIN_URL"
-	envAuthKey = "TS_AUTHKEY"
 )
 
-var (
-	allowedEnv = []string{envBinURL, envAuthKey, "SATCHEL_SESSION", "SATCHEL_HOSTNAME", proof.Env}
-	envName    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-)
+var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// Query says which offers are wanted. A zero field means no such filter, except
-// NumGPUs, where 0 means 1, and DiskGB, which must be positive.
-type Query struct {
-	GPUName                              string
-	NumGPUs                              int
-	MaxDPH                               float64
-	MinCUDA                              float64
-	DiskGB, MinComputeCap, MaxComputeCap int
-}
-
-// Offer is a machine that can be rented. DPH is dollars per hour.
-type Offer struct {
-	ID         int64
-	GPUName    string
-	NumGPUs    int
-	DPH        float64
-	Datacenter bool
-	CUDAMax    float64
-	ComputeCap int
-	// DownPerGB and UpPerGB are dollars per GB moved, -1 if unknown. They are not
-	// part of DPH.
-	DownPerGB, UpPerGB float64
-}
-
-// CreateRequest describes the instance to rent.
-type CreateRequest struct {
-	Image          string
-	DiskGB         int
-	Label, Onstart string
-	Env            map[string]string
-}
-
-// Instance is a rented machine.
-type Instance struct {
+// wireInstance is a rented machine as Vast describes it.
+type wireInstance struct {
 	ID     int64   `json:"id"`
 	Label  string  `json:"label"`
 	Status string  `json:"actual_status"`
 	DPH    float64 `json:"dph_total"`
 }
 
-// Dead reports a status that the Vast docs say never reaches running.
-func (i Instance) Dead() bool {
-	switch i.Status {
+func (w wireInstance) instance() compute.Instance {
+	return compute.Instance{ID: strconv.FormatInt(w.ID, 10), Label: w.Label, Status: w.Status, Dead: dead(w.Status), DPH: w.DPH}
+}
+
+// dead reports a status that the Vast docs say never reaches running.
+func dead(status string) bool {
+	switch status {
 	case "exited", "unknown", "offline":
 		return true
 	}
 	return false
 }
-
-// Onstart is the script a rented machine runs to start the satchel agent. sum is
-// the SHA-256, in hex, of the only binary that it may run.
-func Onstart(sum string) string {
-	return strings.Replace(onstart, "SUM", sum, 1)
-}
-
-// The base image may have none of the tools but python. What they print is
-// thrown away, as it can hold the link, which is a credential. The binary is
-// checked before it is run: every machine rented before had the key to the
-// bucket it comes from.
-const onstart = `bin=/opt/satchel/satchel
-mkdir -p /opt/satchel
-py=python3
-command -v $py >/dev/null 2>&1 || py=python
-get() {
-  if command -v curl; then curl -fsSL "$SATCHEL_BIN_URL" -o "$1"
-  elif command -v wget; then wget -q -O "$1" "$SATCHEL_BIN_URL"
-  else
-    $py -c 'import os, sys
-try:
-    from urllib.request import urlopen
-except ImportError:
-    from urllib2 import urlopen
-open(sys.argv[1], "wb").write(urlopen(os.environ["SATCHEL_BIN_URL"]).read())' "$1"
-  fi
-} >/dev/null 2>&1
-right() {
-  if command -v sha256sum; then sum=$(sha256sum <"$1")
-  else sum=$($py -c 'import hashlib, sys
-print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1")
-  fi
-  [ "${sum%% *}" = "SUM" ]
-} >/dev/null 2>&1
-# A restarted machine has the binary, and its link may have expired.
-if ! right $bin; then
-  n=0
-  until get $bin.part && right $bin.part; do
-    n=$((n+1))
-    [ $n -ge 5 ] && break
-    sleep 5
-  done
-  [ $n -lt 5 ] && mv $bin.part $bin
-fi
-if ! right $bin; then
-  echo "satchel: could not download the home machine's satchel binary (its checksum has to match), so the agent was not started" >>/var/log/satchel.log
-elif chmod +x $bin && $bin --help >/dev/null 2>&1; then
-  nohup $bin agent serve >/var/log/satchel.log 2>&1 &
-else
-  echo "satchel: the satchel binary does not run here, so the agent was not started" >>/var/log/satchel.log
-fi
-`
 
 // envString renders env as Vast wants it: one string of Docker flags.
 func envString(env map[string]string) (string, error) {
@@ -268,7 +185,7 @@ func parseRefusal(data []byte) refusal {
 func authRefused(data []byte) bool { return parseRefusal(data).Error == "auth_error" }
 
 // statusError describes a refused request, with Vast's own message unless that
-// repeats the API key or one of the other secrets. It matches ErrAuth if the key
+// repeats the API key or one of the other secrets. It matches errAuth if the key
 // was not accepted.
 func (c *Client) statusError(status int, data []byte, secrets ...string) error {
 	answer := parseRefusal(data)
@@ -292,7 +209,7 @@ func (c *Client) statusError(status int, data []byte, secrets ...string) error {
 		err = fmt.Errorf("status %d: %q", status, msg)
 	}
 	if authRefused(data) {
-		err = fmt.Errorf("%w: %w", ErrAuth, err)
+		err = fmt.Errorf("%w: %w", errAuth, err)
 	}
 	return err
 }
@@ -300,7 +217,7 @@ func (c *Client) statusError(status int, data []byte, secrets ...string) error {
 type filter map[string]any
 
 // Search returns the offers matching q, cheapest first.
-func (c *Client) Search(ctx context.Context, q Query) ([]Offer, error) {
+func (c *Client) Search(ctx context.Context, q compute.Need) ([]compute.Offer, error) {
 	if q.DiskGB <= 0 {
 		return nil, fmt.Errorf("search offers: disk size must be positive, not %d GB", q.DiskGB)
 	}
@@ -360,13 +277,13 @@ func (c *Client) Search(ctx context.Context, q Query) ([]Offer, error) {
 	if answer.Offers == nil {
 		return nil, fmt.Errorf("search offers: no offer list: %w", c.statusError(status, data))
 	}
-	var offers []Offer
+	var offers []compute.Offer
 	for _, w := range answer.Offers {
 		if o, ok := w.match(q); ok {
 			offers = append(offers, o)
 		}
 	}
-	slices.SortStableFunc(offers, func(a, b Offer) int { return cmp.Compare(a.DPH, b.DPH) })
+	slices.SortStableFunc(offers, func(a, b compute.Offer) int { return cmp.Compare(a.DPH, b.DPH) })
 	return offers, nil
 }
 
@@ -389,7 +306,7 @@ type wireOffer struct {
 
 // match applies every filter again, so that a filter Vast renames or ignores
 // cannot rent a machine that is unsuitable or too expensive.
-func (w wireOffer) match(q Query) (Offer, bool) {
+func (w wireOffer) match(q compute.Need) (compute.Offer, bool) {
 	// Without a price an offer would look free.
 	if w.ID == nil || *w.ID <= 0 || w.DPH == nil || *w.DPH <= 0 ||
 		w.InetDown == nil || *w.InetDown < minInetDownMbps ||
@@ -398,9 +315,9 @@ func (w wireOffer) match(q Query) (Offer, bool) {
 		w.Verification == nil || *w.Verification != verified ||
 		w.Rentable == nil || !*w.Rentable ||
 		w.NumGPUs == nil || *w.NumGPUs != q.NumGPUs {
-		return Offer{}, false
+		return compute.Offer{}, false
 	}
-	o := Offer{ID: *w.ID, NumGPUs: *w.NumGPUs, DPH: *w.DPH, Datacenter: true, DownPerGB: -1, UpPerGB: -1}
+	o := compute.Offer{ID: strconv.FormatInt(*w.ID, 10), NumGPUs: *w.NumGPUs, DPH: *w.DPH, Datacenter: true, DownPerGB: -1, UpPerGB: -1}
 	if w.DownCost != nil {
 		o.DownPerGB = *w.DownCost
 	}
@@ -422,28 +339,32 @@ func (w wireOffer) match(q Query) (Offer, bool) {
 		q.MinCUDA != 0 && (w.CUDAMax == nil || o.CUDAMax < q.MinCUDA),
 		q.MinComputeCap != 0 && (w.ComputeCap == nil || o.ComputeCap < q.MinComputeCap),
 		q.MaxComputeCap != 0 && (w.ComputeCap == nil || o.ComputeCap > q.MaxComputeCap):
-		return Offer{}, false
+		return compute.Offer{}, false
 	}
 	return o, true
 }
 
 // Create rents offerID and returns the instance ID. It never tries twice.
-func (c *Client) Create(ctx context.Context, offerID int64, r CreateRequest) (int64, error) {
-	fail := func(err error) (int64, error) {
-		return 0, fmt.Errorf("rent offer %d: %w", offerID, err)
+func (c *Client) Create(ctx context.Context, offerID string, r compute.Machine) (string, error) {
+	fail := func(err error) (string, error) {
+		return "", fmt.Errorf("rent offer %s: %w", offerID, err)
+	}
+	offer, err := compute.Number(offerID)
+	if err != nil {
+		return fail(err)
 	}
 	// A rental without our label could not be found again.
-	if !strings.HasPrefix(r.Label, labelPrefix) {
-		return fail(fmt.Errorf("label %q does not start with %q", r.Label, labelPrefix))
+	if !strings.HasPrefix(r.Label, compute.LabelPrefix) {
+		return fail(fmt.Errorf("label %q does not start with %q", r.Label, compute.LabelPrefix))
 	}
 	if r.DiskGB <= 0 {
 		return fail(fmt.Errorf("disk size must be positive, not %d GB", r.DiskGB))
 	}
-	if len(r.Onstart) > maxOnstart {
+	if len(r.Script) > maxOnstart {
 		return fail(fmt.Errorf("onstart script is longer than %d characters", maxOnstart))
 	}
 	for k := range r.Env {
-		if !slices.Contains(allowedEnv, k) {
+		if !slices.Contains(compute.AllowedEnv, k) {
 			return fail(fmt.Errorf("env key %q may not be sent to Vast", k))
 		}
 	}
@@ -464,11 +385,11 @@ func (c *Client) Create(ctx context.Context, offerID int64, r CreateRequest) (in
 		Onstart       string `json:"onstart"`
 		Env           string `json:"env"`
 		CancelUnavail bool   `json:"cancel_unavail"`
-	}{r.Image, r.DiskGB, r.Label, r.Onstart, env, true})
+	}{r.Image, r.DiskGB, r.Label, r.Script, env, true})
 	if err != nil {
 		return fail(err)
 	}
-	req, err := c.request(ctx, http.MethodPut, fmt.Sprintf("/api/v0/asks/%d/", offerID), body)
+	req, err := c.request(ctx, http.MethodPut, "/api/v0/asks/"+offer+"/", body)
 	if err != nil {
 		return fail(err)
 	}
@@ -482,15 +403,15 @@ func (c *Client) Create(ctx context.Context, offerID int64, r CreateRequest) (in
 		strings.Contains(parseRefusal(data).Msg, "no_such_ask")
 	switch {
 	case status == http.StatusGone || noSuchAsk:
-		return fail(ErrOfferGone)
+		return fail(errOfferGone)
 	case status >= 400 && status < 500 && status != http.StatusRequestTimeout:
-		return fail(c.statusError(status, data, r.Env[envAuthKey], r.Env[envBinURL], r.Env[proof.Env]))
+		return fail(c.statusError(status, data, r.Env[compute.EnvAuthKey], r.Env[compute.EnvBinURL], r.Env[proof.Env]))
 	}
 	if ctxErr := ctx.Err(); err != nil && ctxErr != nil {
-		return fail(fmt.Errorf("%w: %w: %w", ErrCreateUnclear, ctxErr, err))
+		return fail(fmt.Errorf("%w: %w: %w", errCreateUnclear, ctxErr, err))
 	}
 	if err != nil {
-		return fail(fmt.Errorf("%w: %w", ErrCreateUnclear, err))
+		return fail(fmt.Errorf("%w: %w", errCreateUnclear, err))
 	}
 	var answer struct {
 		Success     bool  `json:"success"`
@@ -498,21 +419,23 @@ func (c *Client) Create(ctx context.Context, offerID int64, r CreateRequest) (in
 	}
 	if status >= 200 && status < 300 {
 		if err := json.Unmarshal(data, &answer); err == nil && answer.Success && answer.NewContract > 0 {
-			return answer.NewContract, nil
+			return strconv.FormatInt(answer.NewContract, 10), nil
 		}
 	}
-	return fail(fmt.Errorf("%w: %w", ErrCreateUnclear,
-		c.statusError(status, data, r.Env[envAuthKey], r.Env[envBinURL], r.Env[proof.Env])))
+	return fail(fmt.Errorf("%w: %w", errCreateUnclear,
+		c.statusError(status, data, r.Env[compute.EnvAuthKey], r.Env[compute.EnvBinURL], r.Env[proof.Env])))
 }
 
-func instancePath(id int64) string {
-	return "/api/v0/instances/" + strconv.FormatInt(id, 10) + "/"
-}
+func instancePath(id string) string { return "/api/v0/instances/" + id + "/" }
 
-// Get returns one instance, or ErrNoInstance once it no longer exists.
-func (c *Client) Get(ctx context.Context, id int64) (Instance, error) {
-	fail := func(err error) (Instance, error) {
-		return Instance{}, fmt.Errorf("get instance %d: %w", id, err)
+// Get returns one instance, or errNoInstance once it no longer exists.
+func (c *Client) Get(ctx context.Context, id string) (compute.Instance, error) {
+	fail := func(err error) (compute.Instance, error) {
+		return compute.Instance{}, fmt.Errorf("get instance %s: %w", id, err)
+	}
+	id, err := compute.Number(id)
+	if err != nil {
+		return fail(err)
 	}
 	status, data, err := c.read(ctx, http.MethodGet, instancePath(id), nil)
 	if err != nil {
@@ -529,22 +452,22 @@ func (c *Client) Get(ctx context.Context, id int64) (Instance, error) {
 		return fail(fmt.Errorf("decode the answer: %w", err))
 	}
 	if string(answer.Instances) == "null" {
-		return fail(ErrNoInstance)
+		return fail(errNoInstance)
 	}
-	var in Instance
+	var in wireInstance
 	if err := json.Unmarshal(answer.Instances, &in); err != nil {
 		return fail(fmt.Errorf("decode the answer: %w", err))
 	}
-	if in.ID != id {
+	if strconv.FormatInt(in.ID, 10) != id {
 		return fail(fmt.Errorf("the answer is about instance %d", in.ID))
 	}
-	return in, nil
+	return in.instance(), nil
 }
 
 // List returns every instance on the account, or an error: a partial list could
 // hide a machine that is billing.
-func (c *Client) List(ctx context.Context) ([]Instance, error) {
-	var all []Instance
+func (c *Client) List(ctx context.Context) ([]compute.Instance, error) {
+	var all []compute.Instance
 	path := "/api/v1/instances/"
 	seen := map[string]bool{}
 	for pages := 1; ; pages++ {
@@ -556,7 +479,7 @@ func (c *Client) List(ctx context.Context) ([]Instance, error) {
 			return nil, fmt.Errorf("list instances: %w", c.statusError(status, data))
 		}
 		var page struct {
-			Instances []Instance      `json:"instances"`
+			Instances []wireInstance  `json:"instances"`
 			NextToken json.RawMessage `json:"next_token"`
 		}
 		if err := json.Unmarshal(data, &page); err != nil {
@@ -566,7 +489,9 @@ func (c *Client) List(ctx context.Context) ([]Instance, error) {
 		if page.Instances == nil || page.NextToken == nil {
 			return nil, errors.New("list instances: the answer lacks instances or next_token")
 		}
-		all = append(all, page.Instances...)
+		for _, in := range page.Instances {
+			all = append(all, in.instance())
+		}
 		if string(page.NextToken) == "null" {
 			return all, nil
 		}
@@ -589,9 +514,13 @@ func (c *Client) List(ctx context.Context) ([]Instance, error) {
 // confirmed that the instance is gone, because until then it may still bill; one
 // that was already gone is not an error. It deletes once; retrying is up to the
 // caller.
-func (c *Client) Destroy(ctx context.Context, id int64) error {
+func (c *Client) Destroy(ctx context.Context, id string) error {
 	fail := func(err error) error {
-		return fmt.Errorf("destroy instance %d: %w", id, err)
+		return fmt.Errorf("destroy instance %s: %w", id, err)
+	}
+	id, err := compute.Number(id)
+	if err != nil {
+		return fail(err)
 	}
 	req, err := c.request(ctx, http.MethodDelete, instancePath(id), nil)
 	if err != nil {
@@ -614,7 +543,7 @@ func (c *Client) Destroy(ctx context.Context, id int64) error {
 
 	_, getErr := c.Get(ctx, id)
 	switch {
-	case errors.Is(getErr, ErrNoInstance):
+	case errors.Is(getErr, errNoInstance):
 		return nil
 	case getErr == nil:
 		getErr = errors.New("the instance still exists")

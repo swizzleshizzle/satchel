@@ -12,9 +12,9 @@ import (
 
 	"satchel/internal/agent"
 	"satchel/internal/backend"
+	"satchel/internal/compute"
 	"satchel/internal/job"
 	"satchel/internal/move"
-	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
 	"satchel/internal/store"
@@ -22,24 +22,24 @@ import (
 
 // vastFake records what is destroyed.
 type vastFake struct {
-	move.Provider
-	destroyed *[]int64
+	compute.Provider
+	destroyed *[]string
 }
 
-func (v vastFake) Get(context.Context, int64) (vast.Instance, error) {
-	return vast.Instance{ID: 7, Status: "running"}, nil
+func (v vastFake) Get(context.Context, string) (compute.Instance, error) {
+	return compute.Instance{ID: "7", Status: "running"}, nil
 }
-func (v vastFake) List(context.Context) ([]vast.Instance, error) {
-	return []vast.Instance{{ID: 7, Label: "satchel-demo-0011aabb"}}, nil
+func (v vastFake) List(context.Context) ([]compute.Instance, error) {
+	return []compute.Instance{{ID: "7", Label: "satchel-demo-0011aabb"}}, nil
 }
-func (v vastFake) Destroy(_ context.Context, id int64) error {
+func (v vastFake) Destroy(_ context.Context, id string) error {
 	*v.destroyed = append(*v.destroyed, id)
 	return nil
 }
 
 // leftover is a rig after a rollback that neither wrote the lease back nor
 // destroyed the machine, whose agent is still under the other name.
-func leftover(t *testing.T) (*rig, *[]int64) {
+func leftover(t *testing.T) (*rig, *[]string) {
 	r := newRig(t)
 	r.lease("vast:7")
 	r.state = runtime.State{Status: "running", Image: "img:1"}
@@ -47,7 +47,7 @@ func leftover(t *testing.T) (*rig, *[]int64) {
 		"satchel-demo":          {State: "ready", Hostname: "satchel-demo", Holder: "local"},
 		"satchel-demo-incoming": {State: "ready", Hostname: "satchel-demo-incoming", Holder: "vast:7"},
 	}
-	destroyed := &[]int64{}
+	destroyed := &[]string{}
 	r.h.rentals = vastFake{destroyed: destroyed}
 	require.NoError(t, os.MkdirAll(filepath.Join(r.h.dir, "undone"), 0o700))
 	require.NoError(t, os.WriteFile(noted(r), []byte(`{"instance":7,"label":"satchel-demo-0011aabb"}`), 0o600))
@@ -67,7 +67,7 @@ func TestCommandsFinishAnUnfinishedRollback(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r, destroyed := leftover(t)
 			require.NoError(t, run(r))
-			assert.Equal(t, []int64{7}, *destroyed)
+			assert.Equal(t, []string{"7"}, *destroyed)
 			assert.Equal(t, "local", r.holder())
 			assert.Empty(t, r.promoted)
 			assert.NotContains(t, r.forgot, "satchel-demo")
@@ -80,8 +80,8 @@ func TestCommandsFinishAnUnfinishedRollback(t *testing.T) {
 func TestDestroyEndsTheMachineARollbackLeft(t *testing.T) {
 	r, destroyed := leftover(t)
 	require.NoError(t, runDestroy(context.Background(), &r.out, r.h.config, r.h.dir,
-		move.Stored{Store: r.h.store, Domain: r.h.domain}, r.h.rentals, r, r.h.tailnet, 7, false))
-	assert.Contains(t, *destroyed, int64(7))
+		move.Stored{Store: r.h.store, Domain: r.h.domain}, r.h.rentals, r, r.h.tailnet, "7", false))
+	assert.Contains(t, *destroyed, "7")
 	assert.Equal(t, "local", r.holder())
 }
 
@@ -116,7 +116,7 @@ func TestUpTakeOverWritesTheLeaseToEveryReplica(t *testing.T) {
 func TestNothingNamesRemovalOfAContainerThatMayHoldTheWork(t *testing.T) {
 	r := newRig(t)
 	r.lease("vast:7")
-	r.h.rentals = rented{err: vast.ErrNoInstance}
+	r.h.rentals = rented{err: compute.ErrNoInstance}
 	r.state = runtime.State{Status: "exited", Image: "img:1"}
 	err := r.up(true)
 	require.ErrorContains(t, err, "rename satchel-demo")

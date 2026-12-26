@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"satchel/internal/compat"
+	"satchel/internal/compute"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
 	"satchel/internal/proof"
-	"satchel/internal/provider/vast"
 	"satchel/internal/session"
 	"satchel/internal/starts"
 )
@@ -38,22 +38,22 @@ type toVast struct {
 	image, label string
 	replicas     []config.ReplicaConfig // as the home agent has them
 	facts        compat.Facts
-	offers       []vast.Offer
-	offer        vast.Offer // the one rented
+	offers       []compute.Offer
+	offer        compute.Offer // the one rented
 	disk         int
 
 	wasRunning, pauseTried, minted, unclear bool
 	// leaseTried is that the lease write failed, maybe part way.
 	leaseTried bool
-	query      vast.Query
+	query      compute.Need
 	saved      string // the snapshot the host has to restore
 	size       int64  // of its files, or -1 if that is not known
-	instance   int64  // 0 if none is known to exist
+	instance   string // "" if none is known to exist
 	host       AgentAPI
 }
 
 // ToVast moves the session from this machine to a rented one.
-func (m *Mover) ToVast(ctx context.Context, name string, q vast.Query) error {
+func (m *Mover) ToVast(ctx context.Context, name string, q compute.Need) error {
 	v := &toVast{m: m, name: name}
 	if q.DiskGB == 0 {
 		q.DiskGB = m.Cfg.DiskGB
@@ -74,7 +74,7 @@ func (m *Mover) ToVast(ctx context.Context, name string, q vast.Query) error {
 	return m.clean(v.handOver(context.WithoutCancel(ctx)))
 }
 
-func (v *toVast) prepare(ctx context.Context, q vast.Query) error {
+func (v *toVast) prepare(ctx context.Context, q compute.Need) error {
 	m := v.m
 	var err error
 	if v.keys, err = m.Data.Keys(v.name); err != nil {
@@ -216,7 +216,7 @@ func (v *toVast) upToLease(ctx context.Context) error {
 }
 
 // holder is the rented machine as the lease names it.
-func (v *toVast) holder() string { return fmt.Sprintf("vast:%d", v.instance) }
+func (v *toVast) holder() string { return compute.Holder(v.instance) }
 
 // setUpHost brings the session onto the rented machine.
 func (v *toVast) setUpHost(ctx context.Context, secrets secretFiles) error {
@@ -276,11 +276,11 @@ func (v *toVast) rent(ctx context.Context) error {
 		return err
 	}
 	// Nothing long-lived: what the host needs besides goes over the tailnet.
-	return m.rentFirst(ctx, v, v.offers, vast.CreateRequest{
-		Image: v.image, DiskGB: v.disk, Label: v.label, Onstart: vast.Onstart(program.Sum),
+	return m.rentFirst(ctx, v, v.offers, compute.Machine{
+		Image: v.image, DiskGB: v.disk, Label: v.label, Script: compute.StartScript(program.Sum),
 		Env: map[string]string{
-			"SATCHEL_BIN_URL": program.URL, "TS_AUTHKEY": key,
-			"SATCHEL_SESSION": v.name, "SATCHEL_HOSTNAME": containerName(v.name) + incoming, proof.Env: string(secret),
+			compute.EnvBinURL: program.URL, compute.EnvAuthKey: key,
+			compute.EnvSession: v.name, compute.EnvHostname: containerName(v.name) + incoming, proof.Env: string(secret),
 		},
 	}, v.size)
 }
@@ -297,10 +297,10 @@ func (v *toVast) watched(ctx context.Context, use func(ctx context.Context) erro
 		for m.sleep(ctx, watchEvery) == nil && ctx.Err() == nil {
 			// Any other failure says nothing: the waits have their own limits.
 			switch in, err := m.Provider.Get(ctx, v.instance); {
-			case errors.Is(err, vast.ErrNoInstance):
+			case errors.Is(err, compute.ErrNoInstance):
 				dead = err
-			case err == nil && in.Dead():
-				dead = fmt.Errorf("instance %d is %s, so it cannot be used", v.instance, in.Status)
+			case err == nil && in.Dead:
+				dead = fmt.Errorf("instance %s is %s, so it cannot be used", v.instance, in.Status)
 			default:
 				continue
 			}
@@ -352,10 +352,10 @@ func (v *toVast) handOver(ctx context.Context) error {
 		m.warnCPU(host)
 	}
 	if len(failed) > 0 {
-		return fmt.Errorf("the session has moved to instance %d, which is billing, but not everything was done: %w",
+		return fmt.Errorf("the session has moved to instance %s, which is billing, but not everything was done: %w",
 			v.instance, errors.Join(failed...))
 	}
-	m.say("Session %q now runs on instance %d (%s, $%.3f/hr), billing until you move it back with "+
+	m.say("Session %q now runs on instance %s (%s, $%.3f/hr), billing until you move it back with "+
 		"`satchel move %s --to local`.\nReach it with: ssh root@%s", v.name, v.instance, v.offer.GPUName, v.offer.DPH, v.name, name)
 	return nil
 }

@@ -14,9 +14,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"satchel/internal/compute"
 	"satchel/internal/job"
 	"satchel/internal/move"
-	"satchel/internal/provider/vast"
 	"satchel/internal/starts"
 )
 
@@ -97,14 +97,14 @@ func TestMoveLogIsPrivate(t *testing.T) {
 
 // rentals is a provider with fixed instances.
 type rentals struct {
-	move.Provider
-	all       []vast.Instance
-	destroyed []int64
+	compute.Provider
+	all       []compute.Instance
+	destroyed []string
 	err       error
 }
 
-func (r *rentals) List(context.Context) ([]vast.Instance, error) { return r.all, r.err }
-func (r *rentals) Destroy(_ context.Context, id int64) error {
+func (r *rentals) List(context.Context) ([]compute.Instance, error) { return r.all, r.err }
+func (r *rentals) Destroy(_ context.Context, id string) error {
 	r.destroyed = append(r.destroyed, id)
 	return nil
 }
@@ -113,7 +113,7 @@ func TestStraysAreWarnedOfAndDestroyedOnRequest(t *testing.T) {
 	r := newRig(t)
 	r.lease("vast:1")
 	stored := move.Stored{Store: r.h.store, Domain: r.h.domain}
-	p := &rentals{all: []vast.Instance{{ID: 1, Label: "satchel-demo-11111111"}, {ID: 2, Label: "satchel-demo-22222222"}}}
+	p := &rentals{all: []compute.Instance{{ID: "1", Label: "satchel-demo-11111111"}, {ID: "2", Label: "satchel-demo-22222222"}}}
 
 	var warned bytes.Buffer
 	r.h.warnStrays(context.Background(), &warned, "", stored, p)
@@ -121,9 +121,9 @@ func TestStraysAreWarnedOfAndDestroyedOnRequest(t *testing.T) {
 	assert.NotContains(t, warned.String(), "rented machine 1 ")
 
 	var out bytes.Buffer
-	require.Error(t, runDestroy(context.Background(), &out, r.h.config, r.h.dir, stored, p, r, r.h.tailnet, 1, false))
-	require.NoError(t, runDestroy(context.Background(), &out, r.h.config, r.h.dir, stored, p, r, r.h.tailnet, 2, false))
-	assert.Equal(t, []int64{2}, p.destroyed)
+	require.Error(t, runDestroy(context.Background(), &out, r.h.config, r.h.dir, stored, p, r, r.h.tailnet, "1", false))
+	require.NoError(t, runDestroy(context.Background(), &out, r.h.config, r.h.dir, stored, p, r, r.h.tailnet, "2", false))
+	assert.Equal(t, []string{"2"}, p.destroyed)
 
 	p.err = errors.New("vast is down")
 	warned.Reset()
@@ -136,7 +136,7 @@ func TestTheMachineOfARunningMoveIsNoStray(t *testing.T) {
 	r := newRig(t)
 	r.lease("local")
 	stored := move.Stored{Store: r.h.store, Domain: r.h.domain}
-	p := &rentals{all: []vast.Instance{{ID: 2, Label: "satchel-demo-22222222"}, {ID: 3, Label: "satchel-other-33333333"}}}
+	p := &rentals{all: []compute.Instance{{ID: "2", Label: "satchel-demo-22222222"}, {ID: "3", Label: "satchel-other-33333333"}}}
 	warned := func(own string) string {
 		var out bytes.Buffer
 		r.h.warnStrays(context.Background(), &out, own, stored, p)
@@ -163,7 +163,7 @@ type goneRentals struct {
 	asked int
 }
 
-func (g *goneRentals) List(context.Context) ([]vast.Instance, error) {
+func (g *goneRentals) List(context.Context) ([]compute.Instance, error) {
 	if g.asked++; g.asked == 1 {
 		return g.all, nil
 	}
@@ -174,7 +174,7 @@ func (g *goneRentals) List(context.Context) ([]vast.Instance, error) {
 func TestAMachineThatIsGoneByNowIsNoStray(t *testing.T) {
 	r := newRig(t)
 	r.lease("local")
-	p := &goneRentals{rentals: rentals{all: []vast.Instance{{ID: 2, Label: "satchel-demo-22222222"}, {ID: 3, Label: "satchel-demo-33333333"}}}}
+	p := &goneRentals{rentals: rentals{all: []compute.Instance{{ID: "2", Label: "satchel-demo-22222222"}, {ID: "3", Label: "satchel-demo-33333333"}}}}
 	var out bytes.Buffer
 	r.h.warnStrays(context.Background(), &out, "", move.Stored{Store: r.h.store, Domain: r.h.domain}, p)
 	assert.NotContains(t, out.String(), "rented machine 2 ")
@@ -203,11 +203,11 @@ func TestDestroyTakesTheLockOfTheSessionOnRecord(t *testing.T) {
 	r.h.starts = starts.New(filepath.Join(r.h.dir, startsFolder)) // where destroy looks
 	r.started("satchel-demo-22222222", "vast:2")
 	stored := move.Stored{Store: r.h.store, Domain: r.h.domain}
-	p := &rentals{all: []vast.Instance{{ID: 2, Label: "satchel-changed"}}}
+	p := &rentals{all: []compute.Instance{{ID: "2", Label: "satchel-changed"}}}
 	unlock, err := r.h.lock("demo")
 	require.NoError(t, err)
 	defer unlock()
-	assert.ErrorContains(t, runDestroy(context.Background(), io.Discard, r.h.config, r.h.dir, stored, p, r, r.h.tailnet, 2, false),
+	assert.ErrorContains(t, runDestroy(context.Background(), io.Discard, r.h.config, r.h.dir, stored, p, r, r.h.tailnet, "2", false),
 		"left alone")
 	assert.Empty(t, p.destroyed)
 }
@@ -217,10 +217,10 @@ func TestDestroyEndsAMachineOnRecordWhateverItsLabel(t *testing.T) {
 	r.lease("vast:2")
 	r.h.starts = starts.New(filepath.Join(r.h.dir, startsFolder)) // where destroy looks
 	r.started("satchel-demo-22222222", "vast:2")
-	p := &rentals{all: []vast.Instance{{ID: 2}}}
+	p := &rentals{all: []compute.Instance{{ID: "2"}}}
 	r.h.rentals = p
-	require.ErrorContains(t, r.destroy(2, false), "`satchel destroy 2 --force`")
+	require.ErrorContains(t, r.destroy("2", false), "`satchel destroy 2 --force`")
 	assert.Empty(t, p.destroyed)
-	require.NoError(t, r.destroy(2, true))
-	assert.Equal(t, []int64{2}, p.destroyed)
+	require.NoError(t, r.destroy("2", true))
+	assert.Equal(t, []string{"2"}, p.destroyed)
 }

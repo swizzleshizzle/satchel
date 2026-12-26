@@ -11,8 +11,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"satchel/internal/compute"
 	"satchel/internal/job"
-	"satchel/internal/provider/vast"
 )
 
 // events are those of a move that works, which are the steps that can fail.
@@ -68,9 +68,9 @@ func TestEveryStepFailingLeavesOneCopy(t *testing.T) {
 					switch {
 					case event == "create":
 						// The machine is rented by then, which the provider can only call unclear.
-						w.fail(event, vast.ErrCreateUnclear)
+						w.fail(event, compute.ErrCreateUnclear)
 					case event == "unclear":
-						w.fail("create 1", vast.ErrCreateUnclear)
+						w.fail("create 1", compute.ErrCreateUnclear)
 					case event == "half a lease":
 						w.on["lease vast:7"] = func(context.Context) error {
 							w.mu.Lock()

@@ -21,6 +21,7 @@ import (
 	"satchel/internal/agent"
 	"satchel/internal/backend"
 	"satchel/internal/compat"
+	"satchel/internal/compute"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
 	"satchel/internal/job"
@@ -90,7 +91,7 @@ type home struct {
 	// otherwise keep the name.
 	forget func(ctx context.Context, hostname string) error
 	// rentals says what became of a rented machine; nil if none is set up.
-	rentals move.Provider
+	rentals compute.Provider
 
 	// retryEvery is how often a started container is tried again and looked at.
 	retryEvery  time.Duration
@@ -112,7 +113,7 @@ func loadHome(cmd *cobra.Command) (home, error) {
 	started := starts.New(filepath.Join(config.Dir(), startsFolder))
 	api := mesh.NewAPI(cmd.Context(), e.config.Tailscale)
 	api.OnRecord = started.HasDevice
-	var rentals move.Provider
+	var rentals compute.Provider
 	if e.config.Vast.APIKey != "" {
 		rentals = vast.New(e.config.Vast, nil)
 	}

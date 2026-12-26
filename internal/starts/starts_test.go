@@ -94,7 +94,7 @@ func TestRetireDeletesTheDevicesFirst(t *testing.T) {
 	require.NoError(t, s.Add("demo", Start{ID: "a", Holder: "vast:7", Secret: proof.New(), Devices: []string{"n1", "n2"}}))
 	require.NoError(t, s.Add("demo", Start{ID: "b", Holder: Local, Secret: proof.New(), Devices: []string{"n3"}}))
 	broken = errors.New("offline")
-	require.ErrorIs(t, s.Retire(t.Context(), "demo", del, Rented(7, "")), broken)
+	require.ErrorIs(t, s.Retire(t.Context(), "demo", del, Rented("7", "")), broken)
 	left, err := s.Of("demo")
 	require.NoError(t, err)
 	require.Len(t, left, 2, "kept for another try")
@@ -102,7 +102,7 @@ func TestRetireDeletesTheDevicesFirst(t *testing.T) {
 
 	broken = nil
 	require.NoError(t, s.Unplug(t.Context(), "demo", del, Here))
-	require.NoError(t, s.Retire(t.Context(), "demo", del, Rented(7, "")))
+	require.NoError(t, s.Retire(t.Context(), "demo", del, Rented("7", "")))
 	left, err = s.Of("demo")
 	require.NoError(t, err)
 	require.Len(t, left, 1)
@@ -113,10 +113,10 @@ func TestRetireDeletesTheDevicesFirst(t *testing.T) {
 
 func TestRentedByNumberOrLabel(t *testing.T) {
 	seven, unclear := Start{ID: "satchel-demo-0a", Holder: "vast:7"}, Start{ID: "satchel-demo-0b"}
-	assert.True(t, Rented(7, "")(seven))
-	assert.False(t, Rented(8, "")(seven))
-	assert.False(t, Rented(0, "")(unclear))
-	assert.True(t, Rented(8, "satchel-demo-0b")(unclear))
+	assert.True(t, Rented("7", "")(seven))
+	assert.False(t, Rented("8", "")(seven))
+	assert.False(t, Rented("", "")(unclear))
+	assert.True(t, Rented("8", "satchel-demo-0b")(unclear))
 	assert.False(t, Here(unclear))
 }
 

@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	"satchel/internal/compat"
-	"satchel/internal/provider/vast"
+	"satchel/internal/compute"
 )
 
 const (
@@ -23,7 +23,7 @@ const (
 )
 
 // offers returns the machines that the session can run on, cheapest first.
-func (m *Mover) offers(ctx context.Context, q vast.Query, facts compat.Facts) ([]vast.Offer, error) {
+func (m *Mover) offers(ctx context.Context, q compute.Need, facts compat.Facts) ([]compute.Offer, error) {
 	q.MinComputeCap, q.MaxComputeCap = compat.CapRange(facts.TorchArchs)
 	if q.MinCUDA == 0 {
 		q.MinCUDA = facts.ImageCUDA
@@ -35,7 +35,7 @@ func (m *Mover) offers(ctx context.Context, q vast.Query, facts compat.Facts) ([
 	}
 	// Vast can only be asked for a range; which architectures the session's
 	// PyTorch has within it is checked here.
-	found = slices.DeleteFunc(found, func(o vast.Offer) bool {
+	found = slices.DeleteFunc(found, func(o compute.Offer) bool {
 		return compat.CheckGPU(facts, o.ComputeCap, o.CUDAMax) != nil
 	})
 	if len(found) == 0 {
@@ -45,7 +45,7 @@ func (m *Mover) offers(ctx context.Context, q vast.Query, facts compat.Facts) ([
 }
 
 // limits names what a search was held to.
-func limits(q vast.Query) string {
+func limits(q compute.Need) string {
 	set := []string{cmp.Or(q.GPUName, "any GPU model"), fmt.Sprintf("%d GPU(s)", max(q.NumGPUs, 1))}
 	add := func(is bool, format string, value any) {
 		if is {
@@ -85,7 +85,7 @@ func price(perGB float64, size int64) string {
 }
 
 // announce says what renting o costs. Vast bills traffic on top of the hours.
-func (m *Mover) announce(o vast.Offer, diskGB int, size int64) {
+func (m *Mover) announce(o compute.Offer, diskGB int, size int64) {
 	m.say("Renting %dx %s: $%.3f/hr including %d GB of disk.", o.NumGPUs, o.GPUName, o.DPH, diskGB)
 	held := "of unknown size"
 	if size >= 0 {
@@ -97,7 +97,7 @@ func (m *Mover) announce(o vast.Offer, diskGB int, size int64) {
 
 // rentFirst takes the first of offers that is still there. What it rented, or may
 // have, is noted in v for the rollback.
-func (m *Mover) rentFirst(ctx context.Context, v *toVast, offers []vast.Offer, r vast.CreateRequest, size int64) error {
+func (m *Mover) rentFirst(ctx context.Context, v *toVast, offers []compute.Offer, r compute.Machine, size int64) error {
 	var gone []error
 	for _, o := range offers[:min(len(offers), maxOffers)] {
 		if err := ctx.Err(); err != nil {
@@ -110,16 +110,16 @@ func (m *Mover) rentFirst(ctx context.Context, v *toVast, offers []vast.Offer, r
 		switch {
 		case err == nil:
 			v.instance, v.offer = id, o
-			m.say("Rented instance %d; it is billing from now.", id)
+			m.say("Rented instance %s; it is billing from now.", id)
 			if err := m.Starts.SetHolder(v.name, v.label, v.holder()); err != nil {
 				return err
 			}
 			return ctx.Err()
 		// Before all else: a machine may be billing, whatever the reason was.
-		case errors.Is(err, vast.ErrCreateUnclear):
+		case errors.Is(err, compute.ErrCreateUnclear):
 			v.unclear = true
 			return err
-		case errors.Is(err, vast.ErrOfferGone):
+		case errors.Is(err, compute.ErrOfferGone):
 			m.say("That offer has gone.")
 			gone = append(gone, err)
 		default:

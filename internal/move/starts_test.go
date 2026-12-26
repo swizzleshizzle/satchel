@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"satchel/internal/compute"
 	"satchel/internal/proof"
-	"satchel/internal/provider/vast"
 	"satchel/internal/starts"
 )
 
@@ -92,7 +92,7 @@ func TestStartsAfterAFailedMove(t *testing.T) {
 
 	// One that may still come up is kept by its label.
 	w := newWorld(t)
-	w.fail("create 1", vast.ErrCreateUnclear)
+	w.fail("create 1", compute.ErrCreateUnclear)
 	require.Error(t, w.toVast())
 	assert.ElementsMatch(t, []string{"local", ""}, w.holders())
 
@@ -103,7 +103,7 @@ func TestStartsAfterAFailedMove(t *testing.T) {
 
 	// Not confirmed gone, so not forgotten.
 	w = newWorld(t).rented()
-	w.fail("destroy 7", vast.ErrAuth)
+	w.fail("destroy 7", compute.ErrAuth)
 	require.Error(t, w.toLocal())
 	assert.ElementsMatch(t, []string{"local", "vast:7"}, w.holders())
 	w.on = map[string]func(context.Context) error{}
@@ -148,7 +148,7 @@ func TestTheDeviceOfAGivenUpMachineIsDeletedByID(t *testing.T) {
 	})
 	t.Run("even if the machine cannot be destroyed", func(t *testing.T) {
 		w := newWorld(t).rented()
-		w.fail("destroy 7", vast.ErrAuth)
+		w.fail("destroy 7", compute.ErrAuth)
 		require.Error(t, w.toLocal())
 		w.has("delete ID n-rental")
 	})
@@ -197,7 +197,7 @@ func joinedAndCutOff(t *testing.T) *world {
 	w := newWorld(t)
 	require.NoError(t, w.m.Starts.Known("demo", "local").Proven("run-home", "n-home"))
 	secret := proof.New()
-	w.boot(vast.CreateRequest{Label: "satchel-demo-0badcafe",
+	w.boot(compute.Machine{Label: "satchel-demo-0badcafe",
 		Env: map[string]string{"SATCHEL_HOSTNAME": arriving, "SATCHEL_PROOF": string(secret)}})
 	w.started(starts.Start{ID: "satchel-demo-0badcafe", Holder: "vast:7", Secret: secret})
 	return w
@@ -272,7 +272,7 @@ func TestADeviceThatMayBeInUseIsLeftAlone(t *testing.T) {
 	t.Run("another machine", func(t *testing.T) {
 		w := joinedAndCutOff(t)
 		other := &machine{id: "other", node: arriving, hostname: arriving}
-		w.instances[8], w.labels[8] = other, "satchel-demo-02dc0ffe"
+		w.instances["8"], w.labels["8"] = other, "satchel-demo-02dc0ffe"
 		w.started(starts.Start{ID: "satchel-demo-02dc0ffe", Holder: "vast:8", Secret: proof.New()})
 		left(t, w, other)
 		assert.ElementsMatch(t, []string{"local", "vast:7", "vast:8"}, w.holders())

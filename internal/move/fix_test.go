@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"satchel/internal/provider/vast"
+	"satchel/internal/compute"
 )
 
 const outage = 10 * time.Minute
@@ -126,7 +126,7 @@ func TestTheSearchAfterAnUnclearCreateOutlastsAnOutage(t *testing.T) {
 	w.on["create 1"] = func(context.Context) error {
 		w.boot(w.requests[0])
 		w.cutOff(outage)
-		return vast.ErrCreateUnclear
+		return compute.ErrCreateUnclear
 	}
 	err := w.toVast()
 	w.oneCopy(err, "local")
@@ -141,7 +141,7 @@ func TestAMachineThatMayStillShowIsPartOfTheError(t *testing.T) {
 				if d > 0 {
 					w.on["list"] = func(context.Context) error { return errNoAnswer }
 				}
-				return vast.ErrCreateUnclear
+				return compute.ErrCreateUnclear
 			}
 			err := w.toVast()
 			require.Error(t, err)

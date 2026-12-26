@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"satchel/internal/compute"
 	"satchel/internal/config"
 )
 
@@ -81,12 +82,12 @@ func jsonBody(t *testing.T, r recorded) map[string]any {
 
 const testProof = "satchel-proof-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
-func createRequest() CreateRequest {
-	return CreateRequest{
-		Image:   "example/image:1",
-		DiskGB:  30,
-		Label:   testLabel,
-		Onstart: Onstart("cafe"),
+func createRequest() compute.Machine {
+	return compute.Machine{
+		Image:  "example/image:1",
+		DiskGB: 30,
+		Label:  testLabel,
+		Script: compute.StartScript("cafe"),
 		Env: map[string]string{
 			"SATCHEL_BIN_URL":  testBinURL,
 			"TS_AUTHKEY":       testAuthKey,
@@ -107,8 +108,8 @@ func offer() map[string]any {
 	}
 }
 
-func fullQuery() Query {
-	return Query{GPUName: "RTX_4090", NumGPUs: 1, MaxDPH: 0.6, MinCUDA: 12.4, DiskGB: 30, MinComputeCap: 500, MaxComputeCap: 999}
+func fullQuery() compute.Need {
+	return compute.Need{GPUName: "RTX_4090", NumGPUs: 1, MaxDPH: 0.6, MinCUDA: 12.4, DiskGB: 30, MinComputeCap: 500, MaxComputeCap: 999}
 }
 
 func offersJSON(t *testing.T, offers ...map[string]any) string {
@@ -118,8 +119,8 @@ func offersJSON(t *testing.T, offers ...map[string]any) string {
 	return string(b)
 }
 
-func ids(offers []Offer) []int64 {
-	var out []int64
+func ids(offers []compute.Offer) []string {
+	var out []string
 	for _, o := range offers {
 		out = append(out, o.ID)
 	}
@@ -133,9 +134,9 @@ func TestSearchAlwaysVerifiedDatacenter(t *testing.T) {
 	deverified["id"], deverified["verification"] = 3, "deverified"
 	c, f := reply(t, 200, offersJSON(t, community, offer(), deverified))
 
-	got, err := c.Search(context.Background(), Query{DiskGB: 30})
+	got, err := c.Search(context.Background(), compute.Need{DiskGB: 30})
 	require.NoError(t, err)
-	assert.Equal(t, []int64{1}, ids(got))
+	assert.Equal(t, []string{"1"}, ids(got))
 
 	reqs := f.requests()
 	require.Len(t, reqs, 1)
@@ -180,7 +181,7 @@ func TestSearchAppliesEveryFilterItself(t *testing.T) {
 
 	got, err := c.Search(context.Background(), fullQuery())
 	require.NoError(t, err)
-	assert.Equal(t, []Offer{{ID: 7, GPUName: "RTX 4090", NumGPUs: 1, DPH: 0.5, Datacenter: true, CUDAMax: 12.6, ComputeCap: 890, DownPerGB: 0.01, UpPerGB: 0.02}}, got)
+	assert.Equal(t, []compute.Offer{{ID: "7", GPUName: "RTX 4090", NumGPUs: 1, DPH: 0.5, Datacenter: true, CUDAMax: 12.6, ComputeCap: 890, DownPerGB: 0.01, UpPerGB: 0.02}}, got)
 }
 
 func TestSearchSortsByPrice(t *testing.T) {
@@ -191,7 +192,7 @@ func TestSearchSortsByPrice(t *testing.T) {
 
 	got, err := c.Search(context.Background(), fullQuery())
 	require.NoError(t, err)
-	assert.Equal(t, []int64{2, 1}, ids(got))
+	assert.Equal(t, []string{"2", "1"}, ids(got))
 }
 
 // The transfer prices are not filtered on, so an offer without them stays.
@@ -211,7 +212,7 @@ func TestSearchUnknownTransferPrices(t *testing.T) {
 func TestSearchGPUNameUsesSpaces(t *testing.T) {
 	c, f := reply(t, 200, offersJSON(t, offer()))
 
-	got, err := c.Search(context.Background(), Query{GPUName: "RTX_4090", DiskGB: 30})
+	got, err := c.Search(context.Background(), compute.Need{GPUName: "RTX_4090", DiskGB: 30})
 	require.NoError(t, err)
 	assert.Len(t, got, 1)
 	assert.Equal(t, map[string]any{"eq": "RTX 4090"}, jsonBody(t, f.requests()[0])["gpu_name"])
@@ -222,7 +223,7 @@ func TestSearchSendsComputeCapRange(t *testing.T) {
 
 	_, err := c.Search(context.Background(), fullQuery())
 	require.NoError(t, err)
-	_, err = c.Search(context.Background(), Query{DiskGB: 30, MaxComputeCap: 999})
+	_, err = c.Search(context.Background(), compute.Need{DiskGB: 30, MaxComputeCap: 999})
 	require.NoError(t, err)
 
 	body := jsonBody(t, f.requests()[0])
@@ -235,7 +236,7 @@ func TestSearchSendsComputeCapRange(t *testing.T) {
 func TestSearchNeedsDisk(t *testing.T) {
 	c, f := reply(t, 200, offersJSON(t))
 
-	_, err := c.Search(context.Background(), Query{})
+	_, err := c.Search(context.Background(), compute.Need{})
 	assert.Error(t, err)
 	assert.Empty(t, f.requests())
 }
@@ -245,23 +246,23 @@ func TestSearchParsesRecordedResponse(t *testing.T) {
 	require.NoError(t, err)
 	c, _ := reply(t, 200, string(recording))
 
-	got, err := c.Search(context.Background(), Query{GPUName: "RTX_3090", DiskGB: 30})
+	got, err := c.Search(context.Background(), compute.Need{GPUName: "RTX_3090", DiskGB: 30})
 	require.NoError(t, err)
-	require.Equal(t, []int64{1004, 1005, 1006}, ids(got))
-	assert.Equal(t, Offer{ID: 1004, GPUName: "RTX 3090", NumGPUs: 1, DPH: 0.28122222222222226, Datacenter: true, CUDAMax: 13.3, ComputeCap: 860, DownPerGB: 0.01171875, UpPerGB: 0.01171875}, got[0])
+	require.Equal(t, []string{"1004", "1005", "1006"}, ids(got))
+	assert.Equal(t, compute.Offer{ID: "1004", GPUName: "RTX 3090", NumGPUs: 1, DPH: 0.28122222222222226, Datacenter: true, CUDAMax: 13.3, ComputeCap: 860, DownPerGB: 0.01171875, UpPerGB: 0.01171875}, got[0])
 }
 
 func TestSearchRejectsAnswerWithoutOffers(t *testing.T) {
 	c, _ := reply(t, 200, `{"success": false, "msg": "bad filter"}`)
 
-	_, err := c.Search(context.Background(), Query{DiskGB: 30})
+	_, err := c.Search(context.Background(), compute.Need{DiskGB: 30})
 	assert.ErrorContains(t, err, "bad filter")
 }
 
 func TestOversizedAnswer(t *testing.T) {
 	c, _ := reply(t, 200, `{"offers": []}`+strings.Repeat(" ", maxBody))
 
-	_, err := c.Search(context.Background(), Query{DiskGB: 30})
+	_, err := c.Search(context.Background(), compute.Need{DiskGB: 30})
 	assert.ErrorContains(t, err, "too large")
 }
 
@@ -270,8 +271,8 @@ func TestRetriesReadsOnce(t *testing.T) {
 		ok  string
 		run func(*Client) error
 	}{
-		"search": {`{"offers": []}`, func(c *Client) error { _, err := c.Search(context.Background(), Query{DiskGB: 1}); return err }},
-		"get":    {`{"instances": {"id": 5}}`, func(c *Client) error { _, err := c.Get(context.Background(), 5); return err }},
+		"search": {`{"offers": []}`, func(c *Client) error { _, err := c.Search(context.Background(), compute.Need{DiskGB: 1}); return err }},
+		"get":    {`{"instances": {"id": 5}}`, func(c *Client) error { _, err := c.Get(context.Background(), "5"); return err }},
 		"list":   {`{"instances": [], "next_token": null}`, func(c *Client) error { _, err := c.List(context.Background()); return err }},
 	}
 	for name, call := range calls {
@@ -314,13 +315,13 @@ func TestBearerAuth(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	_, err := c.Search(ctx, Query{DiskGB: 1})
+	_, err := c.Search(ctx, compute.Need{DiskGB: 1})
 	require.NoError(t, err)
-	_, err = c.Create(ctx, 1, createRequest())
+	_, err = c.Create(ctx, "1", createRequest())
 	require.NoError(t, err)
-	_, err = c.Get(ctx, 5)
+	_, err = c.Get(ctx, "5")
 	require.NoError(t, err)
-	require.NoError(t, c.Destroy(ctx, 5))
+	require.NoError(t, c.Destroy(ctx, "5"))
 	_, err = c.List(ctx) // the shared answer is no list; only the header matters
 	require.Error(t, err)
 
@@ -334,9 +335,9 @@ func TestBearerAuth(t *testing.T) {
 func TestCreate(t *testing.T) {
 	c, f := reply(t, 200, `{"success": true, "new_contract": 42}`)
 
-	id, err := c.Create(context.Background(), 1004, createRequest())
+	id, err := c.Create(context.Background(), "1004", createRequest())
 	require.NoError(t, err)
-	assert.Equal(t, int64(42), id)
+	assert.Equal(t, "42", id)
 
 	reqs := f.requests()
 	require.Len(t, reqs, 1)
@@ -346,7 +347,7 @@ func TestCreate(t *testing.T) {
 		"image":          "example/image:1",
 		"disk":           30.0,
 		"label":          testLabel,
-		"onstart":        Onstart("cafe"),
+		"onstart":        compute.StartScript("cafe"),
 		"cancel_unavail": true,
 		"env": "-e SATCHEL_BIN_URL='" + testBinURL + "' -e SATCHEL_HOSTNAME='satchel-work' -e SATCHEL_PROOF='" + testProof + "'" +
 			" -e SATCHEL_SESSION='work' -e TS_AUTHKEY='" + testAuthKey + "'",
@@ -354,24 +355,24 @@ func TestCreate(t *testing.T) {
 }
 
 // refused asserts that Create fails without sending anything.
-func refused(t *testing.T, change func(*CreateRequest)) {
+func refused(t *testing.T, change func(*compute.Machine)) {
 	t.Helper()
 	c, f := reply(t, 200, `{"success": true, "new_contract": 42}`)
 	req := createRequest()
 	change(&req)
 
-	_, err := c.Create(context.Background(), 1, req)
+	_, err := c.Create(context.Background(), "1", req)
 	require.Error(t, err)
-	assert.NotErrorIs(t, err, ErrCreateUnclear)
+	assert.NotErrorIs(t, err, compute.ErrCreateUnclear)
 	assert.NotContains(t, err.Error(), testAuthKey)
 	assert.Empty(t, f.requests())
 }
 
 func TestCreateSendsOnlyAllowedEnv(t *testing.T) {
-	refused(t, func(r *CreateRequest) { r.Env["AWS_SECRET_ACCESS_KEY"] = "x" })
-	refused(t, func(r *CreateRequest) { r.Env["TS_AUTHKEY"] = testAuthKey + "'" })
-	refused(t, func(r *CreateRequest) { r.Env["SATCHEL_PROOF"] = "" })
-	refused(t, func(r *CreateRequest) { r.Env["SATCHEL_PROOF"] = testProof + "0" })
+	refused(t, func(r *compute.Machine) { r.Env["AWS_SECRET_ACCESS_KEY"] = "x" })
+	refused(t, func(r *compute.Machine) { r.Env["TS_AUTHKEY"] = testAuthKey + "'" })
+	refused(t, func(r *compute.Machine) { r.Env["SATCHEL_PROOF"] = "" })
+	refused(t, func(r *compute.Machine) { r.Env["SATCHEL_PROOF"] = testProof + "0" })
 }
 
 func TestCreateErrorsHoldNoProofSecret(t *testing.T) {
@@ -379,7 +380,7 @@ func TestCreateErrorsHoldNoProofSecret(t *testing.T) {
 		// Shortened, it is not found as a whole.
 		for _, said := range []string{testProof, testProof[:40], strings.ToUpper(testProof)} {
 			c, _ := reply(t, status, `{"success": false, "msg": "bad env `+said+`"}`)
-			_, err := c.Create(context.Background(), 1, createRequest())
+			_, err := c.Create(context.Background(), "1", createRequest())
 			require.Error(t, err)
 			assert.NotContains(t, strings.ToLower(err.Error()), testProof[14:40])
 		}
@@ -387,10 +388,10 @@ func TestCreateErrorsHoldNoProofSecret(t *testing.T) {
 }
 
 func TestCreateRefusesBadRequest(t *testing.T) {
-	refused(t, func(r *CreateRequest) { r.Label = "" })
-	refused(t, func(r *CreateRequest) { r.Label = "work-0a1b2c3d" })
-	refused(t, func(r *CreateRequest) { r.DiskGB = 0 })
-	refused(t, func(r *CreateRequest) { r.Onstart = strings.Repeat("x", 4049) })
+	refused(t, func(r *compute.Machine) { r.Label = "" })
+	refused(t, func(r *compute.Machine) { r.Label = "work-0a1b2c3d" })
+	refused(t, func(r *compute.Machine) { r.DiskGB = 0 })
+	refused(t, func(r *compute.Machine) { r.Script = strings.Repeat("x", 4049) })
 }
 
 func TestCreateUnclear(t *testing.T) {
@@ -431,26 +432,26 @@ func TestCreateUnclear(t *testing.T) {
 			w.WriteHeader(tc.status)
 			_, _ = io.WriteString(w, tc.body)
 		})
-		id, err := c.Create(context.Background(), 1, createRequest())
+		id, err := c.Create(context.Background(), "1", createRequest())
 		require.Error(t, err, "%d %s", tc.status, tc.body)
 		assert.Zero(t, id)
-		assert.Equal(t, tc.auth, errors.Is(err, ErrAuth), "auth: %d %s: %v", tc.status, tc.body, err)
-		assert.Equal(t, tc.gone, errors.Is(err, ErrOfferGone), "gone: %d %s: %v", tc.status, tc.body, err)
-		assert.Equal(t, tc.unclear, errors.Is(err, ErrCreateUnclear), "unclear: %d %s: %v", tc.status, tc.body, err)
+		assert.Equal(t, tc.auth, errors.Is(err, compute.ErrAuth), "auth: %d %s: %v", tc.status, tc.body, err)
+		assert.Equal(t, tc.gone, errors.Is(err, compute.ErrOfferGone), "gone: %d %s: %v", tc.status, tc.body, err)
+		assert.Equal(t, tc.unclear, errors.Is(err, compute.ErrCreateUnclear), "unclear: %d %s: %v", tc.status, tc.body, err)
 		assert.Len(t, f.requests(), 1, "%d %s", tc.status, tc.body)
 	}
 
 	// A dropped connection.
 	c, f := serve(t, func(http.ResponseWriter, *http.Request, int) { panic(http.ErrAbortHandler) })
-	_, err := c.Create(context.Background(), 1, createRequest())
-	assert.ErrorIs(t, err, ErrCreateUnclear)
+	_, err := c.Create(context.Background(), "1", createRequest())
+	assert.ErrorIs(t, err, compute.ErrCreateUnclear)
 	assert.Len(t, f.requests(), 1)
 }
 
 func TestCreateShowsVastMessage(t *testing.T) {
 	c, _ := reply(t, 400, `{"success": false, "msg": "insufficient credit `+strings.Repeat("x", 1000)+`"}`)
 
-	_, err := c.Create(context.Background(), 1, createRequest())
+	_, err := c.Create(context.Background(), "1", createRequest())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "insufficient credit")
 	assert.Less(t, len(err.Error()), 400)
@@ -464,14 +465,14 @@ func TestErrorsHideSecrets(t *testing.T) {
 			require.NoError(t, err)
 			for _, status := range []int{200, 401, 500} {
 				c, _ := reply(t, status, string(body))
-				_, err := c.Create(context.Background(), 1, createRequest())
+				_, err := c.Create(context.Background(), "1", createRequest())
 				require.Error(t, err)
 				assert.NotContains(t, err.Error(), secret[:8], "create %d", status)
 			}
 		}
 	}
 	c, _ := reply(t, 401, `{"error": "bad key `+testKey+`"}`)
-	_, err := c.Get(context.Background(), 1)
+	_, err := c.Get(context.Background(), "1")
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), testKey)
 }
@@ -484,7 +485,7 @@ func TestErrorsHidePartsOfSecrets(t *testing.T) {
 		"bad key tskey-auth-place",
 	} {
 		c, _ := reply(t, 400, `{"success": false, "msg": "`+msg+`"}`)
-		_, err := c.Create(context.Background(), 1, createRequest())
+		_, err := c.Create(context.Background(), "1", createRequest())
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "bad ", msg)
 	}
@@ -505,8 +506,8 @@ func TestCreateContextEnds(t *testing.T) {
 			<-release
 		})
 
-		_, err := c.Create(ctx, 1, createRequest())
-		assert.ErrorIs(t, err, ErrCreateUnclear)
+		_, err := c.Create(ctx, "1", createRequest())
+		assert.ErrorIs(t, err, compute.ErrCreateUnclear)
 		assert.ErrorIs(t, err, want)
 		cancel()
 		close(release)
@@ -535,47 +536,72 @@ func TestEnvString(t *testing.T) {
 
 func TestDead(t *testing.T) {
 	for _, s := range []string{"exited", "unknown", "offline"} {
-		assert.True(t, Instance{Status: s}.Dead(), s)
+		assert.True(t, wireInstance{Status: s}.instance().Dead, s)
 	}
 	for _, s := range []string{"", "created", "loading", "running"} {
-		assert.False(t, Instance{Status: s}.Dead(), s)
+		assert.False(t, wireInstance{Status: s}.instance().Dead, s)
 	}
 }
 
 func TestGet(t *testing.T) {
 	c, f := reply(t, 200, `{"instances": {"id": 5, "label": "satchel-work-0a1b2c3d", "actual_status": "running", "dph_total": 0.3}}`)
 
-	got, err := c.Get(context.Background(), 5)
+	got, err := c.Get(context.Background(), "5")
 	require.NoError(t, err)
-	assert.Equal(t, Instance{ID: 5, Label: testLabel, Status: "running", DPH: 0.3}, got)
+	assert.Equal(t, compute.Instance{ID: "5", Label: testLabel, Status: "running", DPH: 0.3}, got)
 	assert.Equal(t, "GET", f.requests()[0].method)
 	assert.Equal(t, "/api/v0/instances/5/", f.requests()[0].path)
 
 	c, _ = reply(t, 200, `{"instances": {"id": 5, "label": null, "actual_status": null}}`)
-	got, err = c.Get(context.Background(), 5)
+	got, err = c.Get(context.Background(), "5")
 	require.NoError(t, err)
-	assert.Equal(t, Instance{ID: 5}, got)
+	assert.Equal(t, compute.Instance{ID: "5"}, got)
+}
+
+func TestErrorsSayWhoseTheyAre(t *testing.T) {
+	for err, text := range map[error]string{
+		errOfferGone:     "vast: the offer is gone",
+		errCreateUnclear: "vast: a machine may or may not have been rented",
+		errNoInstance:    "vast: no such instance",
+		errAuth:          "vast: the API key was not accepted",
+	} {
+		assert.EqualError(t, err, text)
+	}
+}
+
+// An ID becomes part of a path.
+func TestIDsAreNumbers(t *testing.T) {
+	c, f := reply(t, 200, `{}`)
+	for _, id := range []string{"", "x", "5/../6", "5?a=b"} {
+		_, err := c.Get(context.Background(), id)
+		assert.Error(t, err, id)
+		assert.Error(t, c.Destroy(context.Background(), id), id)
+		_, err = c.Create(context.Background(), id, createRequest())
+		assert.Error(t, err, id)
+		assert.NotErrorIs(t, err, compute.ErrCreateUnclear)
+	}
+	assert.Empty(t, f.requests())
 }
 
 func TestGetGone(t *testing.T) {
 	c, _ := reply(t, 200, `{"instances": null}`)
-	_, err := c.Get(context.Background(), 5)
-	assert.ErrorIs(t, err, ErrNoInstance)
+	_, err := c.Get(context.Background(), "5")
+	assert.ErrorIs(t, err, compute.ErrNoInstance)
 }
 
 // Anything unreadable must not look like "gone": the machine may still bill.
 func TestGetUnreadableIsNotGone(t *testing.T) {
 	for _, status := range []int{404, 410} {
 		c, _ := reply(t, status, ``)
-		_, err := c.Get(context.Background(), 5)
+		_, err := c.Get(context.Background(), "5")
 		require.Error(t, err, "%d", status)
-		assert.NotErrorIs(t, err, ErrNoInstance, "%d", status)
+		assert.NotErrorIs(t, err, compute.ErrNoInstance, "%d", status)
 	}
 	for _, body := range []string{``, `{}`, `{"success": false}`, `{"instances": {}}`, `{"instances": {"id": 6}}`, `{"instances": []}`, `{"error": "auth_error", "instances": null}`} {
 		c, _ := reply(t, 200, body)
-		_, err := c.Get(context.Background(), 5)
+		_, err := c.Get(context.Background(), "5")
 		require.Error(t, err, body)
-		assert.NotErrorIs(t, err, ErrNoInstance, body)
+		assert.NotErrorIs(t, err, compute.ErrNoInstance, body)
 	}
 }
 
@@ -614,27 +640,27 @@ const (
 func TestDestroy(t *testing.T) {
 	c, f := destroyer(t, 200, deleted, 200, gone)
 
-	require.NoError(t, c.Destroy(context.Background(), 5))
+	require.NoError(t, c.Destroy(context.Background(), "5"))
 	assert.Equal(t, []string{"DELETE /api/v0/instances/5/", "GET /api/v0/instances/5/"}, methods(f))
 }
 
 func TestDestroyConfirms(t *testing.T) {
 	c, _ := destroyer(t, 200, deleted, 200, existing)
-	assert.ErrorContains(t, c.Destroy(context.Background(), 5), "still exists")
+	assert.ErrorContains(t, c.Destroy(context.Background(), "5"), "still exists")
 
 	for status, body := range map[int]string{404: ``, 500: ``, 200: `{}`} {
 		c, _ = destroyer(t, 200, deleted, status, body)
-		assert.Error(t, c.Destroy(context.Background(), 5), "%d", status)
+		assert.Error(t, c.Destroy(context.Background(), "5"), "%d", status)
 	}
 	c, _ = destroyer(t, 200, deleted, 404, revoked)
-	assert.ErrorIs(t, c.Destroy(context.Background(), 5), ErrAuth)
+	assert.ErrorIs(t, c.Destroy(context.Background(), "5"), compute.ErrAuth)
 }
 
 func TestDestroyFailureIsReported(t *testing.T) {
 	for status, body := range map[int]string{200: `{"success": false}`, 404: ``, 429: ``, 500: ``} {
 		for getStatus, getBody := range map[int]string{200: existing, 500: ``} {
 			c, f := destroyer(t, status, body, getStatus, getBody)
-			assert.Error(t, c.Destroy(context.Background(), 5), "%d, get %d", status, getStatus)
+			assert.Error(t, c.Destroy(context.Background(), "5"), "%d, get %d", status, getStatus)
 			deletes := 0
 			for _, r := range f.requests() {
 				if r.method == "DELETE" {
@@ -660,9 +686,9 @@ func TestDestroyRefusedDoesNotAsk(t *testing.T) {
 		{status: 200, body: revoked, auth: true},
 	} {
 		c, f := destroyer(t, tc.status, tc.body, 200, gone)
-		err := c.Destroy(context.Background(), 5)
+		err := c.Destroy(context.Background(), "5")
 		require.Error(t, err, "%d %s", tc.status, tc.body)
-		assert.Equal(t, tc.auth, errors.Is(err, ErrAuth), "%d %s: %v", tc.status, tc.body, err)
+		assert.Equal(t, tc.auth, errors.Is(err, compute.ErrAuth), "%d %s: %v", tc.status, tc.body, err)
 		assert.Len(t, f.requests(), 1, "%d %s", tc.status, tc.body)
 	}
 }
@@ -671,7 +697,7 @@ func TestDestroyGoneIsFine(t *testing.T) {
 	// However Vast words the refusal, an instance it no longer has is destroyed.
 	for _, status := range []int{200, 400, 404, 500} {
 		c, _ := destroyer(t, status, `{"success": false, "msg": "no such instance"}`, 200, gone)
-		assert.NoError(t, c.Destroy(context.Background(), 5), "%d", status)
+		assert.NoError(t, c.Destroy(context.Background(), "5"), "%d", status)
 	}
 }
 
@@ -679,20 +705,20 @@ func TestRevokedKeyIsNotGone(t *testing.T) {
 	c, _ := reply(t, 404, revoked)
 	ctx := context.Background()
 
-	_, err := c.Get(ctx, 5)
-	assert.ErrorIs(t, err, ErrAuth)
-	assert.NotErrorIs(t, err, ErrNoInstance)
-	assert.ErrorIs(t, c.Destroy(ctx, 5), ErrAuth)
-	_, err = c.Search(ctx, Query{DiskGB: 1})
-	assert.ErrorIs(t, err, ErrAuth)
+	_, err := c.Get(ctx, "5")
+	assert.ErrorIs(t, err, compute.ErrAuth)
+	assert.NotErrorIs(t, err, compute.ErrNoInstance)
+	assert.ErrorIs(t, c.Destroy(ctx, "5"), compute.ErrAuth)
+	_, err = c.Search(ctx, compute.Need{DiskGB: 1})
+	assert.ErrorIs(t, err, compute.ErrAuth)
 	_, err = c.List(ctx)
-	assert.ErrorIs(t, err, ErrAuth)
+	assert.ErrorIs(t, err, compute.ErrAuth)
 
 	c, _ = reply(t, 200, revoked)
-	_, err = c.Search(ctx, Query{DiskGB: 1})
-	assert.ErrorIs(t, err, ErrAuth)
+	_, err = c.Search(ctx, compute.Need{DiskGB: 1})
+	assert.ErrorIs(t, err, compute.ErrAuth)
 	_, err = c.List(ctx)
-	assert.ErrorIs(t, err, ErrAuth)
+	assert.ErrorIs(t, err, compute.ErrAuth)
 }
 
 func TestListStopsAfterTooManyPages(t *testing.T) {
@@ -731,7 +757,7 @@ func TestListAllPages(t *testing.T) {
 
 	got, err := c.List(context.Background())
 	require.NoError(t, err)
-	assert.Equal(t, []Instance{{ID: 1, Label: "satchel-a"}, {ID: 2, Status: "exited"}}, got)
+	assert.Equal(t, []compute.Instance{{ID: "1", Label: "satchel-a"}, {ID: "2", Status: "exited", Dead: true}}, got)
 	reqs := f.requests()
 	require.Len(t, reqs, 2)
 	assert.Equal(t, "/api/v1/instances/", reqs[0].path)
@@ -767,8 +793,8 @@ func TestNewHTTPClient(t *testing.T) {
 	def, f := reply(t, 307, "")
 	hc := &http.Client{}
 	c := New(config.VastConfig{APIKey: testKey, BaseURL: def.base}, hc)
-	_, err := c.Create(context.Background(), 1, createRequest())
-	assert.ErrorIs(t, err, ErrCreateUnclear)
+	_, err := c.Create(context.Background(), "1", createRequest())
+	assert.ErrorIs(t, err, compute.ErrCreateUnclear)
 	assert.Len(t, f.requests(), 1)
 	assert.Nil(t, hc.CheckRedirect)
 }

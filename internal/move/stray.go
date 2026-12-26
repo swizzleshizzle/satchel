@@ -7,12 +7,11 @@ import (
 	"io"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode"
 
 	"satchel/internal/backend"
-	"satchel/internal/provider/vast"
+	"satchel/internal/compute"
 	"satchel/internal/session"
 	"satchel/internal/starts"
 )
@@ -20,8 +19,7 @@ import (
 // A machine that lost power during a move can leave a rented one behind. It is
 // only ever pointed out: another move may be using what looks left over.
 
-// labelPrefix starts the label of every machine satchel rents.
-const labelPrefix = "satchel-"
+const labelPrefix = compute.LabelPrefix
 
 var rentedLabel = regexp.MustCompile(`^` + labelPrefix + `(.+)-[0-9a-f]{8}$`)
 
@@ -48,8 +46,8 @@ func Anothers(label, name string) bool {
 // Held returns the sessions whose lease names an instance, by instance. They can
 // be several, as a rented host can write any number in its own. It fails if
 // any lease cannot be read: the machine it names must not look left over.
-func Held(ctx context.Context, names []string, leases Leases) (map[int64][]string, error) {
-	held := map[int64][]string{}
+func Held(ctx context.Context, names []string, leases Leases) (map[string][]string, error) {
+	held := map[string][]string{}
 	for _, name := range names {
 		l, err := leases.Get(ctx, name)
 		if errors.Is(err, backend.ErrNotFound) {
@@ -58,11 +56,11 @@ func Held(ctx context.Context, names []string, leases Leases) (map[int64][]strin
 		if err != nil {
 			return nil, err
 		}
-		if number, rented := strings.CutPrefix(l.Holder, "vast:"); rented {
-			id, err := strconv.ParseInt(number, 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("the lease of %q: %w", name, err)
-			}
+		id, rented, err := compute.InstanceOf(l.Holder)
+		if err != nil {
+			return nil, fmt.Errorf("the lease of %q: %w", name, err)
+		}
+		if rented {
 			held[id] = append(held[id], name)
 		}
 	}
@@ -73,7 +71,7 @@ var _ Leases = Stored{}
 
 // WarnStrays prints a line for each rented machine of satchel's that no session
 // holds.
-func WarnStrays(w io.Writer, all []vast.Instance, held map[int64][]string) {
+func WarnStrays(w io.Writer, all []compute.Instance, held map[string][]string) {
 	for _, in := range all {
 		if _, ok := held[in.ID]; ok || !strings.HasPrefix(in.Label, labelPrefix) {
 			continue
@@ -85,8 +83,8 @@ func WarnStrays(w io.Writer, all []vast.Instance, held map[int64][]string) {
 			return ' '
 		}, in.Label)
 		// A terminal that is gone must not stop the command.
-		_, _ = fmt.Fprintf(w, "WARNING: rented machine %d (%s, $%.3f/hr) belongs to no session and is still billing: "+
-			"`satchel destroy %d` ends it\n", in.ID, label, in.DPH, in.ID)
+		_, _ = fmt.Fprintf(w, "WARNING: rented machine %s (%s, $%.3f/hr) belongs to no session and is still billing: "+
+			"`satchel destroy %s` ends it\n", in.ID, label, in.DPH, in.ID)
 	}
 }
 
@@ -95,7 +93,7 @@ func WarnStrays(w io.Writer, all []vast.Instance, held map[int64][]string) {
 // written, so the command that ends a machine is only named outright for one that
 // home noted as rented for the session.
 func WayOut(known *starts.Store, holder, name string) string {
-	id := strings.TrimPrefix(holder, "vast:")
+	id := strings.TrimPrefix(holder, compute.Holder(""))
 	all, err := known.Of(name)
 	if err == nil && slices.ContainsFunc(all, func(st starts.Start) bool { return st.Holder == holder }) {
 		return forceOut(id, name)
@@ -117,15 +115,15 @@ func forceOut(id, name string) string {
 // says so, as a label can be changed in Vast. Not even that ends one that was rented for a session
 // if the lease of another names it: the other's host may have written that, to
 // have it ended.
-func (m *Mover) DestroyStray(ctx context.Context, id int64, held map[int64][]string, force bool) error {
+func (m *Mover) DestroyStray(ctx context.Context, id string, held map[string][]string, force bool) error {
 	names := held[id]
 	all, err := m.Provider.List(ctx)
 	if err != nil {
 		return m.clean(err)
 	}
-	i := slices.IndexFunc(all, func(in vast.Instance) bool { return in.ID == id })
+	i := slices.IndexFunc(all, func(in compute.Instance) bool { return in.ID == id })
 	if i < 0 {
-		return fmt.Errorf("there is no instance %d", id)
+		return fmt.Errorf("there is no instance %s", id)
 	}
 	var owners []string // more than one only if the label and home's record differ
 	if owner, ok := LabelSession(all[i].Label); ok {
@@ -138,25 +136,25 @@ func (m *Mover) DestroyStray(ctx context.Context, id int64, held map[int64][]str
 		}
 	}
 	if len(owners) == 0 && !strings.HasPrefix(all[i].Label, labelPrefix) {
-		return errors.Join(fmt.Errorf("instance %d was not rented by satchel: its label is %q, and there is no record of "+
+		return errors.Join(fmt.Errorf("instance %s was not rented by satchel: its label is %q, and there is no record of "+
 			"starting it. If it is to go, end it in the Vast console", id, all[i].Label), unread)
 	}
 	for _, owner := range owners {
 		for _, name := range names {
 			if name != owner {
-				return fmt.Errorf("instance %d was rented for session %q, but the lease of session %q names it, which only a "+
-					"mistake or the machine that %[3]q is on can have written. Nothing was destroyed: if instance %[1]d is to go, "+
+				return fmt.Errorf("instance %s was rented for session %q, but the lease of session %q names it, which only a "+
+					"mistake or the machine that %[3]q is on can have written. Nothing was destroyed: if instance %[1]s is to go, "+
 					"end it in the Vast console, and look there for the machine labelled %[4]s%[3]s-..., which may be billing",
 					id, owner, name, labelPrefix)
 			}
 		}
 	}
 	if len(names) > 0 && !force {
-		return fmt.Errorf("session %q runs on instance %d: `satchel move %s --to local` brings it back. %s",
-			names[0], id, names[0], forceOut(strconv.FormatInt(id, 10), names[0]))
+		return fmt.Errorf("session %q runs on instance %s: `satchel move %s --to local` brings it back. %s",
+			names[0], id, names[0], forceOut(id, names[0]))
 	}
 	for _, name := range names {
-		m.say("Session %q is on instance %d: its work since its last snapshot is lost.", name, id)
+		m.say("Session %q is on instance %s: its work since its last snapshot is lost.", name, id)
 	}
 	if err := m.destroy(ctx, id, all[i].Label); err != nil {
 		return m.clean(err)

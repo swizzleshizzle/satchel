@@ -14,10 +14,9 @@ import (
 
 	"satchel/internal/agent"
 	"satchel/internal/backend"
+	"satchel/internal/compute"
 	"satchel/internal/job"
-	"satchel/internal/move"
 	"satchel/internal/proof"
-	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/starts"
 	"satchel/internal/store"
@@ -141,23 +140,23 @@ func TestTakeOverDeletesTheDeviceOfTheRentedMachine(t *testing.T) {
 }
 
 // deadRental is Vast with one machine, which will not run again.
-type deadRental struct{ move.Provider }
+type deadRental struct{ compute.Provider }
 
-func (deadRental) Get(context.Context, int64) (vast.Instance, error) {
-	return vast.Instance{ID: 7, Label: "satchel-demo-0badcafe", Status: "exited"}, nil
+func (deadRental) Get(context.Context, string) (compute.Instance, error) {
+	return compute.Instance{ID: "7", Label: "satchel-demo-0badcafe", Status: "exited", Dead: true}, nil
 }
-func (d deadRental) List(ctx context.Context) ([]vast.Instance, error) {
-	in, err := d.Get(ctx, 7)
-	return []vast.Instance{in}, err
+func (d deadRental) List(ctx context.Context) ([]compute.Instance, error) {
+	in, err := d.Get(ctx, "7")
+	return []compute.Instance{in}, err
 }
 
 // noRentals is Vast with no machine left.
-type noRentals struct{ move.Provider }
+type noRentals struct{ compute.Provider }
 
-func (noRentals) Get(context.Context, int64) (vast.Instance, error) {
-	return vast.Instance{}, vast.ErrNoInstance
+func (noRentals) Get(context.Context, string) (compute.Instance, error) {
+	return compute.Instance{}, compute.ErrNoInstance
 }
-func (noRentals) List(context.Context) ([]vast.Instance, error) { return nil, nil }
+func (noRentals) List(context.Context) ([]compute.Instance, error) { return nil, nil }
 
 // watchedTailnet calls before ahead of each delete by ID.
 type watchedTailnet struct {
@@ -267,18 +266,18 @@ func (s sometimes) Get(ctx context.Context, name string) ([]byte, error) {
 
 // asked calls then once Vast has been asked about a machine.
 type asked struct {
-	move.Provider
+	compute.Provider
 	then func()
 }
 
-func (a asked) Get(ctx context.Context, id int64) (vast.Instance, error) {
+func (a asked) Get(ctx context.Context, id string) (compute.Instance, error) {
 	defer a.then()
 	return a.Provider.Get(ctx, id)
 }
 
 // halfTakenOver is a session whose take-over has failed, as the replica that is
 // read first stopped answering: the other one says local, but vast:7 is in effect.
-func halfTakenOver(t *testing.T, rentals move.Provider) (r *rig, away *bool) {
+func halfTakenOver(t *testing.T, rentals compute.Provider) (r *rig, away *bool) {
 	r, away = newRig(t), new(bool)
 	r.h.store = store.New([]backend.Backend{sometimes{backend.NewLocal("a", t.TempDir()), away}, backend.NewLocal("b", t.TempDir())},
 		nil, chunker.Pol(r.h.config.ChunkerPol))

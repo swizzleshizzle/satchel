@@ -13,10 +13,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"satchel/internal/compute"
 	"satchel/internal/mesh"
-	"satchel/internal/move"
 	"satchel/internal/proof"
-	"satchel/internal/provider/vast"
 	"satchel/internal/starts"
 )
 
@@ -31,7 +30,7 @@ func tagged(devices ...string) func(context.Context) ([]mesh.SessionDevice, erro
 	}
 }
 
-func (r *rig) unknown(list func(context.Context) ([]mesh.SessionDevice, error), rentals move.Provider) string {
+func (r *rig) unknown(list func(context.Context) ([]mesh.SessionDevice, error), rentals compute.Provider) string {
 	var out bytes.Buffer
 	r.h.warnUnknown(context.Background(), &out, list, rentals)
 	return out.String()
@@ -47,7 +46,7 @@ func TestUnknownDevicesAreWarnedOf(t *testing.T) {
 	r.started("a", "local", "n1")
 	r.started("satchel-demo-0badcafe", "vast:7", "n7")
 	r.started("satchel-demo-01dc0ffe", "vast:5", "n5")
-	p := &rentals{all: []vast.Instance{{ID: 7, Label: "satchel-demo-0badcafe"}}}
+	p := &rentals{all: []compute.Instance{{ID: "7", Label: "satchel-demo-0badcafe"}}}
 	list := tagged("n1 satchel-demo", "n7 satchel-demo-incoming", "n5 satchel-demo", "n9 satchel-demo")
 
 	out := r.unknown(list, p)

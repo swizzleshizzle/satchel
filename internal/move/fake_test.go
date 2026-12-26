@@ -17,10 +17,10 @@ import (
 
 	"satchel/internal/agent"
 	"satchel/internal/compat"
+	"satchel/internal/compute"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
 	"satchel/internal/proof"
-	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
 	"satchel/internal/starts"
@@ -36,7 +36,7 @@ const (
 	s3Secret    = "s3-SECRET"
 	secretBytes = "credential-BYTES"
 	image       = "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime"
-	rentedID    = 7
+	rentedID    = "7"
 )
 
 var (
@@ -85,8 +85,8 @@ type world struct {
 	lost     [2]bool // replicas that can be neither read nor written
 
 	containers map[string]*machine // here, by container name
-	instances  map[int64]*machine  // rented
-	labels     map[int64]string
+	instances  map[string]*machine // rented
+	labels     map[string]string
 	devices    map[string]*machine // tailnet devices by name
 	latest     string              // ID of the newest snapshot
 	saves      int
@@ -95,13 +95,13 @@ type world struct {
 	room       int64
 	disks      []store.Disk // of the replicas here
 	size       int64        // of the newest snapshot
-	offers     []vast.Offer
+	offers     []compute.Offer
 	status     string // of the rented instance
 	images     map[string]string
 	facts      map[string]compat.Facts
 	settings   map[string]agent.Settings
-	requests   []vast.CreateRequest
-	offerIDs   []int64
+	requests   []compute.Machine
+	offerIDs   []string
 	pushed     map[string][]agent.SecretFile
 	noSecret   bool // the container here has no secret file
 	onHost     []agent.SecretFile
@@ -116,8 +116,8 @@ func newWorld(t *testing.T) *world {
 	w := &world{
 		t: t, on: map[string]func(context.Context) error{}, now: time.Unix(1_000_000, 0),
 		replicas: [2]string{"local", "local"}, ran: true, room: 5e9, size: 3e9, latest: "s0",
-		offers:     []vast.Offer{offer(1, 890), offer(2, 890)},
-		containers: map[string]*machine{}, instances: map[int64]*machine{}, labels: map[int64]string{},
+		offers:     []compute.Offer{offer(1, 890), offer(2, 890)},
+		containers: map[string]*machine{}, instances: map[string]*machine{}, labels: map[string]string{},
 		devices: map[string]*machine{},
 		facts: map[string]compat.Facts{
 			home:     {TorchArchs: []string{"sm_61", "sm_86"}, ImageCUDA: 12.4, CPUFlags: []string{"avx"}},
@@ -177,8 +177,8 @@ func (w *world) known() map[string]starts.Start {
 	return known
 }
 
-func offer(id int64, computeCap int) vast.Offer {
-	return vast.Offer{ID: id, GPUName: "RTX 4090", NumGPUs: 1, DPH: float64(id) / 2, CUDAMax: 12.6,
+func offer(id int, computeCap int) compute.Offer {
+	return compute.Offer{ID: strconv.Itoa(id), GPUName: "RTX 4090", NumGPUs: 1, DPH: float64(id) / 2, CUDAMax: 12.6,
 		ComputeCap: computeCap, DownPerGB: 0.01, UpPerGB: 0.02}
 }
 
@@ -350,7 +350,7 @@ func (w *world) oneCopy(err error, want string) {
 	}
 	for id, x := range w.instances {
 		if holder == "local" && !x.gone {
-			assert.Regexp(w.t, "(instance|destroy) "+strconv.FormatInt(id, 10), text, "an instance is left without a word")
+			assert.Regexp(w.t, "(instance|destroy) "+id, text, "an instance is left without a word")
 		}
 	}
 }
@@ -368,7 +368,7 @@ func (w *world) noSecrets(err error) {
 }
 
 func (w *world) toVast() error {
-	err := w.m.ToVast(context.Background(), "demo", vast.Query{})
+	err := w.m.ToVast(context.Background(), "demo", compute.Need{})
 	w.noSecrets(err)
 	return err
 }
@@ -463,20 +463,20 @@ func (d docker) Logs(context.Context, string) (string, error) { return "", nil }
 
 type provider struct{ w *world }
 
-func (p provider) Search(ctx context.Context, _ vast.Query) ([]vast.Offer, error) {
+func (p provider) Search(ctx context.Context, _ compute.Need) ([]compute.Offer, error) {
 	return slices.Clone(p.w.offers), p.w.event(ctx, "search")
 }
-func (p provider) Create(ctx context.Context, offerID int64, r vast.CreateRequest) (int64, error) {
+func (p provider) Create(ctx context.Context, offerID string, r compute.Machine) (string, error) {
 	p.w.requests, p.w.offerIDs = append(p.w.requests, r), append(p.w.offerIDs, offerID)
-	if err := p.w.event(ctx, fmt.Sprintf("create %d", offerID)); err != nil {
-		return 0, err
+	if err := p.w.event(ctx, "create "+offerID); err != nil {
+		return "", err
 	}
 	p.w.boot(r)
 	return rentedID, p.w.event(ctx, "create")
 }
 
 // boot starts the instance that r asks for.
-func (w *world) boot(r vast.CreateRequest) {
+func (w *world) boot(r compute.Machine) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	name := r.Env["SATCHEL_HOSTNAME"]
@@ -487,27 +487,27 @@ func (w *world) boot(r vast.CreateRequest) {
 	w.instances[rentedID], w.labels[rentedID], w.devices[x.node] = x, r.Label, x
 }
 
-func (p provider) Get(ctx context.Context, id int64) (vast.Instance, error) {
+func (p provider) Get(ctx context.Context, id string) (compute.Instance, error) {
 	p.w.mu.Lock()
 	p.w.gets++
-	hook := p.w.on[fmt.Sprintf("get %d", id)] // no event, as it changes nothing
+	hook := p.w.on["get "+id] // no event, as it changes nothing
 	p.w.mu.Unlock()
 	if hook != nil {
 		if err := hook(ctx); err != nil {
-			return vast.Instance{}, err
+			return compute.Instance{}, err
 		}
 	}
 	if err := p.w.reach(); err != nil {
-		return vast.Instance{}, err
+		return compute.Instance{}, err
 	}
 	p.w.mu.Lock()
 	defer p.w.mu.Unlock()
 	if x := p.w.instances[id]; x == nil || x.gone {
-		return vast.Instance{}, vast.ErrNoInstance
+		return compute.Instance{}, compute.ErrNoInstance
 	}
-	return vast.Instance{ID: id, Status: p.w.status, Label: p.w.labels[id]}, nil
+	return compute.Instance{ID: id, Status: p.w.status, Dead: p.w.status == "exited" || p.w.status == "offline" || p.w.status == "unknown", Label: p.w.labels[id]}, nil
 }
-func (p provider) List(ctx context.Context) ([]vast.Instance, error) {
+func (p provider) List(ctx context.Context) ([]compute.Instance, error) {
 	if err := p.w.event(ctx, "list"); err != nil {
 		return nil, err
 	}
@@ -516,17 +516,17 @@ func (p provider) List(ctx context.Context) ([]vast.Instance, error) {
 	}
 	p.w.mu.Lock()
 	defer p.w.mu.Unlock()
-	var all []vast.Instance
+	var all []compute.Instance
 	for id, x := range p.w.instances {
 		if !x.gone {
-			all = append(all, vast.Instance{ID: id, Label: p.w.labels[id], DPH: 0.5})
+			all = append(all, compute.Instance{ID: id, Label: p.w.labels[id], DPH: 0.5})
 		}
 	}
-	slices.SortFunc(all, func(a, b vast.Instance) int { return int(a.ID - b.ID) })
+	slices.SortFunc(all, func(a, b compute.Instance) int { return strings.Compare(a.ID, b.ID) })
 	return all, nil
 }
-func (p provider) Destroy(ctx context.Context, id int64) error {
-	if err := p.w.event(ctx, fmt.Sprintf("destroy %d", id)); err != nil {
+func (p provider) Destroy(ctx context.Context, id string) error {
+	if err := p.w.event(ctx, "destroy "+id); err != nil {
 		return err
 	}
 	if err := p.w.reach(); err != nil {

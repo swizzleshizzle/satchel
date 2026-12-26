@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"satchel/internal/agent"
+	"satchel/internal/compute"
 	"satchel/internal/move"
-	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 )
 
@@ -112,14 +112,14 @@ func TestUpUnpausesWhatAKilledMoveLeft(t *testing.T) {
 
 // rented answers what Vast would about one instance.
 type rented struct {
-	move.Provider
-	in   vast.Instance
+	compute.Provider
+	in   compute.Instance
 	err  error
-	list []vast.Instance
+	list []compute.Instance
 }
 
-func (r rented) Get(context.Context, int64) (vast.Instance, error) { return r.in, r.err }
-func (r rented) List(context.Context) ([]vast.Instance, error)     { return r.list, nil }
+func (r rented) Get(context.Context, string) (compute.Instance, error) { return r.in, r.err }
+func (r rented) List(context.Context) ([]compute.Instance, error)      { return r.list, nil }
 
 // 10c: a rented machine that is gone does not keep its session.
 func TestUpTakesOverFromAMachineThatIsGone(t *testing.T) {
@@ -127,9 +127,9 @@ func TestUpTakesOverFromAMachineThatIsGone(t *testing.T) {
 		vast rented
 		gone bool
 	}{
-		"gone":    {rented{err: vast.ErrNoInstance}, true},
-		"offline": {rented{in: vast.Instance{Status: "offline"}}, true},
-		"running": {rented{in: vast.Instance{Status: "running"}}, false},
+		"gone":    {rented{err: compute.ErrNoInstance}, true},
+		"offline": {rented{in: compute.Instance{Status: "offline", Dead: true}}, true},
+		"running": {rented{in: compute.Instance{Status: "running"}}, false},
 		"unknown": {rented{err: errors.New("no answer")}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -155,7 +155,7 @@ func TestUpTakesOverFromAMachineThatIsGone(t *testing.T) {
 func TestUpDoesNotTakeAStoppedLeftoverForTheSession(t *testing.T) {
 	r := newRig(t)
 	r.lease("vast:7")
-	r.h.rentals = rented{err: vast.ErrNoInstance}
+	r.h.rentals = rented{err: compute.ErrNoInstance}
 	r.state = runtime.State{Status: "exited", Image: "img:1"}
 	err := r.up(true)
 	require.ErrorContains(t, err, "rename satchel-demo")
@@ -168,9 +168,9 @@ func TestDestroyLeavesTheMachineOfARunningMove(t *testing.T) {
 	unlock, err := r.h.lock("demo")
 	require.NoError(t, err)
 	defer unlock()
-	p := rented{list: []vast.Instance{{ID: 7, Label: "satchel-demo-0011aabb"}}}
+	p := rented{list: []compute.Instance{{ID: "7", Label: "satchel-demo-0011aabb"}}}
 	err = runDestroy(context.Background(), &r.out, r.h.config, r.h.dir,
-		move.Stored{Store: r.h.store, Domain: r.h.domain}, p, r, r.h.tailnet, 7, false)
+		move.Stored{Store: r.h.store, Domain: r.h.domain}, p, r, r.h.tailnet, "7", false)
 	require.ErrorContains(t, err, "left alone")
 }
 

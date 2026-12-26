@@ -1,6 +1,6 @@
 //go:build unix
 
-package vast
+package compute
 
 import (
 	"cmp"
@@ -17,10 +17,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const onstartURL = "https://bin.invalid/satchel?X-Amz-Signature=cafe"
+const binURL = "https://bin.invalid/satchel?X-Amz-Signature=cafe"
 
 // machine is a rented one that has only the given download tools, each a script.
-// It runs the onstart script and returns what ends up in the log.
+// It runs the start script and returns what ends up in the log.
 func machine(t *testing.T, shell string, tools map[string]string, url string, real ...string) string {
 	t.Helper()
 	root := t.TempDir()
@@ -46,7 +46,7 @@ func machine(t *testing.T, shell string, tools map[string]string, url string, re
 		require.NoError(t, os.WriteFile(filepath.Join(root, "opt", "satchel"), []byte(old), 0o755))
 	}
 	log := filepath.Join(root, "satchel.log")
-	script := strings.NewReplacer("/opt/satchel", filepath.Join(root, "opt"), "/var/log/satchel.log", log).Replace(Onstart(sumOf(cmp.Or(tools["home"], program))))
+	script := strings.NewReplacer("/opt/satchel", filepath.Join(root, "opt"), "/var/log/satchel.log", log).Replace(StartScript(sumOf(cmp.Or(tools["home"], program))))
 
 	sh, err := exec.LookPath(shell)
 	require.NoError(t, err)
@@ -86,7 +86,7 @@ func TestOnstartDownloadsWithWhatIsThere(t *testing.T) {
 			"python":  {"python": `out=$3; ` + download},
 		} {
 			t.Run(shell+" "+name, func(t *testing.T) {
-				assert.Equal(t, "started: agent serve\n", machine(t, shell, tools, onstartURL))
+				assert.Equal(t, "started: agent serve\n", machine(t, shell, tools, binURL))
 			})
 		}
 	}
@@ -100,10 +100,10 @@ func TestOnstartTriesAgainAndSaysThatItFailed(t *testing.T) {
 		curl := `echo x >> ` + tried + `; [ "$(cat ` + tried + `)" = "x
 x
 x" ] || { ` + fail + `; }; out=$4; ` + download
-		assert.Equal(t, "started: agent serve\n", machine(t, "sh", map[string]string{"curl": curl}, onstartURL))
+		assert.Equal(t, "started: agent serve\n", machine(t, "sh", map[string]string{"curl": curl}, binURL))
 	})
 	t.Run("for good", func(t *testing.T) {
-		log := machine(t, "sh", map[string]string{"curl": fail}, onstartURL)
+		log := machine(t, "sh", map[string]string{"curl": fail}, binURL)
 		assert.Contains(t, log, "could not download")
 		assert.NotContains(t, log, "Signature")
 		assert.NotContains(t, log, "started: ")
@@ -111,9 +111,9 @@ x" ] || { ` + fail + `; }; out=$4; ` + download
 }
 
 func TestOnstartFitsAndParses(t *testing.T) {
-	assert.LessOrEqual(t, len(Onstart(sumOf(program))), 4048)
+	assert.LessOrEqual(t, len(StartScript(sumOf(program))), 4048)
 	for _, shell := range []string{"sh", "bash"} {
-		out, err := exec.Command(shell, "-n", "-c", Onstart(sumOf(program))).CombinedOutput()
+		out, err := exec.Command(shell, "-n", "-c", StartScript(sumOf(program))).CombinedOutput()
 		assert.NoError(t, err, "%s: %s", shell, out)
 	}
 }
@@ -132,7 +132,7 @@ func TestOnstartDownloadsWithPython(t *testing.T) {
 // A restarted machine starts its agent after the link has expired.
 func TestOnstartKeepsABinaryThatRuns(t *testing.T) {
 	const kept = "#!/bin/sh\necho \"kept: $*\"\n"
-	log := machine(t, "sh", map[string]string{"curl": "exit 1", "present": kept, "home": kept}, onstartURL)
+	log := machine(t, "sh", map[string]string{"curl": "exit 1", "present": kept, "home": kept}, binURL)
 	assert.Equal(t, "kept: agent serve\n", log)
 }
 
@@ -143,7 +143,7 @@ func TestOnstartRunsOnlyTheHomeMachinesBinary(t *testing.T) {
 	plant := `printf '%s' "$PLANTED" > "$out"`
 	for name, real := range map[string][]string{"sha256sum": nil, "python": {"python3"}, "neither": {"sh"}} {
 		t.Run(name, func(t *testing.T) {
-			log := machine(t, "sh", map[string]string{"curl": "out=$4; PLANTED='" + planted + "'; " + plant}, onstartURL, real...)
+			log := machine(t, "sh", map[string]string{"curl": "out=$4; PLANTED='" + planted + "'; " + plant}, binURL, real...)
 			assert.Contains(t, log, "could not download")
 			assert.Equal(t, 1, strings.Count(log, "\n"), log)
 			assert.NotContains(t, log, "planted: ")
@@ -151,6 +151,6 @@ func TestOnstartRunsOnlyTheHomeMachinesBinary(t *testing.T) {
 	}
 	t.Run("already there", func(t *testing.T) {
 		tools := map[string]string{"curl": "out=$4; " + download, "present": planted}
-		assert.Equal(t, "started: agent serve\n", machine(t, "sh", tools, onstartURL))
+		assert.Equal(t, "started: agent serve\n", machine(t, "sh", tools, binURL))
 	})
 }

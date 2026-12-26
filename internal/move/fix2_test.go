@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"satchel/internal/provider/vast"
+	"satchel/internal/compute"
 )
 
 var broken = errors.New("broken")
@@ -185,7 +185,7 @@ func TestAMachineLeftBillingIsTheLastLine(t *testing.T) {
 		assert.Contains(t, lastLine(move()), "satchel destroy 7", "local %v", local)
 	}
 	w := newWorld(t)
-	w.fail("destroy 7", vast.ErrAuth)
+	w.fail("destroy 7", compute.ErrAuth)
 	w.fail(arriving+" restore", broken)
 	assert.Contains(t, lastLine(w.toVast()), "Vast console")
 }
@@ -206,7 +206,7 @@ func TestAnInterruptedMoveSaysSoFirst(t *testing.T) {
 		if local {
 			err = w.m.ToLocal(ctx, "demo")
 		} else {
-			err = w.m.ToVast(ctx, "demo", vast.Query{})
+			err = w.m.ToVast(ctx, "demo", compute.Need{})
 		}
 		require.ErrorIs(t, err, context.Canceled)
 		assert.True(t, strings.HasPrefix(err.Error(), "interrupted"), err.Error())
@@ -216,7 +216,7 @@ func TestAnInterruptedMoveSaysSoFirst(t *testing.T) {
 func TestNoOfferNamesOnlyTheLimitsThatAreSet(t *testing.T) {
 	w := newWorld(t)
 	w.offers = nil
-	err := w.m.ToVast(context.Background(), "demo", vast.Query{MaxDPH: 1})
+	err := w.m.ToVast(context.Background(), "demo", compute.Need{MaxDPH: 1})
 	require.ErrorContains(t, err, "any GPU model")
 	assert.ErrorContains(t, err, "at most $1.00/hr")
 	assert.NotContains(t, err.Error(), `""`)
@@ -233,14 +233,32 @@ func TestANoteWithoutAContainerIsDropped(t *testing.T) {
 }
 
 // A leftover of a write that was cut off is no session's.
+// A satchel from before the ID was text reads the notes too.
+func TestNotesKeepTheirForm(t *testing.T) {
+	for text, u := range map[string]Undone{
+		`{"instance":7,"label":"satchel-demo-0badcafe"}`: {Instance: "7", Label: "satchel-demo-0badcafe"},
+		`{"instance":0,"label":"satchel-demo-0badcafe"}`: {Label: "satchel-demo-0badcafe"},
+	} {
+		w := newWorld(t)
+		w.m.note("demo", u)
+		data, err := os.ReadFile(filepath.Join(w.m.UndoneDir, "demo"))
+		require.NoError(t, err)
+		assert.Equal(t, text, string(data))
+		got, there, err := ReadUndone(w.m.UndoneDir, "demo")
+		require.NoError(t, err)
+		assert.True(t, there)
+		assert.Equal(t, u, got)
+	}
+}
+
 func TestNotesAreFoundByTheirNames(t *testing.T) {
 	dir := t.TempDir()
 	text := []byte(`{"instance":7,"label":"satchel-demo-0badcafe"}`)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, ".tmp-123"), text, 0o600))
-	_, ok := NotedFor(dir, 7, "")
+	_, ok := NotedFor(dir, "7", "")
 	assert.False(t, ok)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "demo"), text, 0o600))
-	name, ok := NotedFor(dir, 7, "")
+	name, ok := NotedFor(dir, "7", "")
 	assert.True(t, ok)
 	assert.Equal(t, "demo", name)
 }
@@ -257,7 +275,7 @@ func TestADamagedNoteSaysWhatToDo(t *testing.T) {
 // Without a key nothing here can tell that the machine has been ended.
 func TestANoteThatOnlyTheUserCanClearSaysHow(t *testing.T) {
 	w := newWorld(t)
-	w.fail("destroy 7", vast.ErrAuth)
+	w.fail("destroy 7", compute.ErrAuth)
 	w.fail(arriving+" restore", broken)
 	assert.Contains(t, lastLine(w.toVast()), "delete "+note(w), "in the rollback")
 	assert.ErrorContains(t, w.m.Finish(context.Background(), "demo"), "delete "+note(w), "the key is refused")

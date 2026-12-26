@@ -5,9 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
-	"strings"
 
+	"satchel/internal/compute"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
 	"satchel/internal/runtime"
@@ -22,7 +21,7 @@ type toLocal struct {
 	name, step       string
 	keys             crypt.Domain
 	holder, image    string
-	instance         int64
+	instance         string
 	replicas         []config.ReplicaConfig
 	mounts           []runtime.Mount
 	secrets          secretFiles
@@ -67,14 +66,15 @@ func (l *toLocal) prepare(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	number, rented := strings.CutPrefix(lease.Holder, "vast:")
+	id, rented, err := compute.InstanceOf(lease.Holder)
 	if !rented {
 		return fmt.Errorf("session %q is not on a rented machine: its lease says %s", l.name, lease.Holder)
 	}
 	l.holder = lease.Holder
-	if l.instance, err = strconv.ParseInt(number, 10, 64); err != nil {
+	if err != nil {
 		return fmt.Errorf("the lease of %q: %w", l.name, err)
 	}
+	l.instance = id
 	// It may hold work that is nowhere else.
 	switch state, err := m.Runtime.State(ctx, container); {
 	case err != nil:
@@ -285,7 +285,7 @@ func (l *toLocal) strand(reads string, back error) error {
 		"The session stays on %s with its job stopped, so that neither copy runs ahead of the other. Once the storage "+
 		"works, run `satchel move %s --to local` again, which writes the lease to every replica. If that says the "+
 		"lease is local already, `satchel up %s --take-over` starts the session here from the snapshot just saved, and `satchel "+
-		"destroy %d` ends the rented machine: %w",
+		"destroy %s` ends the rented machine: %w",
 		reads, l.holder, l.name, l.name, l.instance, back)
 }
 
@@ -330,7 +330,7 @@ func (l *toLocal) rollBack(ctx context.Context, cause error) error {
 	if noRoom(cause) {
 		err = fmt.Errorf("%w\nFree some space on this machine, then move again", err)
 	}
-	m.say("The session is still on instance %d, which is still billing.", l.instance)
+	m.say("The session is still on instance %s, which is still billing.", l.instance)
 	if undone := errors.Join(failed...); undone != nil {
 		return fmt.Errorf("%w\nThe rollback is not complete: %w", err, undone)
 	}
@@ -353,14 +353,14 @@ func (l *toLocal) handOver(ctx context.Context) error {
 	cancel()
 	switch {
 	case err == nil:
-		m.say("Instance %d is destroyed.", l.instance)
+		m.say("Instance %s is destroyed.", l.instance)
 		m.ended(ctx, l.instance, "")
 		destroyed <- nil
 	case errors.Is(err, errNotOurs):
 		m.say("WARNING: %v", err)
 		destroyed <- err
 	default:
-		m.say("Could not destroy instance %d, trying again: %v", l.instance, err)
+		m.say("Could not destroy instance %s, trying again: %v", l.instance, err)
 		go func() { destroyed <- m.destroyBy(ctx, l.instance, "", destroy) }()
 	}
 	// Through the name that only the container here has: the host may still have

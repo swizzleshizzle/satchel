@@ -7,10 +7,10 @@ import (
 	"time"
 
 	"satchel/internal/agent"
+	"satchel/internal/compute"
 	"satchel/internal/job"
 	"satchel/internal/mesh"
 	"satchel/internal/proof"
-	"satchel/internal/provider/vast"
 	"satchel/internal/session"
 	"satchel/internal/starts"
 	"satchel/internal/store"
@@ -62,7 +62,7 @@ func (m *Mover) persist(ctx context.Context, p *patience, what string, refused f
 }
 
 func meshRefused(err error) bool  { return errors.Is(err, mesh.ErrRefused) }
-func vastRefused(err error) bool  { return errors.Is(err, vast.ErrAuth) }
+func vastRefused(err error) bool  { return errors.Is(err, compute.ErrAuth) }
 func leaseRefused(err error) bool { return errors.Is(err, session.ErrLeased) }
 
 // noRoom reports that a disk here is full, whether satchel saw it coming or not.

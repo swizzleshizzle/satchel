@@ -8,9 +8,8 @@ import (
 	"strings"
 	"unicode"
 
+	"satchel/internal/compute"
 	"satchel/internal/mesh"
-	"satchel/internal/move"
-	"satchel/internal/provider/vast"
 	"satchel/internal/session"
 	"satchel/internal/starts"
 )
@@ -23,7 +22,7 @@ const maxDeviceName = 260
 // It is beside what the command is for, so it takes a few seconds at most and a
 // failure is only said. rentals may be nil.
 func (h home) warnUnknown(ctx context.Context, w io.Writer, list func(ctx context.Context) ([]mesh.SessionDevice, error),
-	rentals move.Provider) {
+	rentals compute.Provider) {
 	ctx, cancel := context.WithTimeout(ctx, straysWait)
 	defer cancel()
 	unknown, err := h.unknownDevices(ctx, list, rentals)
@@ -43,7 +42,7 @@ func (h home) warnUnknown(ctx context.Context, w io.Writer, list func(ctx contex
 // unknownDevices may return devices beside an error: it is then not known which of
 // them are those of the sessions whose records it is about.
 func (h home) unknownDevices(ctx context.Context, list func(ctx context.Context) ([]mesh.SessionDevice, error),
-	rentals move.Provider) ([]mesh.SessionDevice, error) {
+	rentals compute.Provider) ([]mesh.SessionDevice, error) {
 	all, err := list(ctx)
 	// Before the starts are read: a command that is over by now has noted the
 	// device there. One that still runs may be waiting for it.
@@ -56,7 +55,7 @@ func (h home) unknownDevices(ctx context.Context, list func(ctx context.Context)
 	}
 	started, unread := h.starts.All()
 	known := map[string]bool{}
-	var there []vast.Instance
+	var there []compute.Instance
 	asked := false
 	for _, ofSession := range started {
 		for _, st := range ofSession {
@@ -71,7 +70,7 @@ func (h home) unknownDevices(ctx context.Context, list func(ctx context.Context)
 					}
 					asked = true
 				}
-				if !slices.ContainsFunc(there, func(in vast.Instance) bool { return starts.Rented(in.ID, in.Label)(st) }) {
+				if !slices.ContainsFunc(there, func(in compute.Instance) bool { return starts.Rented(in.ID, in.Label)(st) }) {
 					continue
 				}
 			}

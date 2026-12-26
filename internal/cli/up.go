@@ -6,18 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"satchel/internal/agent"
 	"satchel/internal/backend"
+	"satchel/internal/compute"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
 	"satchel/internal/move"
-	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
 	"satchel/internal/snapshot"
@@ -464,8 +462,7 @@ func (h home) unplugHere(ctx context.Context, name string) error {
 // there is nothing left of it to run the session.
 func (h home) checkGone(ctx context.Context, name, holder string) error {
 	refuse := fmt.Sprintf("session %q is running on %s, so it is not taken over", name, holder)
-	number, rented := strings.CutPrefix(holder, "vast:")
-	id, err := strconv.ParseInt(number, 10, 64)
+	id, rented, err := compute.InstanceOf(holder)
 	if !rented || err != nil {
 		return fmt.Errorf("%s: the holder is no rented machine of Vast's", refuse)
 	}
@@ -479,17 +476,17 @@ func (h home) checkGone(ctx context.Context, name, holder string) error {
 	in, err := h.rentals.Get(ctx, id)
 	// Whatever another's machine does, it does not run this session.
 	if err == nil && !known && move.Anothers(in.Label, name) {
-		fmt.Fprintf(h.out, "The lease names instance %d, which is not this session's: its label is %q. No machine of the "+
+		fmt.Fprintf(h.out, "The lease names instance %s, which is not this session's: its label is %q. No machine of the "+
 			"session's is running.\n", id, in.Label)
 		return nil
 	}
 	switch {
-	case errors.Is(err, vast.ErrNoInstance):
-		fmt.Fprintf(h.out, "Instance %d is gone. Work done on it since its last snapshot is lost.\n", id)
+	case errors.Is(err, compute.ErrNoInstance):
+		fmt.Fprintf(h.out, "Instance %s is gone. Work done on it since its last snapshot is lost.\n", id)
 	case err != nil:
 		return fmt.Errorf("%s: could not ask Vast about it: %w", refuse, err)
-	case in.Dead():
-		fmt.Fprintf(h.out, "Instance %d is %s. Work done on it since its last snapshot is lost; `satchel destroy %d` "+
+	case in.Dead:
+		fmt.Fprintf(h.out, "Instance %s is %s. Work done on it since its last snapshot is lost; `satchel destroy %s` "+
 			"ends it once the session is here.\n", id, in.Status, id)
 	case in.Label == "" && !known:
 		return fmt.Errorf("%s: Vast says it is %q, its label is \"\", and satchel has no record of starting it for the session, so it "+
@@ -526,13 +523,13 @@ func (h home) checkOthersGone(ctx context.Context, name, holder, refuse string) 
 		owner, ok := move.LabelSession(in.Label)
 		ours := slices.ContainsFunc(others, starts.Rented(in.ID, in.Label)) || !known && ok && owner == name
 		switch {
-		case !ours || fmt.Sprintf("vast:%d", in.ID) == holder:
-		case in.Dead():
-			fmt.Fprintf(h.out, "WARNING: instance %d, which was also rented for the session, is %s and may still be billing: "+
-				"`satchel destroy %d` ends it\n", in.ID, in.Status, in.ID)
+		case !ours || compute.Holder(in.ID) == holder:
+		case in.Dead:
+			fmt.Fprintf(h.out, "WARNING: instance %s, which was also rented for the session, is %s and may still be billing: "+
+				"`satchel destroy %s` ends it\n", in.ID, in.Status, in.ID)
 		default:
-			return false, fmt.Errorf("%s: instance %d was also rented for it, is still there, and may be the one that has the "+
-				"session. If nothing on it is needed, `satchel destroy %d` ends it; then run this again", refuse, in.ID, in.ID)
+			return false, fmt.Errorf("%s: instance %s was also rented for it, is still there, and may be the one that has the "+
+				"session. If nothing on it is needed, `satchel destroy %s` ends it; then run this again", refuse, in.ID, in.ID)
 		}
 	}
 	return known, nil

@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"satchel/internal/backend"
+	"satchel/internal/compute"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
 	"satchel/internal/mesh"
@@ -37,7 +38,7 @@ func newListCmd() *cobra.Command {
 				err = runList(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), e.store, e.domain, time.Now())
 				warnSharedAccount(cmd.ErrOrStderr(), e.config.Replicas)
 				h := home{dir: config.Dir(), starts: starts.New(filepath.Join(config.Dir(), startsFolder))}
-				var rentals move.Provider
+				var rentals compute.Provider
 				// Without a key nothing can have been rented.
 				if e.config.Vast.APIKey != "" {
 					rentals = vast.New(e.config.Vast, nil)

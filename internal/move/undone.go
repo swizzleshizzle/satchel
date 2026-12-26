@@ -8,8 +8,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"satchel/internal/atomicfile"
+	"satchel/internal/compute"
 	"satchel/internal/session"
 )
 
@@ -20,8 +22,39 @@ import (
 
 // Undone is what a rollback still owes.
 type Undone struct {
-	Instance int64  `json:"instance"` // 0 if only the label is known
+	Instance string // "" if only the label is known
+	Label    string
+}
+
+// wireUndone has the ID as a number, 0 if it is not known.
+type wireUndone struct {
+	Instance int64  `json:"instance"`
 	Label    string `json:"label"`
+}
+
+// MarshalJSON implements json.Marshaler.
+func (u Undone) MarshalJSON() ([]byte, error) {
+	w := wireUndone{Label: u.Label}
+	if u.Instance != "" {
+		var err error
+		if w.Instance, err = strconv.ParseInt(u.Instance, 10, 64); err != nil {
+			return nil, err
+		}
+	}
+	return json.Marshal(w)
+}
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (u *Undone) UnmarshalJSON(data []byte) error {
+	var w wireUndone
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	*u = Undone{Label: w.Label}
+	if w.Instance != 0 {
+		u.Instance = strconv.FormatInt(w.Instance, 10)
+	}
+	return nil
 }
 
 // ReadUndone returns the note on a session, if there is one. dir "" keeps none.
@@ -46,7 +79,7 @@ func ReadUndone(dir, name string) (u Undone, there bool, err error) {
 }
 
 // NotedFor returns the session whose note is about this machine.
-func NotedFor(dir string, id int64, label string) (name string, ok bool) {
+func NotedFor(dir string, id string, label string) (name string, ok bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return "", false
@@ -109,7 +142,7 @@ func (m *Mover) Finish(ctx context.Context, name string) error {
 	defer cancel()
 	l, lease := m.Leases.Get(ctx, name)
 	if lease == nil {
-		if l.Holder != "local" && l.Holder != fmt.Sprintf("vast:%d", u.Instance) {
+		if l.Holder != "local" && l.Holder != compute.Holder(u.Instance) {
 			// The session has moved on since, or a rented host says so: the machine is
 			// no longer needed either way, unless it is the one that the lease names.
 			err := m.destroyNoted(ctx, u, l.Holder)
@@ -151,18 +184,18 @@ func (m *Mover) clearByHand(name string, err error) error {
 // lease would.
 func (m *Mover) destroyNoted(ctx context.Context, u Undone, spared string) error {
 	if m.Provider == nil {
-		return fmt.Errorf("there is no api_key under [vast] in the config, so instance %d (%s) may still be billing: "+
+		return fmt.Errorf("there is no api_key under [vast] in the config, so instance %s (%s) may still be billing: "+
 			"end it in the Vast console", u.Instance, u.Label)
 	}
-	ids := []int64{u.Instance}
-	if u.Instance == 0 {
+	ids := []string{u.Instance}
+	if u.Instance == "" {
 		all, err := m.Provider.List(ctx)
 		if err != nil {
 			return fmt.Errorf("a machine labelled %s may be billing, see in the Vast console: %w", u.Label, err)
 		}
 		ids = nil
 		for _, in := range all {
-			if in.Label == u.Label && fmt.Sprintf("vast:%d", in.ID) != spared {
+			if in.Label == u.Label && compute.Holder(in.ID) != spared {
 				ids = append(ids, in.ID)
 			}
 		}
@@ -173,20 +206,20 @@ func (m *Mover) destroyNoted(ctx context.Context, u Undone, spared string) error
 			failed = append(failed, stillBilling(id, err))
 			continue
 		}
-		m.say("Instance %d is destroyed.", id)
+		m.say("Instance %s is destroyed.", id)
 		m.ended(ctx, id, u.Label)
 	}
 	return errors.Join(failed...)
 }
 
 // stillBilling ends with what to do about a machine that could not be destroyed.
-func stillBilling(id int64, err error) error {
-	how := fmt.Sprintf("end it with `satchel destroy %d`", id)
+func stillBilling(id string, err error) error {
+	how := fmt.Sprintf("end it with `satchel destroy %s`", id)
 	// With a key that Vast refuses satchel cannot, and without a label it will not.
 	if vastRefused(err) || errors.Is(err, errNoLabel) {
 		how = "end it in the Vast console"
 	}
-	return fmt.Errorf("instance %d could not be destroyed: %w\nInstance %d may still be billing: %s", id, err, id, how)
+	return fmt.Errorf("instance %s could not be destroyed: %w\nInstance %s may still be billing: %s", id, err, id, how)
 }
 
 // finishEarlier clears up after an earlier move before a new one starts.

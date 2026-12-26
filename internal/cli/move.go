@@ -15,6 +15,7 @@ import (
 
 	"satchel/internal/agent"
 	"satchel/internal/compat"
+	"satchel/internal/compute"
 	"satchel/internal/config"
 	"satchel/internal/move"
 	"satchel/internal/provider/vast"
@@ -24,7 +25,7 @@ import (
 // moveOptions is what `move` was asked for.
 type moveOptions struct {
 	to    string
-	query vast.Query
+	query compute.Need
 	image string
 }
 

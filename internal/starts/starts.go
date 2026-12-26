@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	"satchel/internal/atomicfile"
+	"satchel/internal/compute"
 	"satchel/internal/proof"
 	"satchel/internal/session"
 )
@@ -207,10 +208,10 @@ func (s *Store) giveUp(ctx context.Context, name string, del Delete, which func(
 // Here picks the containers of this machine.
 func Here(st Start) bool { return st.Holder == Local }
 
-// Rented picks the rented machine with this number, or with this label if that
+// Rented picks the rented machine with this ID, or with this label if that
 // is not "".
-func Rented(id int64, label string) func(Start) bool {
-	holder := fmt.Sprintf("vast:%d", id)
+func Rented(id, label string) func(Start) bool {
+	holder := compute.Holder(id)
 	return func(st Start) bool { return st.Holder == holder || label != "" && st.ID == label }
 }
 

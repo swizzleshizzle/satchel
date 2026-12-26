@@ -17,8 +17,8 @@ import (
 	"satchel/internal/agent"
 	"satchel/internal/backend"
 	"satchel/internal/compat"
+	"satchel/internal/compute"
 	"satchel/internal/job"
-	"satchel/internal/provider/vast"
 	"satchel/internal/session"
 	"satchel/internal/store"
 )
@@ -40,7 +40,7 @@ func TestToVastHappyPathOrder(t *testing.T) {
 	r := w.requests[0]
 	assert.Equal(t, image, r.Image)
 	assert.Equal(t, 100, r.DiskGB)
-	assert.Equal(t, vast.Onstart("cafe"), r.Onstart)
+	assert.Equal(t, compute.StartScript("cafe"), r.Script)
 	assert.Regexp(t, `^satchel-demo-[0-9a-f]{8}$`, r.Label)
 	secret := r.Env["SATCHEL_PROOF"]
 	assert.Regexp(t, "^satchel-proof-[0-9a-f]{64}$", secret)
@@ -182,27 +182,27 @@ func TestToVastRefusals(t *testing.T) {
 
 func TestToVastSkipsUnsupportedGPU(t *testing.T) {
 	w := newWorld(t)
-	w.offers = []vast.Offer{offer(1, 1200), offer(2, 890)}
+	w.offers = []compute.Offer{offer(1, 1200), offer(2, 890)}
 	require.NoError(t, w.toVast())
-	assert.Equal(t, []int64{2}, w.offerIDs)
+	assert.Equal(t, []string{"2"}, w.offerIDs)
 }
 
 func TestToVastOfferGone(t *testing.T) {
 	w := newWorld(t)
-	w.fail("create 1", vast.ErrOfferGone)
+	w.fail("create 1", compute.ErrOfferGone)
 	require.NoError(t, w.toVast())
-	assert.Equal(t, []int64{1, 2}, w.offerIDs)
+	assert.Equal(t, []string{"1", "2"}, w.offerIDs)
 	assert.Equal(t, w.requests[0].Label, w.requests[1].Label)
 }
 
 func TestToVastGivesUpAfterFiveGoneOffers(t *testing.T) {
 	w := newWorld(t)
 	w.offers = nil
-	for id := int64(1); id <= 7; id++ {
+	for id := 1; id <= 7; id++ {
 		w.offers = append(w.offers, offer(id, 890))
-		w.fail(fmt.Sprintf("create %d", id), vast.ErrOfferGone)
+		w.fail(fmt.Sprintf("create %d", id), compute.ErrOfferGone)
 	}
-	require.ErrorIs(t, w.toVast(), vast.ErrOfferGone)
+	require.ErrorIs(t, w.toVast(), compute.ErrOfferGone)
 	assert.Len(t, w.offerIDs, 5)
 	w.has("unpause "+home, home+" resume")
 }
@@ -230,7 +230,7 @@ func TestToVastCancelRollsBack(t *testing.T) {
 	for _, step := range []string{"destroy 7", "unpause " + home, home + " resume"} {
 		w.on[step] = func(ctx context.Context) error { return ctx.Err() }
 	}
-	err := w.m.ToVast(ctx, "demo", vast.Query{})
+	err := w.m.ToVast(ctx, "demo", compute.Need{})
 	require.ErrorIs(t, err, context.Canceled)
 	assert.NotContains(t, err.Error(), "not complete")
 	w.rolledBack()
@@ -244,7 +244,7 @@ func TestCancelDuringCreateDestroysWhatWasRented(t *testing.T) {
 		cancel()
 		return creating.Err()
 	}
-	require.ErrorIs(t, w.m.ToVast(ctx, "demo", vast.Query{}), context.Canceled)
+	require.ErrorIs(t, w.m.ToVast(ctx, "demo", compute.Need{}), context.Canceled)
 	w.has("destroy 7", "unpause "+home, home+" resume")
 	w.hasNot(arriving + " wait idle")
 }
@@ -309,19 +309,19 @@ func TestAMachineThatCannotBeDestroyedIsNamed(t *testing.T) {
 
 func TestToVastUnclearCreate(t *testing.T) {
 	w := newWorld(t)
-	w.fail("create 1", fmt.Errorf("%w: %w", vast.ErrCreateUnclear, vast.ErrAuth))
+	w.fail("create 1", fmt.Errorf("%w: %w", compute.ErrCreateUnclear, compute.ErrAuth))
 	lists := 0
 	w.on["list"] = func(context.Context) error {
 		if lists++; lists == 2 {
 			w.boot(w.requests[0])
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			w.instances[3], w.labels[3] = &machine{id: "other"}, "satchel-demo-00000000"
-			w.instances[4], w.labels[4] = &machine{id: "mine"}, "mine"
+			w.instances["3"], w.labels["3"] = &machine{id: "other"}, "satchel-demo-00000000"
+			w.instances["4"], w.labels["4"] = &machine{id: "mine"}, "mine"
 		}
 		return nil
 	}
-	require.ErrorIs(t, w.toVast(), vast.ErrCreateUnclear)
+	require.ErrorIs(t, w.toVast(), compute.ErrCreateUnclear)
 	assert.Equal(t, 1, w.count("destroy 7"))
 	w.hasNot("destroy 3", "destroy 4", "create 2")
 	w.has("unpause "+home, home+" resume")
@@ -329,7 +329,7 @@ func TestToVastUnclearCreate(t *testing.T) {
 
 func TestAnUnclearCreateThatNeverShowsIsSaid(t *testing.T) {
 	w := newWorld(t)
-	w.fail("create 1", vast.ErrCreateUnclear)
+	w.fail("create 1", compute.ErrCreateUnclear)
 	err := w.toVast()
 	require.Error(t, err)
 	assert.Equal(t, 13, w.count("list")) // every 10 s for 2 minutes
@@ -442,7 +442,7 @@ func TestMoveSurvivesLostTerminal(t *testing.T) {
 	var file bytes.Buffer
 	terminal := &lost{}
 	w.m.Log = NewLog(&file, terminal)
-	require.NoError(t, w.m.ToVast(context.Background(), "demo", vast.Query{}))
+	require.NoError(t, w.m.ToVast(context.Background(), "demo", compute.Need{}))
 	assert.Greater(t, terminal.writes, 2)
 	for _, line := range []string{"Searching", "Stopping the job", "Saving", "Renting", "Waiting for", "Restoring", "now runs on"} {
 		assert.Contains(t, file.String(), line)
@@ -598,9 +598,9 @@ func TestToLocalRefuses(t *testing.T) {
 func TestStrayRentals(t *testing.T) {
 	w := newWorld(t)
 	w.setHolder("vast:1")
-	all := []vast.Instance{
-		{ID: 1, Label: "satchel-demo-11111111", DPH: 1}, {ID: 2, Label: "satchel-demo-22222222", DPH: 0.25},
-		{ID: 3, Label: "somebody-elses", DPH: 1},
+	all := []compute.Instance{
+		{ID: "1", Label: "satchel-demo-11111111", DPH: 1}, {ID: "2", Label: "satchel-demo-22222222", DPH: 0.25},
+		{ID: "3", Label: "somebody-elses", DPH: 1},
 	}
 	for _, in := range all {
 		w.instances[in.ID], w.labels[in.ID] = &machine{}, in.Label
@@ -612,11 +612,11 @@ func TestStrayRentals(t *testing.T) {
 	assert.Equal(t, "WARNING: rented machine 2 (satchel-demo-22222222, $0.250/hr) belongs to no session and is still billing: `satchel destroy 2` ends it\n",
 		warned.String())
 
-	assert.ErrorContains(t, w.m.DestroyStray(context.Background(), 1, held, false), `session "demo" runs on instance 1`)
-	assert.ErrorContains(t, w.m.DestroyStray(context.Background(), 3, held, false), "not rented by satchel")
-	assert.ErrorContains(t, w.m.DestroyStray(context.Background(), 9, held, false), "no instance 9")
+	assert.ErrorContains(t, w.m.DestroyStray(context.Background(), "1", held, false), `session "demo" runs on instance 1`)
+	assert.ErrorContains(t, w.m.DestroyStray(context.Background(), "3", held, false), "not rented by satchel")
+	assert.ErrorContains(t, w.m.DestroyStray(context.Background(), "9", held, false), "no instance 9")
 	w.hasNot("destroy 1", "destroy 3", "destroy 9")
-	require.NoError(t, w.m.DestroyStray(context.Background(), 2, held, false))
+	require.NoError(t, w.m.DestroyStray(context.Background(), "2", held, false))
 	w.has("destroy 2")
 }
 
@@ -631,7 +631,7 @@ func TestHeldKeepsEverySession(t *testing.T) {
 	w.setHolder("vast:1")
 	held, err := Held(context.Background(), []string{"demo", "other"}, w.m.Leases)
 	require.NoError(t, err)
-	assert.Equal(t, map[int64][]string{1: {"demo", "other"}}, held)
+	assert.Equal(t, map[string][]string{"1": {"demo", "other"}}, held)
 }
 
 func TestHeldFailsWhenALeaseCannotBeRead(t *testing.T) {

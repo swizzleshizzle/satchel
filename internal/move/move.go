@@ -14,10 +14,10 @@ import (
 
 	"satchel/internal/agent"
 	"satchel/internal/compat"
+	"satchel/internal/compute"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
 	"satchel/internal/job"
-	"satchel/internal/provider/vast"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
 	"satchel/internal/starts"
@@ -51,15 +51,6 @@ type AgentAPI interface {
 	PushSecrets(ctx context.Context, files []agent.SecretFile) error
 	FetchSecrets(ctx context.Context) ([]agent.SecretFile, error)
 	Promote(ctx context.Context, hostname string) error
-}
-
-// Provider rents machines; *vast.Client is one.
-type Provider interface {
-	Search(ctx context.Context, q vast.Query) ([]vast.Offer, error)
-	Create(ctx context.Context, offerID int64, r vast.CreateRequest) (int64, error)
-	Get(ctx context.Context, id int64) (vast.Instance, error)
-	List(ctx context.Context) ([]vast.Instance, error)
-	Destroy(ctx context.Context, id int64) error
 }
 
 // Mesh is what a move does with the tailnet; *mesh.API is one.
@@ -116,7 +107,7 @@ type Home interface {
 // no other move of the session runs meanwhile.
 type Mover struct {
 	Runtime  runtime.Runtime
-	Provider Provider
+	Provider compute.Provider
 	Mesh     Mesh
 	// Agents returns a client that talks to the session's agent on holder and to
 	// no other, whatever answers to the hostname.
