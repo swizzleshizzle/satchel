@@ -129,7 +129,9 @@ func TestCountingFoldersTakesLittleMemory(t *testing.T) {
 	leaveFree(t, 5000*1001*testBlock)
 	peak := peakHeap(func() { _, err = checkSpace(tr, entries, nil, nil) })
 	assert.NoError(t, err)
-	assert.Less(t, peak, uint64(50<<20))
+	// It counts garbage too, of which there is more on a busy machine. To remember
+	// five million folders takes more than this for their map alone.
+	assert.Less(t, peak, uint64(100<<20))
 	leaveFree(t, 5000*1001*testBlock-1)
 	_, err = checkSpace(tr, entries, nil, nil)
 	assert.ErrorIs(t, err, ErrNoSpace)

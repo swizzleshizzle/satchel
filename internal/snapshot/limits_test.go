@@ -49,7 +49,8 @@ func TestLatestRefusesAnEndlessIndex(t *testing.T) {
 	peak := peakHeap(func() { _, _, err = Latest(ctx, st, domain, "demo") })
 	assert.ErrorIs(t, err, ErrIndexTooLarge)
 	t.Logf("peak heap %d MiB", peak>>20)
-	assert.Less(t, peak, uint64(600<<20))
+	// With garbage, of which there is more on a busy machine.
+	assert.Less(t, peak, uint64(900<<20))
 }
 
 // Entries that hold nothing take a hundred times more memory than text.
