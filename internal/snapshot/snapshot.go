@@ -282,9 +282,10 @@ const maxEntryBytes = 64 << 20
 var ErrIndexTooLarge = errors.New("the snapshot's list of files is too large")
 
 // loadIndex decodes the index as it is read, so that its limits are checked
-// before memory is used for what is beyond them.
+// before memory is used for what is beyond them. Copies that a replica lacks may
+// use the reserve of its disk, as they may when a snapshot is saved.
 func loadIndex(ctx context.Context, st *store.Store, d crypt.Domain, m Manifest) (Index, error) {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(store.Dip(ctx, store.ForIndex))
 	defer cancel()
 	r, w := io.Pipe()
 	read := make(chan struct{})

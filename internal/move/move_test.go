@@ -528,10 +528,11 @@ func TestToLocalSaysThatCopiesWereLeftOut(t *testing.T) {
 	w := newWorld(t).rented()
 	w.leftOut = 100e9
 	require.NoError(t, w.toLocal())
-	for _, want := range []string{"safe in the replica they came from", "neither `satchel snapshot demo` nor a move away will work",
-		"Free 100.0 GB", "`satchel check demo`"} {
+	for _, want := range []string{"safe in the replica they came from", "`satchel snapshot demo` and a move away can be refused",
+		"needs 100.0 GB free beside", "`satchel check demo`"} {
 		assert.Contains(t, w.log.String(), want)
 	}
+	assert.Contains(t, LeftOut("demo", 1), " 0.1 GB of them", "a little is not nothing")
 }
 
 // Nothing is paid for a machine that the session cannot be restored on.

@@ -72,6 +72,11 @@ func runCheck(ctx context.Context, out, errOut io.Writer, st *store.Store, d cry
 	if err != nil {
 		return err
 	}
+	// Repaired by itself first, as it may use what the files have to leave free.
+	index, _, err := st.CheckDetail(store.Dip(ctx, store.ForIndex), d, m.Index)
+	if err != nil {
+		return err
+	}
 	ids := slices.Clone(m.Index)
 	for _, e := range idx.Entries {
 		ids = append(ids, e.Chunks...)
@@ -80,6 +85,7 @@ func runCheck(ctx context.Context, out, errOut io.Writer, st *store.Store, d cry
 	if err != nil {
 		return err
 	}
+	health.Repaired += index.Repaired
 	// Without the index the file chunks were not checked, so a result that shows
 	// no damage would be a false one.
 	if indexErr != nil && health.Lost == 0 {

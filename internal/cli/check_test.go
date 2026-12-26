@@ -453,3 +453,35 @@ func TestCheckSaysWhichDiskIsFull(t *testing.T) {
 	assert.Contains(t, errOut, "5 are free on its disk")
 	assert.NotContains(t, errOut, "limit_gb")
 }
+
+// roomForAnIndex is a replica on a disk with less than what is to be left on it,
+// but of which a snapshot's index may still use some.
+type roomForAnIndex struct{ backend.Backend }
+
+func (roomForAnIndex) Space(context.Context) (backend.Space, bool, error) {
+	return backend.Space{Free: 1 << 29, Size: 1 << 40, Block: 1}, true, nil
+}
+
+// A copy that is damaged is not found by a read that has had a good one first.
+func TestCheckRepairsAnIndexFromTheReserve(t *testing.T) {
+	f := newFixture(t, nil)
+	m := f.save(t, "demo", time.Now(), map[string]string{"/a": "one"})
+	require.Len(t, m.Index, 1)
+	home, far := backend.NewLocal("home", f.home), backend.NewLocal("r2", f.remote)
+	names, err := home.List(ctx, "chunks/")
+	require.NoError(t, err)
+	require.Len(t, names, 2)
+	for _, name := range names {
+		require.NoError(t, home.Put(ctx, name, []byte("damaged")))
+	}
+	f.st = store.New([]backend.Backend{far, roomForAnIndex{home}}, nil, testPol)
+	out, errOut, err := check(t, f, "demo")
+	require.NoError(t, err)
+	assert.Contains(t, errOut, `replica "home" still lacks 1 chunk(s)`, "that of the file")
+	assert.Contains(t, out, "Repaired 1 copy")
+	for _, name := range names {
+		data, err := home.Get(ctx, name)
+		require.NoError(t, err)
+		assert.Equal(t, strings.HasSuffix(name, m.Index[0].String()), string(data) != "damaged", name)
+	}
+}

@@ -392,3 +392,26 @@ func TestApplyMakesTheCopiesThatFit(t *testing.T) {
 		assert.Equal(t, 2, objects(t, second))
 	}
 }
+
+// Such as when home has all of the files but not the index that a rented machine
+// wrote. Nothing is then left out that a snapshot would have to add.
+func TestAnIndexIsCopiedIntoTheReserve(t *testing.T) {
+	const keep = 1 << 30
+	far := newReplica(t, "far")
+	both := store.New([]backend.Backend{far}, nil, testPol)
+	save(t, both, "", Index{Entries: []Entry{stored(t, both, "/f", "x")}})
+	for _, room := range []bool{true, false} {
+		disk := &backend.Space{Disk: 1, Free: keep / 8, Size: 1 << 40, Block: testBlock}
+		if room {
+			disk.Free += 4 * testBlock
+		}
+		here := newSmall(t, "home", disk)
+		st := store.New([]backend.Backend{here, far}, nil, testPol)
+		_, _, err := Latest(ctx, st, domain, "demo")
+		require.NoError(t, err)
+		assert.Equal(t, room, st.LeftOut() == 0)
+		if room {
+			assert.Equal(t, 2, objects(t, here), "the index and the manifest")
+		}
+	}
+}

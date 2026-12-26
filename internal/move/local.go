@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -162,11 +163,12 @@ func (l *toLocal) upToLease(ctx context.Context) error {
 
 // LeftOut says what a restore here did not do for lack of room.
 func LeftOut(name string, bytes int64) string {
+	gb := math.Ceil(float64(bytes)/1e8) / 10 // so that a little is not shown as none
 	return fmt.Sprintf("WARNING: the session's files are all here, and safe in the replica they came from, but %.1f GB of them "+
-		"were not copied to the replica on this machine as well: its disk has no room for both. Until it has, neither "+
-		"`satchel snapshot %s` nor a move away will work, so new work is not saved. Free %.1f GB beside the 1 GB or so that "+
-		"satchel leaves for other programs; `satchel check %s` then makes the copies",
-		float64(bytes)/1e9, name, float64(bytes)/1e9, name)
+		"were not copied to the replica on this machine as well: its disk has no room for both. Until it has, "+
+		"`satchel snapshot %s` and a move away can be refused, and new work is then not saved. This needs %.1f GB free beside "+
+		"the 1 GB or so that satchel leaves for other programs; `satchel check %s` then makes the copies",
+		gb, name, gb, name)
 }
 
 func (l *toLocal) setUp(ctx context.Context) error {
