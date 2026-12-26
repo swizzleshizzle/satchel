@@ -259,7 +259,7 @@ satchel destroy <id> --force     # ends it; the work since the last snapshot is 
 satchel up demo --take-over      # starts the last snapshot here
 ```
 
-`satchel ls` shows the ID as `vast:<id>`. `destroy` refuses while a move of the session is running.
+`satchel ls` shows the ID as `vast:<id>`. `destroy` only ends machines that satchel rented, which it knows by its own record or by the machine's label. `destroy` refuses while a move of the session is running.
 
 **If satchel keeps saying that a machine may be billing** although you ended it in Vast's console, it can't check that, because the Vast key is missing or refused. The message names the note to delete.
 
@@ -289,7 +289,7 @@ satchel run demo    # starts the job again
 
 If you restarted the container yourself with `docker restart`, `satchel up demo` reconnects it.
 
-Your Claude Code login is still there, also after a move home. Only a session that an older version of satchel brought home still has it in memory: log in again there.
+Your Claude Code login is still there, also after a move home.
 
 ## Back up the first copy
 
