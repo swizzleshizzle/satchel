@@ -8,7 +8,7 @@ What you need to set up before satchel can store sessions and rent GPUs: three s
 | Tailscale | Connects your machines and sessions | Free on the Personal plan |
 | Vast.ai | Rents the GPUs | $10 of prepaid credit to start |
 
-**Don't paste keys into a chat with Claude.** Chats are saved to disk. Put them in the file from step 1, and Claude can use them from there without displaying them.
+**Don't paste keys into a chat with an AI assistant.** Chats are often saved. Put them in the file from step 1.
 
 ## 1. Create the keys file
 
@@ -133,26 +133,13 @@ If a training run ever needs something on your home network, add a rule for that
 
 Go on with [setup.md](setup.md), which copies these values into satchel's config.
 
-You don't need a Hugging Face account, because the example model should download without one. You'll sign in to Claude Code once, inside your first session.
+You don't need a Hugging Face account: the example's model downloads without one.
 
 **If a key ever leaks,** delete it on the same page where you made it, create a new one, and update the file.
 
 ## Rough budget
 
-### Building and testing the first version: about $25, and allow up to $40
-
-| Item | Assumption | Estimate |
-|---|---|---|
-| Test moves on an RTX 3090 | 25 hours at about $0.40 | $10 |
-| Final tests on an RTX 4090 | 5 hours at about $0.95 | $5 |
-| Data transfer on Vast.ai | about 375 GB at $0.012 and 100 GB at $0.05 | $9–10 |
-| Cloudflare R2 | capped at 9 GB, inside the free 10 GB | $0 |
-| Tailscale, Go, Docker images | free | $0 |
-| **Total** | | **about $25** |
-
-The hours and data sizes are guesses. The rates are real: they come from verified datacenter machines listed on Vast.ai on 2026-12-24, and they change daily. Start with $10 and top up as needed.
-
-### Using it afterwards
+The rates come from verified datacenter machines listed on Vast.ai on 2026-12-24. They change daily. $10 of credit is enough to try satchel: a short test move there and back cost about $0.06.
 
 | Use | Rate |
 |---|---|

@@ -30,9 +30,11 @@ satchel uses `/usr/bin/docker` and `unix:///var/run/docker.sock`, whatever is on
 
 ## 2. Build satchel
 
-On the home machine, in a copy of this repository:
+On the home machine:
 
 ```bash
+git clone https://github.com/swizzleshizzle/satchel.git
+cd satchel
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ~/.satchel/bin/satchel ./cmd/satchel
 ```
 
@@ -274,8 +276,6 @@ satchel up demo --take-over      # starts the last snapshot here
 **If satchel says that a record of a start is damaged**, the message names the file and what to do. It never deletes the file by itself, because a rented machine may depend on it.
 
 **If satchel says that an agent can't prove who it is**, it sends that machine nothing.
-
-**If you used satchel before December 26, 2026**: sessions and snapshots of those versions can't be opened by this one, because stored data is encrypted in a new way. Before you install this version, copy your work out of each session with `scp`. Then start with an empty bucket, an empty `~/.satchel/replica` and a new session.
 
 ## After a reboot
 

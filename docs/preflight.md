@@ -1,6 +1,6 @@
 # Preflight results
 
-Checks made for the first version, on real hardware and with real accounts.
+Notes from building the first version: checks on real hardware and with real accounts. You don't need them to use satchel.
 
 | Check | Result | Date |
 |---|---|---|
@@ -33,7 +33,7 @@ Checks made for the first version, on real hardware and with real accounts.
 ## Docker on the home machine
 
 - `docker` on `PATH` is a wrapper that runs the Windows `docker.exe`. With it, `-v /home/...:/x` mounts an **empty folder** and reports no error.
-- `/usr/bin/docker` with `DOCKER_HOST=unix:///var/run/docker.sock` mounts Linux folders correctly. Satchel must use this.
+- `/usr/bin/docker` with `DOCKER_HOST=unix:///var/run/docker.sock` mounts Linux folders correctly. satchel uses this.
 
 ## Keys
 
