@@ -17,7 +17,14 @@ import (
 
 // serverConfig is a real S3 server on this machine, which unlike the fake checks
 // keys, signatures and regions. The tests that use it make buckets there and leave
-// them, so it must be one that is thrown away afterwards.
+// them, so it must be one that is thrown away afterwards. It needs testAccess and
+// testSecret as its keys and one region of its own:
+//
+//	docker run -d -p 127.0.0.1:7070:7070 -e ROOT_ACCESS_KEY=test-access-key-value \
+//	  -e ROOT_SECRET_KEY=test-secret-key-value --entrypoint sh versity/versitygw \
+//	  -c 'mkdir /tmp/data && exec versitygw --region eu-west-1 posix /tmp/data'
+//	SATCHEL_TEST_S3=http://127.0.0.1:7070 SATCHEL_TEST_S3_REGION=eu-west-1 \
+//	  go test -run OnAServer ./internal/backend
 func serverConfig(t *testing.T) config.ReplicaConfig {
 	t.Helper()
 	at := os.Getenv("SATCHEL_TEST_S3")

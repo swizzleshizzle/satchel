@@ -304,6 +304,8 @@ func TestAddress(t *testing.T) {
 	}{
 		"account.example.com":           {"account.example.com", true, false},
 		"https://account.example.com/":  {"account.example.com", true, false},
+		"HTTPS://account.example.com/":  {"account.example.com", true, false},
+		"HTTP://account.example.com":    {"account.example.com", false, true},
 		"http://account.example.com:90": {"account.example.com:90", false, true},
 		"http://192.0.2.7/":             {"192.0.2.7", false, true},
 		"http://127.0.0.1.example.com":  {"127.0.0.1.example.com", false, true},

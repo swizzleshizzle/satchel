@@ -58,11 +58,16 @@ func (r ReplicaConfig) Remote() bool { return r.Kind == "s3" }
 // Address returns the host, with the port if any, of an s3 replica's endpoint,
 // and whether it is reached over https, which it is unless it says http://.
 func (r ReplicaConfig) Address() (address string, secure bool) {
-	address, plain := strings.CutPrefix(r.Endpoint, "http://")
-	if !plain {
-		address = strings.TrimPrefix(address, "https://")
+	address, secure = r.Endpoint, true
+	if scheme, rest, found := strings.Cut(address, "://"); found {
+		switch strings.ToLower(scheme) {
+		case "http":
+			address, secure = rest, false
+		case "https":
+			address = rest
+		}
 	}
-	return strings.TrimSuffix(address, "/"), !plain
+	return strings.TrimSuffix(address, "/"), secure
 }
 
 // Unprotected reports an s3 replica that is reached over a network without

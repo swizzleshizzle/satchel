@@ -1018,6 +1018,12 @@ func TestS3Region(t *testing.T) {
 		{"s3.eu-west-1.amazonaws.com", "", "s3.dualstack.eu-west-1.amazonaws.com", "eu-west-1"},
 		{"https://S3.eu-west-1.amazonaws.com/", "eu-west-1", "s3.dualstack.eu-west-1.amazonaws.com", "eu-west-1"},
 		{"s3.dualstack.eu-west-1.amazonaws.com", "", "s3.dualstack.eu-west-1.amazonaws.com", "eu-west-1"},
+		{"HTTPS://s3.eu-west-1.amazonaws.com:443", "", "s3.dualstack.eu-west-1.amazonaws.com", "eu-west-1"},
+		{"s3-eu-west-1.amazonaws.com", "", "s3.dualstack.eu-west-1.amazonaws.com", "eu-west-1"},
+		{"s3-fips.dualstack.us-east-1.amazonaws.com", "", "s3-fips.dualstack.us-east-1.amazonaws.com", "us-east-1"},
+		{"s3.cn-north-1.amazonaws.com.cn", "", "s3.dualstack.cn-north-1.amazonaws.com.cn", "cn-north-1"},
+		{"ec2-192-0-2-7.compute-1.amazonaws.com:9000", "", "ec2-192-0-2-7.compute-1.amazonaws.com:9000", "auto"},
+		{"minio-1.eu-west-1.elb.amazonaws.com", "home-1", "minio-1.eu-west-1.elb.amazonaws.com", "home-1"},
 		{"s3.amazonaws.com", "", "s3.dualstack.us-east-1.amazonaws.com", "us-east-1"},
 		{"s3.amazonaws.com", "ap-southeast-2", "s3.dualstack.ap-southeast-2.amazonaws.com", "ap-southeast-2"},
 	} {
@@ -1032,11 +1038,13 @@ func TestS3Region(t *testing.T) {
 	}
 	for _, c := range []struct{ endpoint, region, want string }{
 		{"satchel-test.s3.eu-west-1.amazonaws.com", "", "bucket's name"},
+		{"another-one.s3.eu-west-1.amazonaws.com", "eu-west-1", "bucket's name"},
+		{"s3.amazonaws.com", "us-east", "knows Amazon to have"},
 		{"s3.eu-west-1.amazonaws.com", "eu-west-2", "not the one that endpoint names"},
 		{"s3.eu-west-1.amazonaws.com", "auto", "not the one that endpoint names"},
 		{"s3.amazonaws.com", "auto", "knows Amazon to have"},
 		{"s3.xx-nowhere-9.amazonaws.com", "", "knows Amazon to have"},
-		{"s3-odd.amazonaws.com", "", "region is empty"},
+		{"s3.odd.amazonaws.com", "", "region is empty"},
 		{"s3.amazonaws.com", testSecret, "knows Amazon to have"},
 	} {
 		rc := s3Config(c.endpoint)
@@ -1046,6 +1054,15 @@ func TestS3Region(t *testing.T) {
 		if err != nil {
 			assert.NotContains(t, err.Error(), testSecret)
 		}
+	}
+}
+
+func TestAmazonBucketNames(t *testing.T) {
+	for bucket, want := range map[string]string{"ab": "not a name", "my-satchel/": "not a name", "a--use1-az4--x-s3": "directory bucket"} {
+		rc := s3Config("s3.eu-west-1.amazonaws.com")
+		rc.Bucket = bucket
+		_, err := NewS3(rc)
+		assert.ErrorContains(t, err, want, bucket)
 	}
 }
 

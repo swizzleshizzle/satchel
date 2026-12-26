@@ -7,7 +7,7 @@
 ## Summary
 
 - Use **adapters compiled into the one binary**, chosen in the config. No plug-ins loaded at run time.
-- Storage is nearly there. Amazon S3 needs small fixes, and Azure Blob needs one new adapter.
+- Storage is nearly there. Amazon S3 is built but not tried with Amazon itself, and Azure Blob needs one new adapter.
 - Rented machines are behind an interface, but messages, settings and leases still name Vast.
 - The network is the hard part. Tailscale does three jobs at once. The realistic alternative is **SSH, dialled from home to the rented machine**, and it does less than Tailscale.
 - Containers already have an interface. A second implementation has little value now.
@@ -59,9 +59,9 @@ Optional abilities, which the core asks for and can do without:
 | Limited credentials | the [limited keys proposal](limited-keys.md) | the full key is handed over, with a warning |
 | Write only if unchanged | closing a known gap: two machines that take a lease at the same moment both believe they have it | as today |
 
-**The cap stays on by default.** Every storage service that bills gets 9 GB if the config says nothing, whoever runs it. No unlimited default for a new service. Messages say "your provider's free allowance" and name R2's 10 GB only for R2.
+**The cap stays on by default.** Every storage service that bills gets 9 GB if the config says nothing, whoever runs it. No unlimited default for a new service. Messages name R2's 10 GB only for R2.
 
-**Downloads can cost money.** R2 charges nothing for them. Amazon's price page lists 100 GB a month free, then a price per GB. Each move to a rented machine downloads the session. A `download_price_per_gb` setting would let `move` show that beside the machine's price.
+**Downloads can cost money.** R2 charges nothing for them. Amazon's price page lists 100 GB a month free, then a price per GB. Each move to a rented machine downloads the session, a move home the work done there, and `satchel check` the whole latest snapshot. A `download_price_per_gb` setting would let `move` show that beside the machine's price.
 
 ### Compute
 

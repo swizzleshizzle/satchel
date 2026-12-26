@@ -27,7 +27,7 @@ Every replica of kind `s3` has a cap of 9 GB until you set another `limit_gb`, w
    }
    ```
 
-   This key can't delete anything, because satchel never deletes. It can still overwrite. A rented machine gets this key, so [replace it after every rental](setup.md#after-a-rental), as with R2.
+   This key can't delete anything, because satchel never deletes. It can still overwrite. A rented machine gets this key, so replace it after every rental: create a second access key for the same user, do steps 2 and 3 of [After a rental](setup.md#after-a-rental), then delete the old key.
 3. Create an access key for that user, and add the replica to `~/.satchel/config.toml`:
 
    ```toml
@@ -40,10 +40,10 @@ Every replica of kind `s3` has a cap of 9 GB until you set another `limit_gb`, w
    secret_key = '...'
    ```
 
-   `endpoint` names the bucket's region and leaves the bucket out. satchel takes the region from it. You can also set `region` yourself, but it has to be the same one.
+   `endpoint` names the bucket's region and leaves the bucket out. satchel takes the region from it. You can also set `region` yourself, but it has to be the same one. If satchel says that it doesn't know the region, use a bucket in another one.
 4. Set a budget alert at Amazon.
 
-**What it costs:** Amazon bills for storage, for requests, and for data that leaves it. Each move to a rented machine downloads the session once. Look at [Amazon's prices](https://aws.amazon.com/s3/pricing/) for your region first. R2 doesn't charge for downloads.
+**What it costs:** Amazon bills for storage, for requests, and for data that leaves it. These download: every move to a rented machine (the session and the satchel program), every move home (the work done there), and every `satchel check` (the whole latest snapshot, each time). Look at [Amazon's prices](https://aws.amazon.com/s3/pricing/) for your region first. R2 doesn't charge for downloads.
 
 ## Other services
 
