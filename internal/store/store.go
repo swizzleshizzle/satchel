@@ -299,7 +299,8 @@ func (s *Store) write(ctx context.Context, name string, data []byte, targets ...
 // Into how many parts Dip divides the reserve of a disk, of which one is left.
 const (
 	// ForFiles is for a snapshot whose files fitted beside the whole reserve when
-	// it was begun, so that a little that others write does not end it.
+	// it was begun, so that a little that others write does not end it, and for one
+	// that adds only a little.
 	ForFiles = 2
 	// ForIndex is for what describes a snapshot: small beside its files, and
 	// written also if no file is new.

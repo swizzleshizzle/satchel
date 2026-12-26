@@ -306,7 +306,7 @@ func newSmall(t *testing.T, name string, disk *backend.Space) small {
 // nor the others be sent what then belongs to no snapshot.
 func TestCaptureRefusesWhatTheDiskOfAReplicaCannotHold(t *testing.T) {
 	const chunk = 16 * testBlock
-	const keep = 1 << 30
+	const keep = 64 * testBlock    // of a small disk, so that the file is no small addition
 	const file = chunk + testBlock // sealed, in whole blocks
 	const some = 4 * testBlock     // more than the index takes
 	for name, c := range map[string]struct {
@@ -329,7 +329,7 @@ func TestCaptureRefusesWhatTheDiskOfAReplicaCannotHold(t *testing.T) {
 		"beside a cap": {keep + file + some, 1, false, false, some, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			disk := &backend.Space{Disk: 1, Free: c.free, Size: 1 << 40, Block: testBlock}
+			disk := &backend.Space{Disk: 1, Free: c.free, Size: 10 * keep, Block: testBlock}
 			far := newReplica(t, "far")
 			var here, all []backend.Backend
 			for i := range c.here {
@@ -413,5 +413,39 @@ func TestAnIndexIsCopiedIntoTheReserve(t *testing.T) {
 		if room {
 			assert.Equal(t, 2, objects(t, here), "the index and the manifest")
 		}
+	}
+}
+
+// The log of a job grows by a little all the time, which must not keep a session
+// from being saved and moved as soon as the disk has less than the reserve.
+func TestCaptureMayUseTheReserveForALittle(t *testing.T) {
+	const keep = 80 * testBlock // an eighth of it is 10 blocks
+	const some = 4 * testBlock  // more than the index takes
+	for name, c := range map[string]struct {
+		size, free int64
+		fits       bool
+	}{
+		"a little":                     {4 * testBlock, keep/2 + 5*testBlock + some, true},
+		"a little, but too much":       {4 * testBlock, keep/2 + 4*testBlock, false},
+		"more, beside half of it":      {16 * testBlock, keep/2 + 17*testBlock + some, false},
+		"more, beside nearly all":      {16 * testBlock, keep + 16*testBlock, false},
+		"more, beside the whole of it": {16 * testBlock, keep + 17*testBlock + some, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			disk := &backend.Space{Disk: 1, Free: c.free, Size: 10 * keep, Block: testBlock}
+			here, far := newSmall(t, "home", disk), newReplica(t, "far")
+			st := store.New([]backend.Backend{here, far}, nil, testPol)
+			root := newRoot(t)
+			base := scan(t, root)
+			put(t, root, "f", random(t, int(c.size)))
+			idx, err := Capture(ctx, st, domain, root, base, nil, nil)
+			if c.fits {
+				require.NoError(t, err)
+				save(t, st, "", idx)
+				return
+			}
+			require.ErrorIs(t, err, ErrNoSpace)
+			assert.Zero(t, objects(t, far))
+		})
 	}
 }

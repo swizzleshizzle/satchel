@@ -717,6 +717,10 @@ func (a *adding) size(chunks, bytes int64) int64 {
 	return bytes + chunks*(crypt.Overhead+a.block-1)
 }
 
+// littleOf is which part of a disk's reserve a snapshot may add and still count as
+// a small addition.
+const littleOf = 8
+
 // checkRoom refuses a snapshot that would not fit under the storage cap, or on
 // the disk of a replica on this machine.
 func checkRoom(ctx context.Context, st *store.Store, d crypt.Domain, t tree, entries []Entry) error {
@@ -779,10 +783,15 @@ func checkRoom(ctx context.Context, st *store.Store, d crypt.Domain, t tree, ent
 			files += a.bytes
 		}
 		need, keep := files+index*int64(len(on[i])), disk.Reserve()
+		switch {
 		// With no file to add, as when the session only moves, what describes the
 		// snapshot may use the reserve.
-		if files == 0 {
+		case files == 0:
 			keep /= store.ForIndex
+		// Logs grow all the time, so a little more may use some of it: as much as
+		// the writes of a snapshot that fits may.
+		case need <= keep/littleOf:
+			keep /= store.ForFiles
 		}
 		if len(on[i]) > 0 && need > disk.Free-keep {
 			return fmt.Errorf("nothing was saved, to any replica: %w",
