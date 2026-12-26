@@ -40,7 +40,7 @@ func newListCmd() *cobra.Command {
 				if rentals != nil {
 					h.warnStrays(cmd.Context(), cmd.ErrOrStderr(), "", move.Stored{Store: e.store, Domain: e.domain}, rentals)
 				}
-				if e.config.Tailscale.OAuthClientID != "" {
+				if hasNetwork(e.config) {
 					h.warnUnknown(cmd.Context(), cmd.ErrOrStderr(),
 						networkFor(cmd.Context(), e.config, nil).SessionDevices, rentals)
 				}
