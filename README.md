@@ -4,7 +4,15 @@ satchel moves a training session from your own GPU machine to a rented one, and 
 
 It is for people who train models at home and sometimes need a bigger GPU. You work in a Linux container, a *session*. When you move it, your files, the packages you installed and your checkpoints go with it, and your training job starts again where it stopped. You don't rebuild the environment on the rented machine.
 
-`satchel` is a working name.
+## Status: early
+
+This is a first version, made by one person and used on one setup. Expect rough edges, and commands and settings that change. **Keep your own copy of work you can't lose**, and keep only a small balance at Vast.
+
+| | |
+|---|---|
+| Tested for real | Two trips to a rented machine on Vast.ai and back, without losing a training step: a 1 GB model on December 25, 2026, with an earlier version, and a small session on December 26 with this one, including the check that a machine is the one satchel started ([details](docs/preflight.md#a-real-move-to-vast-and-back)) |
+| Tested against a stand-in for Vast | Hosts that fail to start, a move that is interrupted or killed, and a rental that Vast won't end |
+| Not tried | A host dying in the middle of a real move, VS Code, more than one GPU, storage other than Cloudflare R2, and a home machine other than the one it was built on (WSL2 with a GTX 1070) |
 
 ## A two-minute tour
 
@@ -34,8 +42,8 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 
 - A **home machine**: Linux or WSL2 with Docker and an NVIDIA GPU
 - **Tailscale**, which connects your machines and sessions
-- For moving: a **Cloudflare R2** bucket (or other S3-compatible storage) and a **Vast.ai** account with prepaid credit
-- Go 1.27.5 or newer, to build it
+- For moving: a **Cloudflare R2** bucket (other S3-compatible storage should work, but hasn't been tried) and a **Vast.ai** account with prepaid credit
+- **Go** 1.27.5 or newer, to build it. There are no ready-made downloads yet
 
 ## Guides
 
@@ -76,7 +84,6 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 
 - An image covers one range of GPU architectures. RTX 50 cards don't work with the default image, and satchel won't rent them.
 - A session with a very busy home folder may fail to save with `filesystem kept changing during the scan`. Try again when it's quieter.
-- `satchel move` has made one real round trip to a rented Vast machine (see `docs/preflight.md`). Failures such as a host dying mid-move were tested only against a stand-in for Vast.
 - One home machine per store. Two home machines sharing a bucket are not protected from each other.
 - Sessions' SSH forwards ports only to the session's own `localhost`. Remote (`-R`), agent and X11 forwarding are refused. VS Code Remote-SSH should work, but has not been tried with a real VS Code yet.
 
