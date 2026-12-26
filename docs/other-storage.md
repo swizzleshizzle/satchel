@@ -27,7 +27,7 @@ Every replica of kind `s3` has a cap of 9 GB until you set another `limit_gb`, w
    }
    ```
 
-   This key can't delete anything, because satchel never deletes. It can still overwrite. A rented machine gets this key, so replace it after every rental: create a second access key for the same user, do steps 2 and 3 of [After a rental](setup.md#after-a-rental), then delete the old key.
+   This key can't delete anything, because satchel never deletes. It can still overwrite. A rented machine gets this key, so replace it after every rental: create a second access key for the same user, do steps 2 and 3 of [After a rental](setup.md#after-a-rental), then delete the old key, once no other session is on a rented machine.
 3. Create an access key for that user, and add the replica to `~/.satchel/config.toml`:
 
    ```toml

@@ -1,6 +1,6 @@
 # Proposal: satchel without a fixed provider
 
-**Status: begun.** Storage, machines and the network are behind interfaces inside the program, with no new service and no new setting yet. The goal: satchel's core knows no company's product. Storage, rented machines, the network and the container program each sit behind an interface, and today's services become the first implementation of each. Amazon S3 should be as easy to set up as R2.
+**Status: begun.** Storage, machines and the network are behind interfaces inside the program. Amazon S3 is built in, but not tried with Amazon itself. No other service is new, and no setting. The goal: satchel's core knows no company's product. Storage, rented machines, the network and the container program each sit behind an interface, and today's services become the first implementation of each. Amazon S3 should be as easy to set up as R2.
 
 "Checked" below means read in this repository or in the provider's documentation. What nobody has checked is marked **to test**.
 
