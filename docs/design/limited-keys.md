@@ -23,7 +23,7 @@ R2 can derive [temporary credentials](https://developers.cloudflare.com/r2/api/s
 | Lifetime | a few hours. Home sends a new one over the tailnet while the session is there |
 
 - Reading and writing cover different prefixes, so this takes two credentials.
-- **Overwriting** is still possible with `PutObject`. A [bucket lock](https://developers.cloudflare.com/r2/buckets/bucket-locks/) on `chunks/` and `snapshots/` prevents it, along with deletion. satchel never rewrites those objects, except when `check` repairs a damaged copy in the bucket; that would then need the lock lifted. A lock can also stop the user from emptying the bucket, so it should be optional and set up by the user.
+- **Overwriting** is still possible with `PutObject`. A [bucket lock](https://developers.cloudflare.com/r2/buckets/bucket-locks/) on `chunks/` and `snapshots/` prevents it, along with deletion. satchel never rewrites those objects, except when a damaged copy in the bucket is repaired, by `check` or by any read; that would then need the lock lifted. A lock can also stop the user from emptying the bucket, so it should be optional and set up by the user.
 - If home is off for longer than the lifetime, the host can't save until home is back. The training goes on, and the snapshot is tried again. A longer lifetime makes this rarer and a copied key useful for longer. Suggested: 24 hours, renewed every hour.
 - The host's storage cap must still be counted for the whole bucket. That needs listing without a prefix, or home has to tell the host how much room is left. Suggested: home tells it.
 - Other S3 providers differ. Without temporary credentials, satchel should say at `move` that the full key is handed over.
