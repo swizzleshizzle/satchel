@@ -127,8 +127,8 @@ func runCheck(ctx context.Context, out, errOut io.Writer, b session.Book, d cryp
 	} else {
 		printLostFiles(errOut, idx, found.Lost)
 	}
-	return errors.Join(fmt.Errorf("%d of %d chunks are lost: the latest snapshot of %q cannot be fully restored",
-		health.Lost, health.Chunks, name), manifestErr, saveErr)
+	return errors.Join(fmt.Errorf("%d of %d chunks are lost: snapshot %s of %q cannot be fully restored",
+		health.Lost, health.Chunks, id, name), manifestErr, saveErr)
 }
 
 // saveRecord dates a result, keeps it and prints it. It is printed even if it

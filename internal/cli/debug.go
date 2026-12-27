@@ -23,7 +23,7 @@ func newDebugCmd() *cobra.Command {
 	}
 	cmd.AddCommand(&cobra.Command{
 		Use:   "index <name>",
-		Short: "Print every path in a session's latest snapshot",
+		Short: "Print every path in a session's last confirmed snapshot",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := loadEnv(cmd.ErrOrStderr())
@@ -53,6 +53,9 @@ func runDebugIndex(ctx context.Context, out, errOut io.Writer, b session.Book, d
 	}
 	for _, line := range look.Warnings(name) {
 		fmt.Fprintln(errOut, line)
+	}
+	if look.Missing() {
+		return fmt.Errorf("the confirmed snapshot %s of %q is not in the storage any more", look.Snapshot.ID, name)
 	}
 	_, idx, err := snapshot.Read(ctx, b.Store, d, name, look.Snapshot)
 	if err != nil {

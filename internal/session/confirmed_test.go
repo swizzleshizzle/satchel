@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -59,12 +60,12 @@ func TestAForgedSnapshotDoesNotCount(t *testing.T) {
 	require.ErrorIs(t, err, snapshot.ErrNoSnapshot)
 
 	mine := put(t, st, "")
-	require.NoError(t, b.Confirm(ctx, "demo", mine))
+	require.NoError(t, b.Confirm(ctx, "demo", mine, "img"))
 	assert.Empty(t, look(t, b).Warnings("demo"))
 	forged := put(t, st, mine.ID)
 	for _, l := range []func() (Look, error){
 		func() (Look, error) { return b.Look(ctx, "demo") },
-		func() (Look, error) { return b.Settle(ctx, "demo", domain) },
+		func() (Look, error) { return b.Settle(ctx, "demo") },
 	} {
 		got, err := l()
 		require.NoError(t, err)
@@ -77,10 +78,10 @@ func TestAForgedSnapshotDoesNotCount(t *testing.T) {
 
 	// The next save is later than what was forged, or not: both ways it counts.
 	next := put(t, st, forged.ID)
-	require.NoError(t, b.Confirm(ctx, "demo", next))
+	require.NoError(t, b.Confirm(ctx, "demo", next, "img"))
 	assert.Equal(t, next, look(t, b).Snapshot)
 	assert.Empty(t, look(t, b).Newer)
-	require.NoError(t, b.Confirm(ctx, "demo", mine))
+	require.NoError(t, b.Confirm(ctx, "demo", mine, "img"))
 	l := look(t, b)
 	assert.Equal(t, mine, l.Snapshot)
 	assert.Equal(t, []string{forged.ID}, l.Newer, "the one that counted before is not asked about")
@@ -90,10 +91,10 @@ func TestAcceptPassesOverWhatIsNewer(t *testing.T) {
 	st, _ := newStore(t)
 	b := newBook(t, st)
 	mine := put(t, st, "")
-	require.NoError(t, b.Confirm(ctx, "demo", mine))
+	require.NoError(t, b.Confirm(ctx, "demo", mine, "img"))
 	forged := put(t, st, mine.ID)
 
-	passed, err := b.Accept(ctx, "demo", mine)
+	passed, err := b.Accept(ctx, "demo", mine, "img")
 	require.NoError(t, err)
 	assert.Equal(t, []string{forged.ID}, passed)
 	assert.Empty(t, look(t, b).Newer)
@@ -103,39 +104,118 @@ func TestAcceptPassesOverWhatIsNewer(t *testing.T) {
 
 	// What was passed over stays so when the session goes on from before it.
 	between := snapshot.Ref{ID: mine.ID[:len(mine.ID)-8] + "ffffffff", Digest: mine.Digest}
-	require.NoError(t, b.Confirm(ctx, "demo", between))
+	require.NoError(t, b.Confirm(ctx, "demo", between, "img"))
 	assert.Equal(t, []string{other.ID}, look(t, b).Newer)
 
-	passed, err = b.Accept(ctx, "demo", other)
+	passed, err = b.Accept(ctx, "demo", other, "img")
 	require.NoError(t, err)
 	assert.Empty(t, passed)
 	assert.Equal(t, other, look(t, b).Snapshot)
 }
 
-func TestTheFirstNoteIsForTheNewestSnapshot(t *testing.T) {
+// A past host may have added the newest one, so nothing but a save or the user
+// makes the first note.
+func TestNoSnapshotIsConfirmedByItself(t *testing.T) {
 	st, replicas := newStore(t)
 	b := newBook(t, st)
 	put(t, st, "")
 	newest := put(t, st, look(t, b).Snapshot.ID)
-	l := look(t, b)
-	assert.Equal(t, snapshot.Ref{ID: newest.ID}, l.Snapshot, "a look confirms nothing")
-	assert.False(t, l.Confirmed)
-	_, err := replicas[0].Get(ctx, noteName)
-	require.ErrorIs(t, err, backend.ErrNotFound)
+	for _, l := range []func() (Look, error){
+		func() (Look, error) { return b.Look(ctx, "demo") },
+		func() (Look, error) { return b.Settle(ctx, "demo") },
+	} {
+		got, err := l()
+		require.NoError(t, err)
+		assert.Equal(t, snapshot.Ref{ID: newest.ID}, got.Snapshot)
+		assert.False(t, got.Confirmed)
+		assert.Contains(t, got.Warnings("demo")[0], "no snapshot of \"demo\" is confirmed yet")
+		_, err = replicas[0].Get(ctx, noteName)
+		require.ErrorIs(t, err, backend.ErrNotFound)
+		assert.NoFileExists(t, filepath.Join(b.Dir, "demo"))
+	}
+}
 
-	l, err = b.Settle(ctx, "demo", domain)
+// This machine's copy decides, so a replica that refuses one stops nothing.
+func TestANoteThatDoesNotReachTheStorageIsAWarning(t *testing.T) {
+	_, replicas := newStore(t)
+	cloud := &down{Backend: replicas[1], noPut: true}
+	st := store.New([]backend.Backend{replicas[0], cloud}, nil, testPol)
+	b := newBook(t, st)
+	var warned []string
+	b.Warn = func(line string) { warned = append(warned, line) }
+	mine := put(t, st, "")
+	require.NoError(t, b.Confirm(ctx, "demo", mine, "img"))
+	require.Len(t, warned, 1)
+	assert.Equal(t, mine, look(t, b).Snapshot)
+
+	cloud.noPut = false
+	_, err := b.Settle(ctx, "demo")
 	require.NoError(t, err)
-	assert.Equal(t, newest, l.Snapshot)
-	assert.Contains(t, l.Warnings("demo")[0], "is confirmed now")
-	l, err = b.Settle(ctx, "demo", domain)
+	assert.Len(t, warned, 1)
+	assert.Equal(t, note(t, replicas[0]), note(t, replicas[1]))
+}
+
+// One good and one damaged note, and none here: not enough to go on, but the good
+// one's knowledge is not lost.
+func TestAGoodNoteBesideADamagedOneIsKept(t *testing.T) {
+	st, replicas := newStore(t)
+	b := newBook(t, st)
+	mine := put(t, st, "")
+	require.NoError(t, b.Confirm(ctx, "demo", mine, "img"))
+	forged := put(t, st, mine.ID)
+	_, err := b.Accept(ctx, "demo", mine, "img")
 	require.NoError(t, err)
-	assert.Empty(t, l.Warnings("demo"), "only once")
+	require.NoError(t, replicas[0].Put(ctx, noteName, []byte("garbage")))
+	b.Dir = t.TempDir()
+	l, err := b.Look(ctx, "demo")
+	require.ErrorIs(t, err, store.ErrCorrupt)
+	assert.Equal(t, mine, l.Snapshot)
+	between := snapshot.Ref{ID: mine.ID[:len(mine.ID)-8] + "ffffffff", Digest: mine.Digest}
+	require.NoError(t, b.Confirm(ctx, "demo", between, "img"))
+	assert.Empty(t, look(t, b).Newer, "%s was passed over before", forged.ID)
+}
+
+func TestANoteStaysSmall(t *testing.T) {
+	st, replicas := newStore(t)
+	b := newBook(t, st)
+	var passed []string
+	for i := range 1000 {
+		passed = append(passed, fmt.Sprintf("20990101T000000Z-%08x", i))
+	}
+	require.NoError(t, b.set(ctx, "demo", 0, put(t, st, ""), "img", passed))
+	assert.Less(t, len(note(t, replicas[0])), 4096, "what fits past every cap")
+	assert.Equal(t, passed[900:], look(t, b).note.Passed)
+}
+
+func TestStateOfASnapshot(t *testing.T) {
+	st, _ := newStore(t)
+	b := newBook(t, st)
+	older := put(t, st, "")
+	assert.Equal(t, "not known", look(t, b).State(older.ID))
+	mine := put(t, st, older.ID)
+	passed := put(t, st, mine.ID)
+	_, err := b.Accept(ctx, "demo", mine, "img")
+	require.NoError(t, err)
+	added := put(t, st, passed.ID)
+	l := look(t, b)
+	assert.Equal(t, "img", l.Image)
+	for id, want := range map[string]string{older.ID: "older", mine.ID: "confirmed", passed.ID: "passed over", added.ID: "NOT CONFIRMED"} {
+		assert.Equal(t, want, l.State(id))
+	}
 }
 
 // down is a replica that can be told not to answer.
 type down struct {
 	backend.Backend
-	err error
+	err   error
+	noPut bool // of the note
+}
+
+func (d *down) Put(c context.Context, name string, data []byte) error {
+	if d.noPut && name == noteName {
+		return errors.New("refused")
+	}
+	return d.Backend.Put(c, name, data)
 }
 
 func (d *down) Get(c context.Context, name string) ([]byte, error) {
@@ -166,16 +246,16 @@ func TestNothingIsConfirmedByAccident(t *testing.T) {
 			prepare(cloud)
 			_, err := b.Look(ctx, "demo")
 			require.Error(t, err)
-			_, err = b.Settle(ctx, "demo", domain)
+			_, err = b.Settle(ctx, "demo")
 			require.Error(t, err)
 			assert.NoFileExists(t, filepath.Join(b.Dir, "demo"))
 			if cloud.err != nil {
-				assert.ErrorIs(t, b.Confirm(ctx, "demo", mine), gone)
+				assert.ErrorIs(t, b.Confirm(ctx, "demo", mine, "img"), gone)
 				return
 			}
 			// A save, or the user, can still say which counts.
 			require.ErrorIs(t, err, store.ErrCorrupt)
-			_, err = b.Accept(ctx, "demo", mine)
+			_, err = b.Accept(ctx, "demo", mine, "img")
 			require.NoError(t, err)
 			assert.Equal(t, mine, look(t, b).Snapshot)
 		})
@@ -186,10 +266,10 @@ func TestAnOlderNoteInTheStorageIsNotBelieved(t *testing.T) {
 	st, replicas := newStore(t)
 	b := newBook(t, st)
 	first := put(t, st, "")
-	require.NoError(t, b.Confirm(ctx, "demo", first))
+	require.NoError(t, b.Confirm(ctx, "demo", first, "img"))
 	old := note(t, replicas[0])
 	second := put(t, st, first.ID)
-	require.NoError(t, b.Confirm(ctx, "demo", second))
+	require.NoError(t, b.Confirm(ctx, "demo", second, "img"))
 	latest := note(t, replicas[0])
 	for _, r := range replicas {
 		require.NoError(t, r.Put(ctx, noteName, old))
@@ -198,7 +278,7 @@ func TestAnOlderNoteInTheStorageIsNotBelieved(t *testing.T) {
 	l := look(t, b)
 	assert.Equal(t, second, l.Snapshot)
 	assert.Contains(t, l.Warnings("demo")[0], "older or damaged note")
-	_, err := b.Settle(ctx, "demo", domain)
+	_, err := b.Settle(ctx, "demo")
 	require.NoError(t, err)
 	assert.Empty(t, look(t, b).Warnings("demo"), "it was put right")
 
@@ -206,7 +286,7 @@ func TestAnOlderNoteInTheStorageIsNotBelieved(t *testing.T) {
 	require.NoError(t, replicas[0].Put(ctx, noteName, old))
 	require.NoError(t, replicas[1].Put(ctx, noteName, latest))
 	b.Dir = t.TempDir()
-	l, err = b.Settle(ctx, "demo", domain)
+	l, err = b.Settle(ctx, "demo")
 	require.NoError(t, err)
 	assert.Equal(t, second, l.Snapshot)
 	assert.FileExists(t, filepath.Join(b.Dir, "demo"))
@@ -218,14 +298,14 @@ func TestANewerNoteInTheStorageIsUsed(t *testing.T) {
 	st, _ := newStore(t)
 	b := newBook(t, st)
 	first := put(t, st, "")
-	require.NoError(t, b.Confirm(ctx, "demo", first))
+	require.NoError(t, b.Confirm(ctx, "demo", first, "img"))
 	backup, err := os.ReadFile(filepath.Join(b.Dir, "demo"))
 	require.NoError(t, err)
 	second := put(t, st, first.ID)
-	require.NoError(t, b.Confirm(ctx, "demo", second))
+	require.NoError(t, b.Confirm(ctx, "demo", second, "img"))
 	require.NoError(t, os.WriteFile(filepath.Join(b.Dir, "demo"), backup, 0o600))
 
-	l, err := b.Settle(ctx, "demo", domain)
+	l, err := b.Settle(ctx, "demo")
 	require.NoError(t, err)
 	assert.Equal(t, second, l.Snapshot)
 	assert.Empty(t, l.Warnings("demo"))
@@ -239,7 +319,7 @@ func TestANewerNoteInTheStorageIsUsed(t *testing.T) {
 func TestAConfirmedSnapshotThatIsGoneIsMissing(t *testing.T) {
 	st, _ := newStore(t)
 	b := newBook(t, st)
-	require.NoError(t, b.Confirm(ctx, "demo", put(t, st, "")))
+	require.NoError(t, b.Confirm(ctx, "demo", put(t, st, ""), "img"))
 	b.Store, _ = newStore(t)
 	assert.True(t, look(t, b).Missing())
 }
@@ -247,7 +327,7 @@ func TestAConfirmedSnapshotThatIsGoneIsMissing(t *testing.T) {
 func TestADamagedNoteHereIsNamed(t *testing.T) {
 	st, _ := newStore(t)
 	b := newBook(t, st)
-	require.NoError(t, b.Confirm(ctx, "demo", put(t, st, "")))
+	require.NoError(t, b.Confirm(ctx, "demo", put(t, st, ""), "img"))
 	path := filepath.Join(b.Dir, "demo")
 	require.NoError(t, os.WriteFile(path, []byte("{"), 0o600))
 	_, err := b.Look(ctx, "demo")
@@ -257,6 +337,6 @@ func TestADamagedNoteHereIsNamed(t *testing.T) {
 func TestOnlyAPinnedSnapshotIsConfirmed(t *testing.T) {
 	st, _ := newStore(t)
 	b := newBook(t, st)
-	assert.Error(t, b.Confirm(ctx, "demo", snapshot.Ref{ID: put(t, st, "").ID}))
-	assert.Error(t, b.Confirm(ctx, "Bad Name", put(t, st, "")))
+	assert.Error(t, b.Confirm(ctx, "demo", snapshot.Ref{ID: put(t, st, "").ID}, "img"))
+	assert.Error(t, b.Confirm(ctx, "Bad Name", put(t, st, ""), "img"))
 }

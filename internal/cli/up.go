@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -57,6 +58,20 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image, accep
 	if err != nil {
 		return err
 	}
+	// again is this command with what it was given, for the user to repeat.
+	again := func(takeOver bool, accept string) string {
+		line := "satchel up " + name
+		if takeOver {
+			line += " --take-over"
+		}
+		if image != "" {
+			line += " --image " + image
+		}
+		if accept != "" {
+			line += " --accept " + accept
+		}
+		return line
+	}
 	unlock, err := h.lock(name)
 	if err != nil {
 		return err
@@ -80,7 +95,7 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image, accep
 		leased = false
 		if !takeOver {
 			return fmt.Errorf("session %q has no lease, so where it runs is unknown. If no other machine runs it, "+
-				"use `satchel up %s --take-over`", name, name)
+				"use `%s`", name, again(true, accept))
 		}
 	case err != nil:
 		return err
@@ -93,8 +108,8 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image, accep
 	case l.Holder != "local":
 		if !takeOver {
 			return fmt.Errorf("session %q is running on %s: `satchel move %s --to local` brings it back. If that "+
-				"machine is gone, `satchel up %s --take-over` starts the last snapshot here. %s", name, l.Holder, name,
-				name, move.WayOut(h.starts, l.Holder, name))
+				"machine is gone, `%s` starts its snapshot here. %s", name, l.Holder, name,
+				again(true, accept), move.WayOut(h.starts, l.Holder, name))
 		}
 		if err := h.checkGone(ctx, name, l.Holder); err != nil {
 			return err
@@ -147,7 +162,7 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image, accep
 	}
 	switch state.Status {
 	case "":
-		return h.upFresh(ctx, name, image, accept, d, takeLease)
+		return h.upFresh(ctx, name, image, accept, d, func(accept string) string { return again(takeOver, accept) }, takeLease)
 	case "exited", "created":
 		return h.upStopped(ctx, name, d, state, takeLease)
 	case "running":
@@ -159,76 +174,132 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image, accep
 	}
 }
 
+// maxListed is how many unconfirmed snapshots a question lists.
+const maxListed = 10
+
 // choose returns the snapshot to start: the confirmed one, or the one the user
-// accepts. If somebody has added newer ones, only the user can say which it is.
-func (h home) choose(ctx context.Context, name, accept string, d crypt.Domain) (snapshot.Manifest, snapshot.Ref, error) {
-	var none snapshot.Manifest
-	other := func(look session.Look, err error) error {
-		newer := func(id string) bool { return id > look.Snapshot.ID }
-		older := slices.DeleteFunc(slices.Clone(look.All), func(id string) bool { return id >= look.Snapshot.ID })
-		if len(older) > 0 {
-			err = fmt.Errorf("%w\nsatchel does not go back to an older one by itself. There are %s: `satchel up %s --accept <id>` "+
-				"starts one, without the work done after it", err, session.Newest(older), name)
+// accepts. If somebody has added newer ones, or no save was ever confirmed, only
+// the user can say which it is. again is the command that accepts one.
+func (h home) choose(ctx context.Context, name, accept string, d crypt.Domain, again func(accept string) string) (snapshot.Manifest, snapshot.Ref, error) {
+	fail := func(err error) (snapshot.Manifest, snapshot.Ref, error) {
+		return snapshot.Manifest{}, snapshot.Ref{}, err
+	}
+	// The list of files is read too, so that damage to it shows before anything is changed.
+	read := func(look session.Look, ref snapshot.Ref) (snapshot.Manifest, snapshot.Ref, error) {
+		m, _, err := snapshot.Read(ctx, h.store, d, name, ref)
+		if errors.Is(err, store.ErrCorrupt) {
+			err = others(look, ref.ID, name, again, err)
 		}
-		if i := slices.IndexFunc(look.All, newer); i >= 0 {
-			err = fmt.Errorf("%w\nThere are also newer ones that were never confirmed (%s). Someone with access to the storage "+
-				"may have added them: accept one only if you know that a save was cut off then", err, session.Newest(look.All[i:]))
-		}
-		return err
+		return m, ref, err
 	}
 	if accept != "" {
-		all, err := snapshot.IDs(ctx, h.store, name)
-		if err != nil {
-			return none, snapshot.Ref{}, err
-		}
-		if !slices.Contains(all, accept) {
-			return none, snapshot.Ref{}, fmt.Errorf("session %q has no snapshot %s", name, accept)
-		}
-		ref := snapshot.Ref{ID: accept}
-		// What is known of the confirmed one still holds.
-		if look, err := h.book.Look(ctx, name); err == nil && look.Snapshot.ID == accept {
-			ref = look.Snapshot
-		}
-		return snapshot.ReadManifest(ctx, h.store, d, name, ref)
-	}
-	look, err := h.book.Settle(ctx, name, d)
-	if err != nil {
+		look, err := h.book.Look(ctx, name)
+		// A damaged note is one reason to accept a snapshot.
 		if errors.Is(err, store.ErrCorrupt) {
-			ids, _ := snapshot.IDs(ctx, h.store, name) // without them it is still what to do
-			err = fmt.Errorf("%w\nIf you know which snapshot to start, `satchel up %s --accept <id>` does it. There are: %s",
-				err, name, session.Newest(ids))
+			look.All, err = snapshot.IDs(ctx, h.store, name)
 		}
-		return none, snapshot.Ref{}, err
+		if err != nil {
+			return fail(err)
+		}
+		if !slices.Contains(look.All, accept) {
+			return fail(fmt.Errorf("session %q has no snapshot %s: `satchel ls %s` lists them", name, accept, name))
+		}
+		// What is known of the confirmed one still holds.
+		if look.Confirmed && look.Snapshot.ID == accept {
+			return read(look, look.Snapshot)
+		}
+		ref, err := snapshot.Pin(ctx, h.store, d, name, accept)
+		if err != nil {
+			return fail(others(look, accept, name, again, err))
+		}
+		return read(look, ref)
 	}
-	counts := look.Snapshot.ID
+	look, err := h.book.Settle(ctx, name)
+	if errors.Is(err, store.ErrCorrupt) {
+		return fail(fmt.Errorf("%w\n`satchel ls %s` lists the snapshots. If you know which one to start, `%s` does it",
+			err, name, again("<id>")))
+	}
+	if err != nil {
+		return fail(err)
+	}
+	if !look.Confirmed {
+		return fail(fmt.Errorf("nothing was started: no snapshot of %q is confirmed yet. It was last saved by an older version of "+
+			"satchel, or its first save was cut off. The newest one is %s (%s).\n"+
+			"If only you could write to your storage since then, start it: `%s`\n"+
+			"Otherwise someone else may have added it, such as the owner of a machine you rented. `satchel ls %s` lists them all",
+			name, look.Snapshot.ID, taken(look.Snapshot.ID), again(look.Snapshot.ID), name))
+	}
 	if look.Missing() {
-		return none, snapshot.Ref{}, other(look, fmt.Errorf("the confirmed snapshot %s of %q is not in the storage any more", counts, name))
+		return fail(others(look, look.Snapshot.ID, name, again,
+			fmt.Errorf("the confirmed snapshot %s of %q is not in the storage any more", look.Snapshot.ID, name)))
 	}
 	if len(look.Newer) > 0 {
-		newest := look.Newer[len(look.Newer)-1]
-		return none, snapshot.Ref{}, fmt.Errorf("nothing was started: %s of %q, newer than the last confirmed one, %s.\n"+
-			"Either a save was cut off before satchel could confirm it, or someone with access to the storage added it, such as "+
-			"the owner of a machine you rented earlier.\n"+
-			"If a `satchel snapshot` or a move was cut off then (%s), start what it saved: `satchel up %s --accept %s`\n"+
-			"Otherwise start the confirmed one (%s): `satchel up %s --accept %s`",
-			session.Unconfirmed(look.Newer), name, counts, taken(newest), name, newest, taken(counts), name, counts)
+		return fail(ask(look, name, again))
 	}
 	for _, line := range look.Warnings(name) {
 		fmt.Fprintln(h.errOut, line)
 	}
-	m, ref, err := snapshot.ReadManifest(ctx, h.store, d, name, look.Snapshot)
-	if errors.Is(err, store.ErrCorrupt) {
-		err = other(look, err)
+	return read(look, look.Snapshot)
+}
+
+// ask is the question which snapshot to start, as there are newer ones that home
+// did not confirm. It proposes none of several: a forger picks the times.
+func ask(look session.Look, name string, again func(accept string) string) error {
+	var text strings.Builder
+	fmt.Fprintf(&text, "nothing was started: %q has snapshots that are newer than the confirmed one and were never confirmed:\n", name)
+	shown := look.Newer[max(0, len(look.Newer)-maxListed):]
+	for _, id := range slices.Backward(shown) {
+		fmt.Fprintf(&text, "  %s  (%s)\n", id, taken(id))
 	}
-	return m, ref, err
+	if more := len(look.Newer) - len(shown); more > 0 {
+		fmt.Fprintf(&text, "  and %d older ones: `satchel ls %s` lists them all\n", more, name)
+	}
+	pick := "<id>"
+	if len(look.Newer) == 1 {
+		pick = look.Newer[0]
+	}
+	fmt.Fprintf(&text, "Either a save was cut off before satchel could confirm it, or someone with access to the storage added them, "+
+		"such as the owner of a machine you rented earlier. That person can also choose the time.\n"+
+		"If a `satchel snapshot` or a move was cut off at such a time, and you trust the owners of the machines you rented, "+
+		"start what it saved: `%s`\n"+
+		"Otherwise start the confirmed one (%s): `%s`", again(pick), taken(look.Snapshot.ID), again(look.Snapshot.ID))
+	return errors.New(text.String())
+}
+
+// others adds to err, about the snapshot id that cannot be started, which ones the
+// user could start instead.
+func others(look session.Look, id, name string, again func(accept string) string, err error) error {
+	var older, newer []string
+	for _, other := range look.All {
+		switch {
+		case other == id:
+		case look.Confirmed && other > look.Snapshot.ID:
+			newer = append(newer, other)
+		default:
+			older = append(older, other)
+		}
+	}
+	if len(older) > 0 {
+		err = fmt.Errorf("%w\nsatchel does not take another one by itself. There are %s: `%s` starts one, without the work "+
+			"done after it", err, session.Newest(older), again("<id>"))
+	}
+	if len(newer) > 0 {
+		err = fmt.Errorf("%w\nThere are also newer ones that are not confirmed (%s). Someone with access to the storage "+
+			"may have added them: accept one only if you know that a save was cut off then", err, session.Newest(newer))
+	}
+	if len(older)+len(newer) == 0 {
+		return fmt.Errorf("%w\nThe storage has no other snapshot of it. If you have a backup of a replica, put its files back", err)
+	}
+	return fmt.Errorf("%w\n`satchel ls %s` lists them all", err, name)
 }
 
 // taken is when a snapshot was made, for a message.
 func taken(id string) string { return snapshot.Time(id).Local().Format("2 Jan 2006 15:04 MST") }
 
 // upFresh restores the snapshot that counts into a new container.
-func (h home) upFresh(ctx context.Context, name, image, accept string, d crypt.Domain, takeLease func() error) error {
-	m, ref, err := h.choose(ctx, name, accept, d)
+func (h home) upFresh(ctx context.Context, name, image, accept string, d crypt.Domain, again func(accept string) string,
+	takeLease func() error) error {
+	m, ref, err := h.choose(ctx, name, accept, d, again)
 	if errors.Is(err, snapshot.ErrNoSnapshot) {
 		return fmt.Errorf("%w, and there is no container here: start it with `satchel new %s`", err, name)
 	}
@@ -255,7 +326,7 @@ func (h home) upFresh(ctx context.Context, name, image, accept string, d crypt.D
 	}
 	defer done()
 	if accept != "" {
-		passed, err := h.book.Accept(ctx, name, ref)
+		passed, err := h.book.Accept(ctx, name, ref, m.BaseImage)
 		if err != nil {
 			return err
 		}
@@ -267,6 +338,7 @@ func (h home) upFresh(ctx context.Context, name, image, accept string, d crypt.D
 	if err := takeLease(); err != nil {
 		return err
 	}
+	restoring := false
 	err = h.create(ctx, name, containerName(name), m.BaseImage, mounts, func() error {
 		a := agents(containerName(name), "local")
 		fmt.Fprintln(h.out, "Waiting for the agent...")
@@ -277,6 +349,7 @@ func (h home) upFresh(ctx context.Context, name, image, accept string, d crypt.D
 			return err
 		}
 		fmt.Fprintf(h.out, "Restoring snapshot %s...\n", m.ID)
+		restoring = true
 		if err := a.Restore(ctx, ref); err != nil {
 			return err
 		}
@@ -286,6 +359,10 @@ func (h home) upFresh(ctx context.Context, name, image, accept string, d crypt.D
 		}
 		return err
 	})
+	if err != nil && restoring && ctx.Err() == nil {
+		return fmt.Errorf("%w\nIf data of the snapshot is damaged, trying again won't help. `satchel ls %s` then lists the others, "+
+			"and `%s` starts one", err, name, again("<id>"))
+	}
 	if err != nil {
 		return err
 	}

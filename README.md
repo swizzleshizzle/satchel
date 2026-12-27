@@ -22,6 +22,7 @@ ssh root@satchel-demo                # work in /work, pip install what you need
 
 satchel run demo -- python /work/finetune/train.py --out /work/ckpt
 satchel ls                           # what exists, where it runs, how safe it is
+satchel ls demo                      # the snapshots of one session
 satchel snapshot demo                # save the files now
 
 satchel move demo --to vast --gpu RTX_4090 --max-price 1.0

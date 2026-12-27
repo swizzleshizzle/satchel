@@ -78,11 +78,13 @@ func (h home) refresh(ctx context.Context, a sessionAgent, name, holder string) 
 		if err != nil {
 			return err
 		}
-		m, _, err := snapshot.ReadManifest(ctx, h.store, d, name, look.Snapshot)
-		if err != nil {
-			return err
+		if image = look.Image; image == "" {
+			m, _, err := snapshot.ReadManifest(ctx, h.store, d, name, look.Snapshot)
+			if err != nil {
+				return err
+			}
+			image = m.BaseImage
 		}
-		image = m.BaseImage
 	}
 	settings := h.settings(name, d, image, false, replicas)
 	settings.Holder = holder

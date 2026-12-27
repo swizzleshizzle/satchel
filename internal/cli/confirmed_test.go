@@ -3,15 +3,18 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/restic/chunker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"satchel/internal/agent"
+	"satchel/internal/backend"
 	"satchel/internal/proof"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
@@ -58,8 +61,8 @@ func TestUpAsksAboutAnUnconfirmedSnapshot(t *testing.T) {
 	added := r.saveAs("img", mine.ID)
 	r.state = runtime.State{}
 	err := r.accept("")
-	require.ErrorContains(t, err, "satchel up demo --accept "+added.ID)
-	assert.ErrorContains(t, err, "satchel up demo --accept "+mine.ID)
+	require.ErrorContains(t, err, "satchel up demo --image img --accept "+added.ID)
+	assert.ErrorContains(t, err, "satchel up demo --image img --accept "+mine.ID)
 	assert.Empty(t, r.events, "nothing was touched")
 	assert.Equal(t, mine, r.counts().Snapshot)
 
@@ -113,16 +116,16 @@ func TestUpSaysThatTheConfirmedSnapshotIsGone(t *testing.T) {
 	r.lease("local")
 	older := r.saveAs("img", "")
 	mine := r.saveAs("img", older.ID)
-	require.NoError(t, r.h.book.Confirm(context.Background(), "demo", mine))
+	require.NoError(t, r.h.book.Confirm(context.Background(), "demo", mine, "img"))
 	require.NoError(t, os.Remove(filepath.Join(r.h.config.Replicas[0].Path, "snapshots", "demo", mine.ID)))
 	err := r.accept("")
 	require.ErrorContains(t, err, mine.ID)
 	assert.ErrorContains(t, err, "not in the storage any more")
-	assert.ErrorContains(t, err, "older one by itself. There are "+older.ID)
+	assert.ErrorContains(t, err, "another one by itself. There are "+older.ID)
 	assert.NotContains(t, err.Error(), "newer ones")
 	assert.Empty(t, r.events)
 	added := r.saveAs("img", mine.ID)
-	assert.ErrorContains(t, r.accept(""), "never confirmed ("+added.ID+")")
+	assert.ErrorContains(t, r.accept(""), "not confirmed ("+added.ID+")")
 	require.NoError(t, r.accept(older.ID))
 	assert.Equal(t, []snapshot.Ref{older}, r.restored)
 }
@@ -134,17 +137,13 @@ func TestASaveThatWasCutOffIsAskedAbout(t *testing.T) {
 	require.Error(t, runSnapshot(context.Background(), r.h, "demo"))
 	r.fail = map[string]error{}
 	cut := r.status.Saved()
-	if cut == mine {
-		t.Fatal("nothing was saved")
-	}
+	require.NotEqual(t, mine, cut)
 	look := r.counts()
 	assert.Equal(t, mine, look.Snapshot)
-	if cut.ID > mine.ID { // within one second the random part decides
-		assert.Equal(t, []string{cut.ID}, look.Newer)
-	}
+	assert.Equal(t, []string{cut.ID}, look.Newer)
 	// The next save needs no question.
 	next := r.saveAs("img", max(cut.ID, mine.ID))
-	require.NoError(t, r.h.book.Confirm(context.Background(), "demo", next))
+	require.NoError(t, r.h.book.Confirm(context.Background(), "demo", next, "img"))
 	require.NoError(t, r.accept(""))
 	assert.Equal(t, []snapshot.Ref{next}, r.restored)
 }
@@ -193,4 +192,121 @@ func TestListAndIndexWarnOfAnUnconfirmedSnapshot(t *testing.T) {
 	assert.Contains(t, errOut.String(), "not in the storage any more")
 	assert.Error(t, runCheck(ctx, &out, &errOut, r.h.book, d, "demo", "config.toml"))
 	assert.Contains(t, out.String(), "DAMAGED")
+}
+
+// The machine is gone and its last save was cut off: what is proposed has to work.
+func TestAcceptAfterALostRental(t *testing.T) {
+	r := newRig(t)
+	r.lease("vast:7")
+	mine := r.save("img")
+	cut := r.saveAs("img", mine)
+	r.h.rentals = noRentals{}
+	up := func(accept string) error {
+		return runUp(context.Background(), r.h, "demo", true, "img", accept)
+	}
+	command := "satchel up demo --take-over --image img --accept " + cut.ID
+	require.ErrorContains(t, up(""), "`"+command+"`")
+	assert.Equal(t, "vast:7", r.holder())
+	// Without --take-over the hint keeps the choice.
+	assert.ErrorContains(t, r.accept(cut.ID), "`"+command+"`")
+	require.NoError(t, up(cut.ID))
+	assert.Equal(t, []snapshot.Ref{cut}, r.restored)
+	assert.Equal(t, "local", r.holder())
+}
+
+// The newest may be forged with a time that fits, so none is proposed.
+func TestUpProposesNoneOfSeveralSnapshots(t *testing.T) {
+	r, mine := savedRig(t)
+	last, ids := mine.ID, []string{}
+	for range maxListed + 1 {
+		last = r.saveAs("img", last).ID
+		ids = append(ids, last)
+	}
+	err := r.accept("")
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "--accept "+last)
+	assert.Contains(t, err.Error(), "--accept <id>")
+	assert.Contains(t, err.Error(), "--accept "+mine.ID)
+	for _, id := range ids[1:] {
+		assert.Contains(t, err.Error(), id)
+	}
+	assert.Contains(t, err.Error(), "and 1 older ones: `satchel ls demo`")
+
+	var out, errOut bytes.Buffer
+	require.NoError(t, runSnapshots(context.Background(), &out, &errOut, r.h.book, "demo"))
+	for _, id := range append(ids, mine.ID) {
+		assert.Contains(t, out.String(), id)
+	}
+	assert.Regexp(t, mine.ID+` .* confirmed\n`, out.String())
+}
+
+func TestUpAsksIfNothingWasEverConfirmed(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	newest := r.saveAs("img", "")
+	require.ErrorContains(t, r.accept(""), "satchel up demo --image img --accept "+newest.ID)
+	require.ErrorContains(t, r.accept(""), "no snapshot of", "still")
+	assert.Empty(t, r.events)
+	require.NoError(t, r.accept(newest.ID))
+	assert.Equal(t, []snapshot.Ref{newest}, r.restored)
+}
+
+// The list of files is damaged, not the manifest.
+func TestUpNamesOthersIfTheListOfFilesIsDamaged(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	older := r.saveAs("img", "")
+	mine := r.saveAs("img", older.ID)
+	require.NoError(t, r.h.book.Confirm(context.Background(), "demo", mine, "img"))
+	chunks := filepath.Join(r.h.config.Replicas[0].Path, "chunks")
+	require.NoError(t, filepath.WalkDir(chunks, func(path string, e os.DirEntry, err error) error {
+		if err != nil || e.IsDir() {
+			return err
+		}
+		return os.WriteFile(path, []byte("damaged"), 0o600)
+	}))
+	for _, accept := range []string{"", mine.ID} {
+		err := r.accept(accept)
+		require.ErrorIs(t, err, store.ErrCorrupt)
+		assert.ErrorContains(t, err, older.ID)
+		assert.ErrorContains(t, err, "--accept <id>")
+		assert.Empty(t, r.events, "nothing was touched")
+	}
+}
+
+// Damage to the files themselves shows only in the restore.
+func TestAFailedRestoreSaysHowToStartAnother(t *testing.T) {
+	r, _ := savedRig(t)
+	r.fail["wait ready"] = store.ErrCorrupt
+	err := r.accept("")
+	require.ErrorIs(t, err, store.ErrCorrupt)
+	assert.ErrorContains(t, err, "satchel ls demo")
+	assert.ErrorContains(t, err, "--accept <id>")
+}
+
+// A past host has replaced a save that home never saw, in the replica it can write to.
+func TestAcceptRefusesASnapshotThatDiffersBetweenReplicas(t *testing.T) {
+	r, mine := savedRig(t)
+	ctx, folder := context.Background(), t.TempDir()
+	first := backend.NewLocal("local", r.h.config.Replicas[0].Path)
+	second := backend.NewLocal("r2", folder)
+	cut := r.saveAs("img", mine.ID)
+	d, err := r.h.domain("demo")
+	require.NoError(t, err)
+	pol := chunker.Pol(r.h.config.ChunkerPol)
+	require.NoError(t, store.New([]backend.Backend{second}, nil, pol).PutSealed(ctx, d, "snapshots/demo/"+cut.ID,
+		snapshot.Manifest{ID: cut.ID, Session: "demo", BaseImage: "img", Host: "forged"}))
+	r.h.store = store.New([]backend.Backend{first, second}, nil, pol)
+	r.h.book.Store = r.h.store
+	require.ErrorContains(t, r.accept(cut.ID), "not the same in every replica")
+	assert.Empty(t, r.events)
+	assert.Equal(t, mine, r.counts().Snapshot)
+}
+
+// The digest of the confirmed one is known, so an error must not make it forgotten.
+func TestAcceptNeedsToKnowWhatIsConfirmed(t *testing.T) {
+	r, mine := savedRig(t)
+	r.listErr = errors.New("no answer")
+	assert.ErrorIs(t, r.accept(mine.ID), r.listErr)
+	assert.Empty(t, r.restored)
 }

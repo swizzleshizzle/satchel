@@ -209,6 +209,11 @@ func (m *Mover) save(ctx context.Context, a AgentAPI, name, image string) (snaps
 		return snapshot.Ref{}, err
 	}
 	st, err := a.WaitState(ctx, "ready", snapshotWait)
+	var confirmErr error
+	if err == nil {
+		// At once: if this ends in between, `satchel up` has to ask about it.
+		confirmErr = m.Data.Confirm(ctx, name, st.Saved(), image)
+	}
 	// After a failure too: a full replica is a likely cause.
 	m.Data.WarnStorage(ctx)
 	if warning := st.NotSavedWarning(); err == nil && warning != "" {
@@ -217,7 +222,7 @@ func (m *Mover) save(ctx context.Context, a AgentAPI, name, image string) (snaps
 	if err != nil {
 		return snapshot.Ref{}, err
 	}
-	return st.Saved(), m.Data.Confirm(ctx, name, st.Saved(), image)
+	return st.Saved(), confirmErr
 }
 
 // sameSnapshot makes sure that the new copy is the one just saved.

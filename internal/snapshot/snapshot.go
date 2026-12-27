@@ -239,12 +239,39 @@ func ReadManifest(ctx context.Context, st *store.Store, d crypt.Domain, session 
 	var m Manifest
 	digest, err := st.GetSealedAs(ctx, d, prefix+ref.ID, ref.Digest, &m)
 	if err == nil && (m.ID != ref.ID || m.Session != session) {
-		err = fmt.Errorf("its manifest is that of snapshot %q of session %q", m.ID, m.Session)
+		err = fmt.Errorf("its manifest is that of snapshot %q of session %q: %w", m.ID, m.Session, store.ErrCorrupt)
 	}
 	if err != nil {
 		return Manifest{}, Ref{}, fmt.Errorf("read snapshot %s of %q: %w", ref.ID, session, err)
 	}
 	return m, Ref{ID: ref.ID, Digest: digest}, nil
+}
+
+// Pin returns the ref of a snapshot that only its ID is known of. It fails if the
+// replicas hold different ones under that ID, as only one can be the real one.
+func Pin(ctx context.Context, st *store.Store, d crypt.Domain, session, id string) (Ref, error) {
+	prefix, err := snapshotPrefix(session)
+	if err != nil {
+		return Ref{}, fmt.Errorf("read snapshot: %w", err)
+	}
+	if !ValidID(id) {
+		return Ref{}, fmt.Errorf("read snapshot: %q is not a snapshot ID", id)
+	}
+	copies, _, err := st.EachSealed(ctx, d, prefix+id)
+	if err != nil && !errors.Is(err, store.ErrCorrupt) {
+		return Ref{}, err
+	}
+	if len(copies) == 0 {
+		return Ref{}, fmt.Errorf("read snapshot %s of %q: %w", id, session, store.ErrCorrupt)
+	}
+	ref := Ref{ID: id, Digest: store.Digest(copies[0])}
+	for _, other := range copies[1:] {
+		if store.Digest(other) != ref.Digest {
+			return Ref{}, fmt.Errorf("snapshot %s of %q is not the same in every replica, so someone with access to the "+
+				"storage has replaced it in one of them, and nothing shows which is the real one", id, session)
+		}
+	}
+	return ref, nil
 }
 
 // Latest returns the session's newest snapshot, or ErrNoSnapshot. If the newest

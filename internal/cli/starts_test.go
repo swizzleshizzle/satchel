@@ -283,7 +283,7 @@ func halfTakenOver(t *testing.T, rentals compute.Provider) (r *rig, away *bool) 
 		nil, chunker.Pol(r.h.config.ChunkerPol))
 	r.h.book.Store = r.h.store
 	r.lease("vast:7")
-	require.NoError(t, r.h.book.Confirm(context.Background(), "demo", r.saveAs(r.h.config.BaseImage, "")))
+	r.save(r.h.config.BaseImage)
 	r.h.rentals = asked{rentals, func() { *away = true }}
 	r.started("satchel-demo-0badcafe", "vast:7", "n7")
 	require.Error(t, r.up(true))

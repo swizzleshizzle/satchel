@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"satchel/internal/crypt"
 	"satchel/internal/move"
 )
 
@@ -51,6 +52,14 @@ func runSnapshot(ctx context.Context, h home, name string) error {
 		return err
 	}
 	st, err := a.WaitState(ctx, "ready", snapshotWait)
+	var confirmErr error
+	if err == nil {
+		// At once: until it is confirmed, `up` would ask about it.
+		var d crypt.Domain
+		if d, confirmErr = h.domain(name); confirmErr == nil {
+			confirmErr = move.ConfirmSaved(ctx, h.book, d, name, st.Saved(), "")
+		}
+	}
 	// After a failure too: a full replica is a likely cause.
 	usages, usageErr := h.store.Usage(ctx)
 	if usageErr != nil {
@@ -60,13 +69,8 @@ func runSnapshot(ctx context.Context, h home, name string) error {
 	if err != nil {
 		return err
 	}
-	// Until it is confirmed, `up` would ask about it.
-	d, err := h.domain(name)
-	if err == nil {
-		err = move.ConfirmSaved(ctx, h.book, d, name, st.Saved(), "")
-	}
-	if err != nil {
-		return fmt.Errorf("snapshot %s was saved, but satchel could not note that it counts: %w", st.Snapshot, err)
+	if confirmErr != nil {
+		return fmt.Errorf("snapshot %s was saved, but satchel could not note that it counts: %w", st.Snapshot, confirmErr)
 	}
 	fmt.Fprintln(h.out, st.Snapshot)
 	if warning := st.NotSavedWarning(); warning != "" {

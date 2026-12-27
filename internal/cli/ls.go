@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -26,12 +27,14 @@ const unreadable = "unreadable"
 
 func newListCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "ls",
-		Short: "List the sessions, where they run and how safe they are",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Use:   "ls [name]",
+		Short: "List the sessions, where they run and how safe they are, or the snapshots of one",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := loadEnv(cmd.ErrOrStderr())
-			if err == nil {
+			if err == nil && len(args) == 1 {
+				err = runSnapshots(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), e.book, args[0])
+			} else if err == nil {
 				err = runList(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), e.book, e.domain, time.Now())
 				warnSharedAccount(cmd.ErrOrStderr(), e.config.Replicas)
 				h := home{dir: config.Dir(), starts: starts.New(filepath.Join(config.Dir(), startsFolder))}
@@ -51,6 +54,39 @@ func newListCmd() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+// runSnapshots prints the ID of every snapshot of a session, the newest first, for
+// a user who has to pick one.
+func runSnapshots(ctx context.Context, out, errOut io.Writer, b session.Book, name string) error {
+	if err := session.ValidName(name); err != nil {
+		return err
+	}
+	look, err := b.Look(ctx, name)
+	if errors.Is(err, store.ErrCorrupt) {
+		// Then most of all the user has to see what there is.
+		fmt.Fprintln(errOut, "WARNING:", err)
+		look.All, err = snapshot.IDs(ctx, b.Store, name)
+	} else if err == nil {
+		for _, line := range look.Warnings(name) {
+			fmt.Fprintln(errOut, line)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	table := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(table, "SNAPSHOT\tTIME\tSTATE")
+	for _, id := range slices.Backward(look.All) {
+		fmt.Fprintf(table, "%s\t%s\t%s\n", id, taken(id), look.State(id))
+	}
+	if err := table.Flush(); err != nil {
+		return fmt.Errorf("print the snapshots: %w", err)
+	}
+	if look.Confirmed && look.Missing() {
+		return fmt.Errorf("the confirmed snapshot %s of %q is not in the storage any more", look.Snapshot.ID, name)
+	}
+	return nil
 }
 
 // runList prints the table of sessions and how full the capped replicas are. It

@@ -64,7 +64,8 @@ func domain(t *testing.T, name string) crypt.Domain {
 	return d
 }
 
-// save stores a snapshot of files, by path and content, taken at the time given.
+// save stores a snapshot of files, by path and content, taken at the time given,
+// and confirms it.
 func (f fixture) save(t *testing.T, name string, at time.Time, files map[string]string) snapshot.Manifest {
 	t.Helper()
 	d := domain(t, name)
@@ -76,8 +77,9 @@ func (f fixture) save(t *testing.T, name string, at time.Time, files map[string]
 	}
 	slices.SortFunc(idx.Entries, func(a, b snapshot.Entry) int { return strings.Compare(a.Path, b.Path) })
 	m := snapshot.Manifest{ID: snapshot.NewID(at, ""), Session: name, Created: at}
-	_, err := snapshot.Save(ctx, f.st, d, m, idx)
+	ref, err := snapshot.Save(ctx, f.st, d, m, idx)
 	require.NoError(t, err)
+	require.NoError(t, f.book().Confirm(ctx, name, ref, ""))
 	saved, err := snapshot.LatestManifest(ctx, f.st, d, name)
 	require.NoError(t, err)
 	return saved

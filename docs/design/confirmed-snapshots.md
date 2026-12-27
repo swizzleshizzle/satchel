@@ -30,7 +30,7 @@ An agent restores the confirmed snapshot also if a newer, forged one lies beside
 | Case | What happens |
 |---|---|
 | The command was cut off after the save, before the record | The next `snapshot` or `move` makes a new snapshot and confirms that. If the session is gone, `up` stops, names the newer snapshot and its time, and says how to accept it: `satchel up demo --accept <id>`. |
-| A session from before this version | The first `up` or `move` that finds no record at all, neither in the bucket nor at home, confirms the newest snapshot and says so. A `snapshot` confirms the one it takes. |
+| A session from before this version | `up` finds no record at all, neither in the bucket nor at home, and asks. A `snapshot` or a `move` confirms the one it takes. |
 | The bucket has a lower number than home's copy | A command was cut off, or someone put an older record back. Home uses its own copy, warns, and renews the one in the bucket. |
 | The confirmed snapshot is missing or differs | `up` stops, says which one, and names others that `--accept` can start. It never goes back to an older one by itself. |
 | A new home machine with only the root key | It uses the record in the bucket. It can't notice that an older one was put back. |
@@ -39,6 +39,8 @@ An agent restores the confirmed snapshot also if a newer, forged one lies beside
 
 - A host can put anything into the snapshot that it saves **during** its rental. That one is confirmed, because it is the session's real state.
 - A host whose keys still work can damage pieces in the bucket. That is noticed when they are read, and repaired from the copy at home if that is intact.
+- A save that was cut off before home saw it can't be told from a forged one with the same ID. The user has to know whom they rented from.
+- Data that is damaged in every replica isn't stored again by the next save if the file hasn't changed, as satchel only sees that the piece is there. `satchel check` shows it.
 - A past host can still read later snapshots of its session while its keys work. That is part 3.
 
 ## What was built
@@ -46,9 +48,14 @@ An agent restores the confirmed snapshot also if a newer, forged one lies beside
 - **The digest comes from the agent**, over the connection on which it has proved who it is. If home took it from the bucket, a past host could swap the manifest before home reads it. An agent of an older version doesn't report one, and its snapshot isn't confirmed.
 - **A read asks for the digest too.** A copy with other content counts as damaged, however well it is sealed, and is replaced from a good copy.
 - **Home doesn't check the parent.** After a command that was cut off, the parent is a snapshot that nobody confirmed, and the check would refuse the next save. It adds nothing: only an agent that has proved who it is can report a snapshot.
+- **satchel never makes a first record by itself.** The plan had the newest snapshot confirmed once. But right after an update, a past host's keys can still work, and its snapshot would be the newest.
+- **The record also names the image** that the snapshot was made from. A session on a rented machine can then come home even if its last snapshot is damaged.
+- **Home's own copy of the record decides.** If a replica refuses the record, that is a warning, and the next command tries again.
 - **The number is the time in seconds**, or one more than the last number if that is higher. So it also goes up if every copy of the record is lost.
-- **`up --accept <id>` takes any snapshot of the session**, the confirmed one included. The record then lists the newer ones that the user passed over, so that `up` doesn't stop for them again. Without that, one forged snapshot dated far ahead would stop every `up`, as satchel never deletes.
+- **`up --accept <id>` takes any snapshot of the session**, the confirmed one included. The record then lists the newer ones that the user passed over, so that `up` doesn't stop for them again. Without that, one forged snapshot dated far ahead would stop every `up`, as satchel never deletes. It lists at most 100, to stay small. With more, `up` asks each time, and `--accept` still works.
 - **"No record" needs an answer from every replica.** If one doesn't answer, or its copy is damaged, and home has no copy of its own, the command stops. Otherwise a past host could have its own snapshot taken for the first one.
+- **`up` proposes no ID if there are several unconfirmed ones**, as a past host can choose the time of its own. `satchel ls <name>` lists them all.
+- **`--accept` refuses a snapshot that differs between replicas**, unless its digest is in the record.
 - `up` stops for a newer unconfirmed snapshot. `move`, `check`, `ls` and `debug index` warn, and use the confirmed one.
 
 The code is in `internal/session/confirmed.go`. Nothing that was stored before changed its format.
@@ -56,4 +63,4 @@ The code is in `internal/session/confirmed.go`. Nothing that was stored before c
 ## Decisions
 
 - **A snapshot that nobody confirmed:** `up` stops and asks. Starting the older one could lose work without the user noticing, and starting the newer one is what this is to prevent.
-- **Sessions without any record:** the newest snapshot is confirmed once, with a message. Otherwise every existing session would need a manual step.
+- **Sessions without any record:** `up` asks here too. It only happens to a session that has no container, and one answer is enough.

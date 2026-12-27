@@ -241,16 +241,20 @@ If you don't trust the host, also sign out of the logins the session had, such a
 
 Bring rented sessions home **before** you update. Afterwards, restart the containers of the sessions that run here. A session goes on with the version that started it, and a version from before temporary keys refuses them with `secret_key is empty`. If a session is still away then, bring it home with the old binary.
 
+Then run `satchel snapshot` once for each session, so that it has a [confirmed snapshot](#when-satchel-asks-about-a-snapshot).
+
 ## When satchel asks about a snapshot
 
-Home notes each snapshot that it ordered as **confirmed**, and starts only that one. `satchel up demo` stops if there is a newer one that isn't confirmed, and prints two commands to choose from:
+Home notes each snapshot that it ordered as **confirmed**, and starts only that one. `satchel up demo` stops if there are newer ones that aren't confirmed, and prints the commands to choose from. `satchel ls demo` lists all snapshots of the session with their times.
 
-- **A `satchel snapshot` or a move was cut off** at the time it names, for example by a reboot. The snapshot holds that work. Start it with `satchel up demo --accept <its id>`.
-- **You don't know of any.** Then someone with access to your storage may have added it, such as the owner of a machine you rented. Start the confirmed one with `satchel up demo --accept <the confirmed id>`. satchel doesn't ask about the other one again. [Replace the storage key](#after-a-rental) too.
+- **A `satchel snapshot` or a move was cut off** at the time shown, for example by a reboot. The snapshot holds that work. Start it with `satchel up demo --accept <its id>`.
+- **You don't know of any.** Then someone with access to your storage may have added it, such as the owner of a machine you rented. Start the confirmed one with `satchel up demo --accept <the confirmed id>`. satchel doesn't ask about the others again. [Replace the storage key](#after-a-rental) too.
 
-A session from before satchel confirmed snapshots gets its newest one confirmed by the first `up`, `move` or `snapshot`. `up` and `move` say so.
+**The time proves nothing by itself**, as whoever adds a snapshot can choose it. If you rented from someone you don't trust, start the confirmed one when in doubt.
 
-If the confirmed snapshot is missing or damaged, `up` stops as well. It names others that you can start with `--accept`, without the work done after them.
+`up` also asks if no snapshot of the session is confirmed yet. That is so for a session last saved by a version from before this. The next `satchel snapshot` or move confirms the one that it saves.
+
+If the confirmed snapshot is missing or damaged, `up` stops as well, and names others that you can start with `--accept`, without the work done after them. A session that still runs on a rented machine can come home all the same: a move saves it anew.
 
 ## When a move goes wrong
 

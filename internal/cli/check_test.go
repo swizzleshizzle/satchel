@@ -393,8 +393,9 @@ func TestDebugIndex(t *testing.T) {
 		idx.Entries[i].Mode = 0o644
 	}
 	m := snapshot.Manifest{ID: snapshot.NewID(time.Now(), ""), Session: "demo"}
-	_, err := snapshot.Save(ctx, f.st, d, m, idx)
+	ref, err := snapshot.Save(ctx, f.st, d, m, idx)
 	require.NoError(t, err)
+	require.NoError(t, f.book().Confirm(ctx, "demo", ref, ""))
 
 	var out bytes.Buffer
 	require.NoError(t, cli.RunDebugIndex(ctx, &out, &out, f.book(), d, "demo"))

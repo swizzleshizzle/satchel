@@ -248,7 +248,7 @@ func (r *rig) Snapshot(context.Context) error {
 	if err := r.event("snapshot"); err != nil {
 		return err
 	}
-	ref := r.saveAs("img", "")
+	ref := r.saveAs("img", r.status.Snapshot)
 	r.status.Snapshot, r.status.Digest = ref.ID, ref.Digest
 	return nil
 }
@@ -290,7 +290,13 @@ func (r *rig) holder() string {
 	return l.Holder
 }
 
-func (r *rig) save(image string) string { return r.saveAs(image, "").ID }
+// save saves a snapshot as an agent does on home's order.
+func (r *rig) save(image string) string {
+	r.t.Helper()
+	ref := r.saveAs(image, "")
+	require.NoError(r.t, r.h.book.Confirm(context.Background(), "demo", ref, image))
+	return ref.ID
+}
 
 // saveAs saves a snapshot that sorts after parent.
 func (r *rig) saveAs(image, parent string) snapshot.Ref {

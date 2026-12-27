@@ -74,7 +74,8 @@ func (neverWhole) Get(context.Context, string) ([]byte, error) {
 func TestConfirmRefusesWhatTheAgentDidNotSave(t *testing.T) {
 	ctx := context.Background()
 	keys := crypt.SessionDomain(crypt.Key{1}, "demo")
-	st := store.New([]backend.Backend{backend.NewLocal("r2", t.TempDir())}, nil, 0x3DA3358B4DC173)
+	folder := t.TempDir()
+	st := store.New([]backend.Backend{backend.NewLocal("r2", folder)}, nil, 0x3DA3358B4DC173)
 	s := Stored{Store: st, Domain: func(string) (crypt.Domain, error) { return keys, nil },
 		Book: session.Book{Store: st, Dir: t.TempDir(), Keys: func(string) (crypt.Domain, error) {
 			return crypt.HomeDomain(crypt.Key{1}, "demo"), nil
@@ -105,4 +106,40 @@ func TestConfirmRefusesWhatTheAgentDidNotSave(t *testing.T) {
 	look, err := s.Book.Look(ctx, "demo")
 	require.NoError(t, err)
 	assert.Equal(t, first, look.Snapshot)
+
+	// A session on a rented machine can come home without its last snapshot.
+	require.NoError(t, st.PutSealed(ctx, keys, "snapshots/demo/"+first.ID, snapshot.Manifest{ID: first.ID, Session: "demo"}))
+	got, err = s.Confirmed(ctx, "demo")
+	require.NoError(t, err)
+	assert.Equal(t, Saved{Image: "img", Size: -1}, got)
+
+	// A move that is only being prepared confirms nothing.
+	require.NoError(t, os.RemoveAll(s.Book.Dir))
+	s.Book = session.Book{Store: st, Dir: t.TempDir(), Keys: func(string) (crypt.Domain, error) {
+		return crypt.HomeDomain(crypt.Key{2}, "demo"), nil
+	}}
+	_, err = s.Confirmed(ctx, "demo")
+	require.ErrorIs(t, err, store.ErrCorrupt)
+	require.NoError(t, os.Remove(filepath.Join(folder, "sessions", "demo", "confirmed")))
+	_, err = s.Confirmed(ctx, "demo")
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(folder, "sessions", "demo", "confirmed"))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestConfirmGoesOnAfterCtrlC(t *testing.T) {
+	keys := crypt.SessionDomain(crypt.Key{1}, "demo")
+	st := store.New([]backend.Backend{backend.NewLocal("r2", t.TempDir())}, nil, 0x3DA3358B4DC173)
+	b := session.Book{Store: st, Dir: t.TempDir(), Keys: func(string) (crypt.Domain, error) {
+		return crypt.HomeDomain(crypt.Key{1}, "demo"), nil
+	}}
+	ref, err := snapshot.Save(context.Background(), st, keys,
+		snapshot.Manifest{ID: snapshot.NewID(time.Now(), ""), Session: "demo", BaseImage: "img"}, snapshot.Index{})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.NoError(t, ConfirmSaved(ctx, b, keys, "demo", ref, "img"))
+	look, err := b.Look(context.Background(), "demo")
+	require.NoError(t, err)
+	assert.Equal(t, ref, look.Snapshot)
 }

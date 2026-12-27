@@ -73,7 +73,7 @@ func loadEnv(errOut io.Writer) (env, error) {
 			}
 			return crypt.SessionDomain(root, name), nil
 		},
-		book: session.Book{Store: st, Dir: filepath.Join(dir, confirmedFolder), Keys: func(name string) (crypt.Domain, error) {
+		book: session.Book{Store: st, Dir: filepath.Join(dir, confirmedFolder), Warn: func(line string) { fmt.Fprintln(errOut, line) }, Keys: func(name string) (crypt.Domain, error) {
 			if err := session.ValidName(name); err != nil {
 				return crypt.Domain{}, err
 			}

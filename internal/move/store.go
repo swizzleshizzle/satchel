@@ -23,6 +23,8 @@ const (
 	binName = "bin/satchel"
 	// linkLifetime only has to last until the machine has fetched the binary.
 	linkLifetime = 30 * time.Minute
+	// confirmWait is for a few small objects.
+	confirmWait = 2 * time.Minute
 )
 
 // Stored is the sessions as the replicas hold them. It is a Leases, and all of
@@ -69,18 +71,27 @@ func (s Stored) Confirmed(ctx context.Context, name string) (Saved, error) {
 	if err != nil {
 		return Saved{}, err
 	}
-	look, err := s.Book.Settle(ctx, name, d)
+	look, err := s.Book.Settle(ctx, name)
 	if err != nil {
 		return Saved{}, err
 	}
 	for _, line := range look.Warnings(name) {
 		s.Warn(line)
 	}
+	saved := Saved{Image: look.Image, Size: -1}
 	m, idx, err := snapshot.Read(ctx, s.Store, d, name, look.Snapshot)
-	if err != nil {
-		return Saved{}, err
+	if err != nil && saved.Image == "" {
+		// Its list of files may be all that is damaged.
+		if m, _, err = snapshot.ReadManifest(ctx, s.Store, d, name, look.Snapshot); err != nil {
+			return Saved{}, err
+		}
+		saved.Image = m.BaseImage
+		return saved, nil
 	}
-	saved := Saved{Image: m.BaseImage}
+	if err != nil {
+		return saved, nil // home noted the image itself
+	}
+	saved.Image, saved.Size = m.BaseImage, 0
 	for _, e := range idx.Entries {
 		saved.Size += e.Size
 	}
@@ -94,7 +105,7 @@ func (s Stored) Confirm(ctx context.Context, name string, ref snapshot.Ref, imag
 		return err
 	}
 	if err := ConfirmSaved(ctx, s.Book, d, name, ref, image); err != nil {
-		return fmt.Errorf("snapshot %s was saved, but not confirmed: %w", ref.ID, err)
+		return fmt.Errorf("snapshot %s was saved, but satchel could not note that it counts: %w", ref.ID, err)
 	}
 	return nil
 }
@@ -102,12 +113,16 @@ func (s Stored) Confirm(ctx context.Context, name string, ref snapshot.Ref, imag
 // ConfirmSaved makes the snapshot that an agent says it has just saved count, if
 // it is stored as the agent says and was made from image, or from any if that is
 // "". What is stored alone proves nothing: a past host can swap the manifest
-// before home reads it.
+// before home reads it. It goes on when ctx ends, as what is saved by then would
+// otherwise be asked about.
 func ConfirmSaved(ctx context.Context, b session.Book, d crypt.Domain, name string, ref snapshot.Ref, image string) error {
 	if !ref.Pinned() {
-		return errors.New("the session's agent did not say what is in it, as it is of an older version of satchel. " +
-			"If the session is on this machine, restart its container; if not, bring it home with that version")
+		return fmt.Errorf("the session's agent did not say what is in it, as it is of an older version of satchel. "+
+			"If the session is on this machine, run `docker restart %s`, then `satchel up %s`, and `satchel run %s` if it had "+
+			"a job. If not, bring it home with the older version", containerName(name), name, name)
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), confirmWait)
+	defer cancel()
 	m, _, err := snapshot.ReadManifest(ctx, b.Store, d, name, ref)
 	if err != nil {
 		return err
@@ -115,7 +130,7 @@ func ConfirmSaved(ctx context.Context, b session.Book, d crypt.Domain, name stri
 	if image != "" && m.BaseImage != image {
 		return fmt.Errorf("it names another image than the session was made from: %q", m.BaseImage)
 	}
-	return b.Confirm(ctx, name, ref)
+	return b.Confirm(ctx, name, ref, m.BaseImage)
 }
 
 // Replica is one that can hand out links.

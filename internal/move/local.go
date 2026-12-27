@@ -123,6 +123,14 @@ func (l *toLocal) prepare(ctx context.Context) error {
 // have written, so it has to be one the user named.
 func (l *toLocal) trustedImage(ctx context.Context) (string, error) {
 	saved, err := l.m.Data.Confirmed(ctx, l.name)
+	if errors.Is(err, store.ErrCorrupt) {
+		// The work is on the rented machine, whatever became of the last snapshot.
+		if l.m.Image != "" {
+			return l.m.Image, nil
+		}
+		return "", fmt.Errorf("%w\nThe session on the rented machine is untouched. Name the image that it was made from to go "+
+			"on without that snapshot: `satchel move %s --to local --image <image>`", err, l.name)
+	}
 	if err != nil {
 		return "", err
 	}
