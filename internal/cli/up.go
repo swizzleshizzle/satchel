@@ -273,7 +273,7 @@ func others(look session.Look, id, name string, again func(accept string) string
 	for _, other := range look.All {
 		switch {
 		case other == id:
-		case look.Confirmed && other > look.Snapshot.ID:
+		case !look.Confirmed || other > look.Snapshot.ID:
 			newer = append(newer, other)
 		default:
 			older = append(older, other)
@@ -284,7 +284,7 @@ func others(look session.Look, id, name string, again func(accept string) string
 			"done after it", err, session.Newest(older), again("<id>"))
 	}
 	if len(newer) > 0 {
-		err = fmt.Errorf("%w\nThere are also newer ones that are not confirmed (%s). Someone with access to the storage "+
+		err = fmt.Errorf("%w\nThere are others that are not confirmed (%s). Someone with access to the storage "+
 			"may have added them: accept one only if you know that a save was cut off then", err, session.Newest(newer))
 	}
 	if len(older)+len(newer) == 0 {

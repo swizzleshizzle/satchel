@@ -47,24 +47,23 @@ func (h home) adopt(ctx context.Context, agents func(hostname, holder string) se
 
 // refresh tells an agent today's settings before it is asked to save: it keeps
 // the storage limits it was last given.
-func (h home) refresh(ctx context.Context, a sessionAgent, name, holder string) error {
+func (h home) refresh(ctx context.Context, a sessionAgent, name, holder string) (image string, err error) {
 	d, err := h.domain(name)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var replicas []config.ReplicaConfig
-	var image string
 	if holder == "local" {
 		state, err := h.containers.State(ctx, containerName(name))
 		if err != nil {
-			return err
+			return "", err
 		}
 		image = state.Image
 		if state.Status == "" {
-			return nil
+			return "", nil
 		}
 		if replicas, err = h.asMade(ctx, name); err != nil {
-			return err
+			return "", err
 		}
 	} else {
 		replicas = move.HostReplicas(h.config.Replicas)
@@ -73,22 +72,22 @@ func (h home) refresh(ctx context.Context, a sessionAgent, name, holder string) 
 		look, err := h.book.Look(ctx, name)
 		// Never saved, so there is nothing to say which image it was made from.
 		if errors.Is(err, snapshot.ErrNoSnapshot) {
-			return nil
+			return "", nil
 		}
 		if err != nil {
-			return err
+			return "", err
 		}
 		if image = look.Image; image == "" {
 			m, _, err := snapshot.ReadManifest(ctx, h.store, d, name, look.Snapshot)
 			if err != nil {
-				return err
+				return "", err
 			}
 			image = m.BaseImage
 		}
 	}
 	settings := h.settings(name, d, image, false, replicas)
 	settings.Holder = holder
-	return a.Configure(ctx, settings)
+	return image, a.Configure(ctx, settings)
 }
 
 // asMade is the replicas for the agent of a container that is here already.

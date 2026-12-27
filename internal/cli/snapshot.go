@@ -44,7 +44,8 @@ func runSnapshot(ctx context.Context, h home, name string) error {
 		return errors.New("nothing was saved: the session's lease could not be read, so the agent cannot be told " +
 			"today's settings, which say what must stay out of a snapshot. Try again once the storage works")
 	}
-	if err := h.refresh(ctx, a, name, holder); err != nil {
+	image, err := h.refresh(ctx, a, name, holder)
+	if err != nil {
 		return fmt.Errorf("nothing was saved, as the agent did not take today's settings, "+
 			"which say what must stay out of a snapshot: %w", err)
 	}
@@ -57,7 +58,7 @@ func runSnapshot(ctx context.Context, h home, name string) error {
 		// At once: until it is confirmed, `up` would ask about it.
 		var d crypt.Domain
 		if d, confirmErr = h.domain(name); confirmErr == nil {
-			confirmErr = move.ConfirmSaved(ctx, h.book, d, name, st.Saved(), "")
+			confirmErr = move.ConfirmSaved(ctx, h.book, d, name, st.Saved(), image)
 		}
 	}
 	// After a failure too: a full replica is a likely cause.

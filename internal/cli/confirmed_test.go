@@ -122,10 +122,10 @@ func TestUpSaysThatTheConfirmedSnapshotIsGone(t *testing.T) {
 	require.ErrorContains(t, err, mine.ID)
 	assert.ErrorContains(t, err, "not in the storage any more")
 	assert.ErrorContains(t, err, "another one by itself. There are "+older.ID)
-	assert.NotContains(t, err.Error(), "newer ones")
+	assert.NotContains(t, err.Error(), "not confirmed")
 	assert.Empty(t, r.events)
 	added := r.saveAs("img", mine.ID)
-	assert.ErrorContains(t, r.accept(""), "not confirmed ("+added.ID+")")
+	assert.ErrorContains(t, r.accept(""), "others that are not confirmed ("+added.ID+")")
 	require.NoError(t, r.accept(older.ID))
 	assert.Equal(t, []snapshot.Ref{older}, r.restored)
 }
@@ -309,4 +309,32 @@ func TestAcceptNeedsToKnowWhatIsConfirmed(t *testing.T) {
 	r.listErr = errors.New("no answer")
 	assert.ErrorIs(t, r.accept(mine.ID), r.listErr)
 	assert.Empty(t, r.restored)
+}
+
+// lyingAgent names another image in what it saves.
+type lyingAgent struct{ named }
+
+func (a lyingAgent) Snapshot(context.Context) error {
+	ref := a.saveAs("other", a.status.Snapshot)
+	a.status.Snapshot, a.status.Digest = ref.ID, ref.Digest
+	return nil
+}
+
+// A host that is still rented says it was made from an image that the user never named.
+func TestSnapshotRefusesAnotherImage(t *testing.T) {
+	r, mine := savedRig(t)
+	r.h.join = func(context.Context) (func(string, proof.Known) sessionAgent, func() error, error) {
+		return func(hostname string, _ proof.Known) sessionAgent { return lyingAgent{named{r, hostname}} },
+			func() error { return nil }, nil
+	}
+	r.state = runtime.State{Status: "running", Image: "img"}
+	require.ErrorContains(t, runSnapshot(context.Background(), r.h, "demo"), "another image")
+	assert.Equal(t, mine, r.counts().Snapshot)
+}
+
+func TestWithoutANoteEveryOtherSnapshotIsSuspect(t *testing.T) {
+	look := session.Look{All: []string{"a", "b"}}
+	err := others(look, "a", "demo", func(string) string { return "" }, store.ErrCorrupt)
+	assert.ErrorContains(t, err, "others that are not confirmed (b)")
+	assert.NotContains(t, err.Error(), "another one by itself")
 }

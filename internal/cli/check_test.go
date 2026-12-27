@@ -210,7 +210,7 @@ func TestCheckCountsAManifestAFullReplicaLacks(t *testing.T) {
 	assert.NoFileExists(t, manifestFile(f.remote, m))
 }
 
-const notChecked = " · newest snapshot not checked yet"
+const notChecked = " · confirmed snapshot not checked yet"
 
 func health(t *testing.T, f fixture) string {
 	t.Helper()
@@ -251,10 +251,10 @@ func TestCheckRecordsAnUnreadableSnapshot(t *testing.T) {
 
 	out, _, err := check(t, f, "demo")
 	require.ErrorIs(t, err, store.ErrCorrupt)
-	assert.Equal(t, "demo: DAMAGED: the newest snapshot can't be read · verified just now\n", out)
+	assert.Equal(t, "demo: DAMAGED: the confirmed snapshot can't be read · verified just now\n", out)
 	assert.Equal(t, m.ID, saved(t, f, "demo").Snapshot)
 	line := health(t, f)
-	assert.True(t, strings.HasSuffix(line, "  DAMAGED: the newest snapshot can't be read · verified just now"), line)
+	assert.True(t, strings.HasSuffix(line, "  DAMAGED: the confirmed snapshot can't be read · verified just now"), line)
 
 	f.save(t, "demo", time.Now().Add(time.Hour), map[string]string{"/a": "three"})
 	line = health(t, f)

@@ -268,7 +268,8 @@ func Pin(ctx context.Context, st *store.Store, d crypt.Domain, session, id strin
 	for _, other := range copies[1:] {
 		if store.Digest(other) != ref.Digest {
 			return Ref{}, fmt.Errorf("snapshot %s of %q is not the same in every replica, so someone with access to the "+
-				"storage has replaced it in one of them, and nothing shows which is the real one", id, session)
+				"storage has replaced it in one of them, and nothing shows which is the real one. If you are sure of one replica, such as the folder "+
+				"on this machine, delete snapshots/%s/%s in the others and try again", id, session, session, id)
 		}
 	}
 	return ref, nil

@@ -120,12 +120,24 @@ func TestConfirmRefusesWhatTheAgentDidNotSave(t *testing.T) {
 	}}
 	_, err = s.Confirmed(ctx, "demo")
 	require.ErrorIs(t, err, store.ErrCorrupt)
+	l := &toLocal{name: "demo", m: &Mover{Data: noStorage{s}}}
+	_, err = l.trustedImage(ctx)
+	require.ErrorContains(t, err, "satchel move demo --to local --image")
+	l.m.Image = "img"
+	named, err := l.trustedImage(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "img", named)
 	require.NoError(t, os.Remove(filepath.Join(folder, "sessions", "demo", "confirmed")))
 	_, err = s.Confirmed(ctx, "demo")
 	require.NoError(t, err)
 	_, err = os.Stat(filepath.Join(folder, "sessions", "demo", "confirmed"))
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
+
+// noStorage makes a Data of a Stored.
+type noStorage struct{ Stored }
+
+func (noStorage) WarnStorage(context.Context) {}
 
 func TestConfirmGoesOnAfterCtrlC(t *testing.T) {
 	keys := crypt.SessionDomain(crypt.Key{1}, "demo")

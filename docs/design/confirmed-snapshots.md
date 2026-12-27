@@ -40,7 +40,7 @@ An agent restores the confirmed snapshot also if a newer, forged one lies beside
 - A host can put anything into the snapshot that it saves **during** its rental. That one is confirmed, because it is the session's real state.
 - A host whose keys still work can damage pieces in the bucket. That is noticed when they are read, and repaired from the copy at home if that is intact.
 - A save that was cut off before home saw it can't be told from a forged one with the same ID. The user has to know whom they rented from.
-- Data that is damaged in every replica isn't stored again by the next save if the file hasn't changed, as satchel only sees that the piece is there. `satchel check` shows it.
+- Data that is damaged in every replica isn't stored again by the next save if the file hasn't changed, as satchel only sees that the piece is there. `satchel check` shows it, and [setup.md](../setup.md#when-satchel-asks-about-a-snapshot) says what to do. A save that reads what it would skip would solve this, but costs a download of the whole session.
 - A past host can still read later snapshots of its session while its keys work. That is part 3.
 
 ## What was built

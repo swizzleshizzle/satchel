@@ -135,19 +135,19 @@ type HealthRecord struct {
 }
 
 // String is the one line that tells the user whether their work is safe, for a
-// check of the newest snapshot.
-func (h HealthRecord) String() string { return h.line("the newest snapshot") }
+// check of the snapshot that counts.
+func (h HealthRecord) String() string { return h.line("the confirmed snapshot") }
 
-// Beside is String for when newest is the ID of the newest snapshot. A result
-// for an older one says nothing of the newer work. newest is empty if it is not known.
-func (h HealthRecord) Beside(newest string) string {
-	if h.Snapshot != "" && h.Snapshot == newest {
+// Beside is String for when counts is the ID of the confirmed snapshot. A result
+// for an older one says nothing of the newer work. counts is empty if it is not known.
+func (h HealthRecord) Beside(counts string) string {
+	if h.Snapshot != "" && h.Snapshot == counts {
 		return h.String()
 	}
-	if newest == "" { // the checked one may well be the newest
-		return h.line("the snapshot that was checked") + " · whether it is the newest is not known"
+	if counts == "" { // the checked one may well be it
+		return h.line("the snapshot that was checked") + " · whether it is the confirmed one is not known"
 	}
-	return h.line("an older snapshot") + " · newest snapshot not checked yet"
+	return h.line("an older snapshot") + " · confirmed snapshot not checked yet"
 }
 
 func (h HealthRecord) line(checked string) string {

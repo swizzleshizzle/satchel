@@ -118,7 +118,7 @@ func (s Stored) Confirm(ctx context.Context, name string, ref snapshot.Ref, imag
 func ConfirmSaved(ctx context.Context, b session.Book, d crypt.Domain, name string, ref snapshot.Ref, image string) error {
 	if !ref.Pinned() {
 		return fmt.Errorf("the session's agent did not say what is in it, as it is of an older version of satchel. "+
-			"If the session is on this machine, run `docker restart %s`, then `satchel up %s`, and `satchel run %s` if it had "+
+			"If the session is on this machine, restart the container %s, then run `satchel up %s`, and `satchel run %s` if it had "+
 			"a job. If not, bring it home with the older version", containerName(name), name, name)
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), confirmWait)

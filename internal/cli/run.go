@@ -203,7 +203,7 @@ func runJob(ctx context.Context, h home, name string, spec job.Spec) error {
 	defer done()
 	// So that the session does not go on with limits and secret files of long ago.
 	if holder != "" {
-		if err := h.refresh(ctx, a, name, holder); err != nil {
+		if _, err := h.refresh(ctx, a, name, holder); err != nil {
 			fmt.Fprintln(h.errOut, "WARNING: the agent keeps the settings it had:", err)
 		}
 	}

@@ -924,35 +924,39 @@ func (s *Store) GetSealedAs(ctx context.Context, d crypt.Domain, name, digest st
 		return "", fmt.Errorf("read %q: %w", name, err)
 	}
 	if err := json.Unmarshal(value, v); err != nil {
-		return "", fmt.Errorf("decode %q: %w", name, err)
+		return "", fmt.Errorf("decode %q: %w: %w", name, ErrCorrupt, err)
 	}
 	return Digest(value), nil
 }
 
 // EachSealed returns what every replica has under name, for a value of which the
 // replicas may hold different ones, and how many replicas lack it. Beside the
-// values that could be read, the error matches ErrCorrupt if a copy is damaged,
-// and says why if a replica did not answer.
+// values that could be read, the error says why if a replica did not answer, and
+// matches ErrCorrupt if all did and a copy is damaged.
 func (s *Store) EachSealed(ctx context.Context, d crypt.Domain, name string) (values []json.RawMessage, missing int, err error) {
-	var failed error
+	var damaged, unanswered error
 	for _, r := range s.replicas {
 		sealed, err := readCopy(ctx, r, name)
-		if errors.Is(err, backend.ErrNotFound) {
+		switch {
+		case errors.Is(err, backend.ErrNotFound):
 			missing++
-			continue
-		}
-		if err == nil {
+		case err != nil:
+			unanswered = errors.Join(unanswered, err)
+		default:
 			value, ok := openSealed(d, name, sealed)
 			if ok {
 				values = append(values, value)
 				continue
 			}
-			err = fmt.Errorf("the copy on %q: %w", r.Name(), ErrCorrupt)
+			damaged = errors.Join(damaged, fmt.Errorf("the copy on %q: %w", r.Name(), ErrCorrupt))
 		}
-		failed = errors.Join(failed, err)
 	}
-	if failed != nil {
-		return values, missing, fmt.Errorf("read %q: %w", name, failed)
+	// What did not answer may hold what the damaged copy did.
+	if unanswered != nil {
+		return values, missing, fmt.Errorf("read %q: %w", name, unanswered)
+	}
+	if damaged != nil {
+		return values, missing, fmt.Errorf("read %q: %w", name, damaged)
 	}
 	return values, missing, nil
 }

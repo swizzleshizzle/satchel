@@ -139,7 +139,7 @@ func TestHealthRoundTrip(t *testing.T) {
 
 func TestUnreadableSnapshotString(t *testing.T) {
 	h := HealthRecord{Unreadable: true, Checked: time.Now().Add(-2 * time.Hour)}
-	assert.Equal(t, "DAMAGED: the newest snapshot can't be read · verified 2h ago", h.String())
+	assert.Equal(t, "DAMAGED: the confirmed snapshot can't be read · verified 2h ago", h.String())
 }
 
 // A rented host can write a record, so one that no check would have made is not
@@ -223,7 +223,7 @@ func TestValidNameSaysWhyAHostnameIsTaken(t *testing.T) {
 // Without the list of snapshots, the checked one must not be called an older one.
 func TestHealthWhenTheNewestIsNotKnown(t *testing.T) {
 	h := HealthRecord{Snapshot: "a", Unreadable: true, Checked: time.Now()}
-	assert.Equal(t, "DAMAGED: the snapshot that was checked can't be read · verified just now · whether it is the newest is not known", h.Beside(""))
+	assert.Equal(t, "DAMAGED: the snapshot that was checked can't be read · verified just now · whether it is the confirmed one is not known", h.Beside(""))
 	assert.Contains(t, h.Beside("b"), "an older snapshot can't be read")
-	assert.Contains(t, h.Beside("a"), "the newest snapshot can't be read")
+	assert.Contains(t, h.Beside("a"), "the confirmed snapshot can't be read")
 }

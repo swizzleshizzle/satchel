@@ -125,6 +125,7 @@ func runMove(ctx context.Context, h home, name string, o moveOptions) (err error
 		}
 	}()
 	h.out, h.errOut = log, log
+	h.book.Warn = func(line string) { fmt.Fprintln(log, line) }
 	fmt.Fprintf(h.out, "This move is logged in %s\nJoining the tailnet...\n", file.Name())
 
 	agents, done, err := h.connect(ctx, name)

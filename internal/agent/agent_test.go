@@ -524,9 +524,14 @@ func TestConfigureRefusesOtherSessionAndDomain(t *testing.T) {
 	require.ErrorContains(t, c.Configure(t.Context(), other), "409")
 
 	again := first
-	again.BaseImage = "image:2"
+	again.ForwardPorts = []int{1234}
 	configure(t, c, again)
-	assert.Equal(t, "image:2", h.s.configured().BaseImage)
+	assert.Equal(t, []int{1234}, h.s.configured().ForwardPorts)
+
+	// What was saved so far differs from the first image, not from another.
+	again.BaseImage = "image:2"
+	require.ErrorContains(t, c.Configure(t.Context(), again), "was made from the image")
+	assert.Equal(t, first.BaseImage, h.s.configured().BaseImage)
 }
 
 func TestConfigureRefusesUnusableSettings(t *testing.T) {
@@ -743,10 +748,14 @@ func TestRestoreOtherBaseImage(t *testing.T) {
 	waitState(t, c, "ready")
 	require.NoError(t, os.Remove(filepath.Join(h.root, "work/a")))
 
-	s.BaseImage = "image:2"
-	configure(t, c, s)
-	require.NoError(t, c.Restore(t.Context(), newest(t, h)))
-	_, err := c.WaitState(t.Context(), "ready", wait)
+	conf := h.s.configured()
+	m, idx, err := snapshot.Read(t.Context(), conf.store, conf.Domain, conf.Session, newest(t, h))
+	require.NoError(t, err)
+	m.ID, m.Parent, m.BaseImage = snapshot.NewID(time.Now(), m.ID), m.ID, "image:2"
+	other, err := snapshot.Save(t.Context(), conf.store, conf.Domain, m, idx)
+	require.NoError(t, err)
+	require.NoError(t, c.Restore(t.Context(), other))
+	_, err = c.WaitState(t.Context(), "ready", wait)
 	require.ErrorContains(t, err, "image:1")
 	assert.ErrorContains(t, err, "image:2")
 	assert.NoFileExists(t, filepath.Join(h.root, "work/a"))

@@ -103,8 +103,7 @@ func (l Look) Warnings(name string) []string {
 	if l.Outdated {
 		lines = append(lines, fmt.Sprintf("WARNING: the storage has an older or damaged note of which snapshot of %q counts, "+
 			"so the newest good one is used. A command that was cut off or still runs can leave that; otherwise someone "+
-			"with access to the storage has put it there. The next `satchel snapshot %s`, `satchel up %s` or move puts it right.",
-			name, name, name))
+			"with access to the storage has put it there. The next `satchel snapshot %s` or move puts it right.", name, name))
 	}
 	if len(l.Newer) > 0 {
 		lines = append(lines, fmt.Sprintf("WARNING: %s of %q, newer than %s, which counts. A save that was cut off or still runs can leave "+

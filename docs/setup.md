@@ -254,7 +254,7 @@ Home notes each snapshot that it ordered as **confirmed**, and starts only that 
 
 `up` also asks if no snapshot of the session is confirmed yet. That is so for a session last saved by a version from before this. The next `satchel snapshot` or move confirms the one that it saves.
 
-If the confirmed snapshot is missing or damaged, `up` stops as well, and names others that you can start with `--accept`, without the work done after them. A session that still runs on a rented machine can come home all the same: a move saves it anew.
+If the confirmed snapshot is missing or damaged, `up` stops as well, and names others that you can start with `--accept`, without the work done after them. A session that still runs on a rented machine can come home without that snapshot, as a move saves it anew. **One case fails: a stored piece is damaged and the file it belongs to hasn't changed.** satchel sees that the piece is there and doesn't send it again, so the restore at home fails, and the session stays on the rented machine. `satchel check demo` names the damaged files. Change them there, or copy them home with `scp`. If it can't name them, because the snapshot's list of files is damaged, copy all your work.
 
 ## When a move goes wrong
 

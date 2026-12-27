@@ -68,6 +68,11 @@ func (s *Server) configure(set Settings) error {
 	if set.Session != s.session {
 		return fmt.Errorf("%w: it holds %q, not %q", errOtherSession, s.session, set.Session)
 	}
+	// Its snapshots hold only what differs from the image, so another name would
+	// have them restored onto the wrong files.
+	if c := s.configured(); c != nil && c.BaseImage != "" && set.BaseImage != c.BaseImage {
+		return fmt.Errorf("the session was made from the image %q, not %q", c.BaseImage, set.BaseImage)
+	}
 	for _, r := range set.Replicas {
 		s.keepOut(r.Secrets()...)
 	}

@@ -248,7 +248,12 @@ func (r *rig) Snapshot(context.Context) error {
 	if err := r.event("snapshot"); err != nil {
 		return err
 	}
-	ref := r.saveAs("img", r.status.Snapshot)
+	// As the real one, it notes the image it was told of.
+	image := "img"
+	if len(r.settings) > 0 {
+		image = r.settings[len(r.settings)-1].BaseImage
+	}
+	ref := r.saveAs(image, r.status.Snapshot)
 	r.status.Snapshot, r.status.Digest = ref.ID, ref.Digest
 	return nil
 }
