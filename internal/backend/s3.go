@@ -25,7 +25,10 @@ import (
 // Cloudflare R2.
 type S3 struct {
 	name, bucket string
-	client       *minio.Client
+	client       *minio.Client // reads, and does all if there is one key for all
+	uploads      *minio.Client
+	lists        *minio.Client
+	lent         bool // with temporary keys instead of the user's
 }
 
 // NewS3 returns a backend for the bucket described by rc. It makes no network
@@ -35,7 +38,7 @@ func NewS3(rc config.ReplicaConfig) (*S3, error) {
 		{"endpoint", rc.Endpoint},
 		{"bucket", rc.Bucket},
 		{"access_key", rc.AccessKey},
-		{"secret_key", rc.SecretKey},
+		{"secret_key", cmp.Or(rc.SecretKey, rc.Token)},
 	} {
 		if field.value == "" {
 			return nil, fmt.Errorf("replica %q: %s is empty", rc.Name, field.key)
@@ -54,20 +57,40 @@ func NewS3(rc config.ReplicaConfig) (*S3, error) {
 	if err != nil {
 		return nil, fmt.Errorf("replica %q: %w", rc.Name, err)
 	}
-	client, err := minio.New(address, &minio.Options{
-		Creds:  credentials.NewStaticV4(rc.AccessKey, rc.SecretKey, ""),
-		Secure: secure,
-		// With the region given, the client never has to ask for it.
-		Region:       region,
-		BucketLookup: minio.BucketLookupPath,
-		Transport:    strictNotFound{transport},
-	})
+	keys := []*credentials.Credentials{credentials.NewStaticV4(rc.AccessKey, rc.SecretKey, "")}
+	if rc.Token != "" {
+		keys = nil
+		for _, token := range strings.Fields(rc.Token) {
+			keys = append(keys, r2Credentials(rc.AccessKey, token))
+		}
+		if len(keys) != 3 {
+			return nil, fmt.Errorf("replica %q: the temporary keys are not complete", rc.Name)
+		}
+	}
+	clients := make([]*minio.Client, len(keys))
+	for i, key := range keys {
+		clients[i], err = minio.New(address, &minio.Options{
+			Creds:  key,
+			Secure: secure,
+			// With the region given, the client never has to ask for it.
+			Region:       region,
+			BucketLookup: minio.BucketLookupPath,
+			Transport:    strictNotFound{transport},
+		})
+		if err != nil {
+			break
+		}
+	}
 	if err != nil {
 		// The library's message quotes the endpoint, where a key may have been
 		// pasted by mistake, so it is deliberately not wrapped.
 		return nil, fmt.Errorf("replica %q: invalid endpoint: want host or host:port, optionally after http:// or https://", rc.Name)
 	}
-	s := &S3{name: rc.Name, bucket: rc.Bucket, client: client}
+	client := clients[0]
+	s := &S3{name: rc.Name, bucket: rc.Bucket, client: client, uploads: client, lists: client}
+	if rc.Token != "" {
+		s.uploads, s.lists, s.lent = clients[1], clients[2], true
+	}
 	if amazon {
 		// The library picks Amazon's address by the region, and for one that it
 		// does not know it silently takes us-east-1. Signing a link sends nothing.
@@ -160,7 +183,7 @@ func (s *S3) Name() string { return s.name }
 // Put stores data in a single request. A multipart upload that is interrupted
 // leaves parts which are billed but which no listing shows.
 func (s *S3) Put(ctx context.Context, name string, data []byte) error {
-	_, err := s.client.PutObject(ctx, s.bucket, name, bytes.NewReader(data), int64(len(data)),
+	_, err := s.uploads.PutObject(ctx, s.bucket, name, bytes.NewReader(data), int64(len(data)),
 		minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true})
 	if err != nil {
 		return s.fail("put", name, err)
@@ -272,7 +295,7 @@ func (s *S3) Usage(ctx context.Context) (int64, error) {
 // library's ListIncompleteUploads leaves their sizes at zero, so each upload's
 // parts are listed.
 func (s *S3) unfinished(ctx context.Context) (int64, error) {
-	core := minio.Core{Client: s.client}
+	core := minio.Core{Client: s.lists}
 	var total int64
 	var key, id string
 	for {
@@ -298,7 +321,7 @@ func (s *S3) unfinished(ctx context.Context) (int64, error) {
 }
 
 func (s *S3) partsSize(ctx context.Context, key, uploadID string) (int64, error) {
-	core := minio.Core{Client: s.client}
+	core := minio.Core{Client: s.lists}
 	var total int64
 	marker := 0
 	for {
@@ -325,7 +348,7 @@ func (s *S3) each(ctx context.Context, prefix string, fn func(minio.ObjectInfo))
 	// Cancelling on return stops the library's goroutine if we leave early.
 	listCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	for o := range s.client.ListObjects(listCtx, s.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
+	for o := range s.lists.ListObjects(listCtx, s.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
 		if o.Err != nil {
 			return o.Err
 		}
@@ -337,11 +360,14 @@ func (s *S3) each(ctx context.Context, prefix string, fn func(minio.ObjectInfo))
 }
 
 // PresignGet returns a URL that downloads the object without credentials until
-// ttl has passed.
+// ttl has passed. It needs the user's key.
 func (s *S3) PresignGet(ctx context.Context, name string, ttl time.Duration) (string, error) {
 	// Signing is local, so nothing else would notice a cancelled context.
 	if err := ctx.Err(); err != nil {
 		return "", s.fail("presign", name, err)
+	}
+	if s.lent {
+		return "", s.fail("presign", name, errors.New("only the home machine can do this"))
 	}
 	u, err := s.client.PresignedGetObject(ctx, s.bucket, name, ttl, nil)
 	if err != nil {

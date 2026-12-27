@@ -46,7 +46,7 @@ This file never goes in the repo. satchel does not read it: [setup.md](setup.md#
    - Buckets: **only** the bucket you just made
 6. Copy the **Access Key ID** and **Secret Access Key** into the file. The secret is shown only once.
 
-Limiting the token to one bucket matters: the rented GPU machine receives this key, and its owner could keep it. Use the bucket for nothing else, and [replace the key after every rental](setup.md#after-a-rental).
+Limiting the token to one bucket matters, in case the key ever gets out. Use the bucket for nothing else. The key stays on your home machine: sessions, on rented machines too, get [temporary keys](../SECURITY.md) that satchel makes from it. This doesn't work yet for a bucket bound to a jurisdiction, such as the EU: rented machines then get the key itself, and `satchel move` warns about it.
 
 ### Staying under the free 10 GB
 

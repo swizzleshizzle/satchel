@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"satchel/internal/backend"
 	"satchel/internal/compat"
 	"satchel/internal/compute"
 	"satchel/internal/config"
@@ -105,6 +106,12 @@ func (v *toVast) prepare(ctx context.Context, q compute.Need) error {
 	}
 	if len(HostReplicas(v.replicas)) == 0 {
 		return errors.New("a rented machine cannot reach a local replica: add an s3 or azure-blob replica to the config")
+	}
+	for _, r := range HostReplicas(v.replicas) {
+		if backend.LendsKey(r) {
+			m.say("WARNING: the rented machine gets your own key for the replica %q, as satchel knows of no temporary keys "+
+				"there. Its owner could keep the key: replace it after the rental", r.Name)
+		}
 	}
 	m.say("Asking the session about its GPU...")
 	home, err := m.locate(ctx, v.name, "local")

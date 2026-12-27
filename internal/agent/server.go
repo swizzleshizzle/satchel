@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"satchel/internal/backend"
 	"satchel/internal/envdiff"
 	"satchel/internal/job"
 	"satchel/internal/proof"
@@ -261,7 +262,7 @@ func (s *Server) redact(text string) string {
 	for _, secret := range s.secrets {
 		text = strings.ReplaceAll(text, secret, "[redacted]")
 	}
-	return text
+	return backend.RedactLent(text)
 }
 
 // failure describes err as it may be shown.

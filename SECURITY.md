@@ -17,12 +17,15 @@ Say what an attacker could do, how to reproduce it, and which commit you used. L
 **A rented machine**
 
 - Its owner can read everything in the session while it runs there, including Claude Code's login and your other secret files. "In memory only" keeps those off its disk, not away from its owner. Sign out of those logins, or replace them, after you rent from someone you don't trust.
-- It gets your storage key, and can copy it. With it, a past host can read, overwrite and delete everything in the bucket until you replace the key. It can also change the record of where its session runs. satchel then refuses to end another session's machine, but its messages can name a wrong number. What it can decrypt is its own session only.
-- It gets the session's keys, which never change. A past host that also still has a working storage key can read later snapshots of that session and add forged ones. Starting such a snapshot with `satchel up` runs its files and its job on your home machine, in the session's container.
+- With Cloudflare R2, it gets temporary keys and not yours. This holds for endpoints like `https://ACCOUNT_ID.r2.cloudflarestorage.com`. Buckets bound to a jurisdiction, such as the EU, count as another S3 provider. The keys can read and write that session's snapshots and the encrypted pieces of all sessions, and list the names and sizes of everything in the bucket, which include the names of your sessions. They can't delete anything. Writing includes overwriting, so a host could damage the pieces of other sessions too. The keys expire a day after satchel last sent some.
+- With Amazon S3, other S3 providers and R2 buckets bound to a jurisdiction, it gets your storage key, and can copy it. `satchel move` warns about that. With it, a past host can do in the bucket whatever that key allows, until you replace the key. It can also change the record of where its session runs. satchel then refuses to end another session's machine, but its messages can name a wrong number.
+- What it can decrypt is its own session only.
+- It gets the session's keys, which never change. A past host whose storage key or token still works can read later snapshots of that session and add forged ones. Starting such a snapshot with `satchel up` runs its files and its job on your home machine, in the session's container.
 - It can read the secret with which its agent proves itself, like any program that runs as root in a session's container. That secret is no use for another machine or a later start.
 - It can imitate that session's SSH host key, which comes from the same keys.
-- With Azure, it gets no key but a token for the one container. It can't delete with that, but it can overwrite, lock or archive objects. The token expires a day after satchel last sent one.
-- **After every rental, [replace the storage key](docs/setup.md#after-a-rental).** Use a bucket that holds nothing but satchel's data.
+- With Azure, it gets no key but a token for the one container. It can't delete with that, but it can overwrite, lock or archive objects. It can also change the record of where any session runs. The token expires a day after satchel last sent one.
+- With any provider, it can store as much as it likes until its keys expire, also past satchel's cap, **and you pay for that**. Set a budget alert.
+- **After a rental for which `satchel move` warned that the machine gets your key, [replace the storage key](docs/setup.md#after-a-rental).** With any provider, use a bucket that holds nothing but satchel's data.
 
 **After a move home**
 
@@ -31,8 +34,8 @@ Say what an attacker could do, how to reproduce it, and which commit you used. L
 **Storage**
 
 - The provider can see session names, when snapshots were made, how many pieces there are and how big, and when a session changes machines.
-- Whoever has the storage key can delete objects, put back an older version of one, or add many, which makes satchel slow.
-- Whoever has the storage key can delete the newest snapshot. A move notices that. `satchel up` on a machine without a copy of its own would start the snapshot before it without a warning.
+- Whoever has your storage key can delete objects, put back an older version of one, or add many, which makes satchel slow.
+- Whoever has your storage key can delete the newest snapshot. A move notices that. `satchel up` on a machine without a copy of its own would start the snapshot before it without a warning.
 - A process in a session's container could swap files in `~/.satchel/replica` for links while satchel reads there.
 
 **Money**
@@ -43,4 +46,4 @@ Say what an attacker could do, how to reproduce it, and which commit you used. L
 
 - The default base image is named by a tag, which its publisher can change.
 
-[Limited storage keys and signed snapshots](docs/design/limited-keys.md) is a proposal for closing most of the points about past hosts. It isn't built.
+[Limited storage keys and signed snapshots](docs/design/limited-keys.md) is a proposal for closing most of the points about past hosts. Its first part, the temporary keys, is built for R2.

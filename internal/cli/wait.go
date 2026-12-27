@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"satchel/internal/agent"
+	"satchel/internal/backend"
 	"satchel/internal/proof"
 )
 
@@ -86,6 +87,7 @@ func (h home) printable(text string) string {
 			text = strings.ReplaceAll(text, secret, "[redacted]")
 		}
 	}
+	text = backend.RedactLent(text)
 	text = proof.Redact(tailnetKey.ReplaceAllString(text, "[redacted]"))
 	lines := strings.Split(strings.TrimSpace(text), "\n")
 	for i, line := range lines {

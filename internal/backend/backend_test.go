@@ -669,7 +669,7 @@ func TestS3ShortDownloadIsAnError(t *testing.T) {
 		}),
 	})
 	require.NoError(t, err)
-	b.client = client
+	b.client, b.uploads, b.lists = client, client, client
 
 	got, err := b.Get(context.Background(), "chunks/ab/abcd")
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)

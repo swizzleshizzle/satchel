@@ -1,10 +1,10 @@
 # Proposal: limited storage keys and signed snapshots
 
-**Status: not built.** Today a rented machine gets the full storage key and the session's keys. This is a plan to give it less.
+**Status: part 1 is built for Cloudflare R2, without the bucket lock.** [What was built](#what-was-built) differs from the plan in some points. Parts 2 and 3 aren't built.
 
 ## The problem
 
-A rented machine can copy what it is given. After its rental ends, its owner can still:
+A rented machine can copy what it is given. With the full storage key, its owner can still do this after the rental ends:
 
 1. delete or overwrite everything in the bucket, for all sessions;
 2. read later snapshots of the session it had;
@@ -30,7 +30,29 @@ R2 can derive [temporary credentials](https://developers.cloudflare.com/r2/api/s
 
 **To test first, because the documentation doesn't say:** the longest lifetime; whether a credential with only the actions above is accepted; how listing behaves with prefix limits; and whether `minio-go`'s uploads need any other action.
 
-This closes 1 and 4, apart from the lifetime that is left, and narrows 2 and 3 to that time.
+With the lock, this closes 1 and 4, apart from the lifetime that is left, and narrows 2 and 3 to that time.
+
+### What was built
+
+Home signs three keys for each session, with a lifetime of 24 hours. This holds for sessions at home too.
+
+| Key | Allowed actions | Where |
+|---|---|---|
+| Read | `GetObject`, `HeadObject` | `chunks/`, `snapshots/<session>/` |
+| Write | `PutObject` | `chunks/`, `snapshots/<session>/` |
+| List | `ListObjectsV2`, `ListMultipartUploads`, `ListParts` | the whole bucket |
+
+- **Point 1 isn't closed completely.** Without the bucket lock, a host can overwrite the pieces of all sessions while its key lasts, and its own session's newest snapshot.
+- **Three keys, not two**, and none for `sessions/<session>/`: agents don't use what is there.
+- **No renewal every hour.** An agent uses storage only when home orders it to save or restore, and home sends new keys with each order.
+- **The host counts the bucket itself**, instead of being told how much room is left. Two sessions can save at the same time. Told once, each could use the same room, and together they would pass the cap. The price is that a host sees the names and sizes of all objects. The other way would be to let saves wait for each other, while a rented machine bills.
+
+Tests against R2 on 2026-12-27 showed:
+
+- R2 accepted lifetimes of up to a year, though its documentation allows 7 days.
+- Listing with a prefix limit works only for that prefix or a longer one.
+- `minio-go` needs no action but `PutObject` for satchel's uploads.
+- Outside its prefixes a key gets a 403, also for objects that don't exist.
 
 ## Part 2: signed snapshots
 
@@ -52,12 +74,12 @@ Suggested: leave this out of the first step, as Part 1 already ends a past host'
 
 ## Order and size
 
-1. Part 1 without the lock. It takes away the most, and changes nothing that is stored.
+1. Part 1 without the lock (built). It takes away the most, and changes nothing that is stored.
 2. Part 2. It adds a signature to manifests, so it is cheaper while there are few users.
 3. The optional lock, then Part 3 if it is still wanted.
 
 ## Decisions for the maintainer
 
-- How long may a rented machine go on saving while the home machine is off?
-- Should satchel refuse storage providers without temporary keys, or only warn?
+- Is it right that a host can list the whole bucket, or should saves wait for each other?
+- Should satchel refuse storage providers without temporary keys? Now it only warns.
 - Is storing a session again after each rental worth it, for Part 3?

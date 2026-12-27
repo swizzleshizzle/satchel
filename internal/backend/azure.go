@@ -28,15 +28,9 @@ const AzureKind = "azure-blob"
 const (
 	// azureVersion is the version of Azure's API that is spoken and signed for.
 	azureVersion = "2021-12-02"
-	// lentFor is how long an agent can use the token it is lent. Every order that
-	// has it use storage brings a new one, so this only has to outlast the longest
-	// save or restore.
-	lentFor = 24 * time.Hour
 	// ownFor is how long the token of a single request is valid, which is signed
 	// for it.
 	ownFor = time.Hour
-	// earlier is how long before now a token starts, for a clock that is wrong.
-	earlier = 15 * time.Minute
 	// azureTries is how often a request is sent that fails in a way that may pass.
 	azureTries = 5
 	// maxListing is far above what a page of 5000 names can take.
@@ -108,25 +102,6 @@ func NewAzure(rc config.ReplicaConfig) (*Azure, error) {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return a, nil
-}
-
-// Lend is rcs as an agent is to have them: with a token for the one container
-// instead of the key to a whole Azure account. The token can read, write and
-// list, but not delete.
-func Lend(rcs []config.ReplicaConfig) []config.ReplicaConfig {
-	lent := slices.Clone(rcs)
-	for i, rc := range lent {
-		if rc.Kind != AzureKind {
-			continue
-		}
-		lent[i].AccountKey = ""
-		// The agent refuses a replica without a key or token. One that cannot be
-		// opened here has already stopped the command.
-		if a, err := NewAzure(rc); err == nil && a.key != nil {
-			lent[i].Token = a.signFor("rcwl", "", lentFor)
-		}
-	}
-	return lent
 }
 
 func (a *Azure) signFor(rights, name string, ttl time.Duration) string {

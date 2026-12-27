@@ -200,7 +200,7 @@ satchel check demo                                                    # verify e
 satchel ls                                                            # sessions, where they run, storage used
 ```
 
-A job runs in `/work` (change with `--dir`) and has 10 minutes to exit when stopped (`--stop-timeout`). It is started directly, not through a shell. **For pipes, `&&` or variables, put the commands in a script** in the session and run that: `satchel run demo -- bash /work/job.sh`. Don't write `bash -c '...'` on the client PC: `satchel` runs there through `ssh home`, which loses the quotes, so the wrong command would start. The job does not see variables you `export` in an SSH shell.
+A job runs in `/work` (change with `--dir`) and has 10 minutes to exit when stopped (`--stop-timeout`, 12 hours at most). It is started directly, not through a shell. **For pipes, `&&` or variables, put the commands in a script** in the session and run that: `satchel run demo -- bash /work/job.sh`. Don't write `bash -c '...'` on the client PC: `satchel` runs there through `ssh home`, which loses the quotes, so the wrong command would start. The job does not see variables you `export` in an SSH shell.
 
 `run`, `stop` and `snapshot` refuse while a move or another command for the same session is running. Try again when it's done.
 
@@ -226,14 +226,20 @@ A move to Vast needs a running session, an `s3` or `azure-blob` replica with at 
 
 ### After a rental
 
-The owner of a rented machine could have copied your R2 key. (With Azure there is [no key to replace](other-storage.md#azure-blob-storage).) Replace it once the session is home:
+**With Cloudflare R2 and Azure there is nothing you have to do**, unless `satchel move` warned that the machine gets your own key. It does that for R2 buckets bound to a jurisdiction, such as the EU. The rented machine never had your key, only [temporary ones](../SECURITY.md) that expire within 24 hours. If you don't trust the host and want to end them at once, replace the key as below. For Azure, see [other-storage.md](other-storage.md#azure-blob-storage).
 
-1. In Cloudflare, make a new token as in [getting-access.md](getting-access.md#2-cloudflare-r2), step 5.
+**With another S3 provider, or after that warning**, the owner of the machine could have copied your key. Replace it once the session is home:
+
+1. Make a new key at the provider. For R2 that is a new token, as in [getting-access.md](getting-access.md#2-cloudflare-r2), step 5.
 2. Put its two values into `access_key` and `secret_key` in `~/.satchel/config.toml`.
-3. Run `satchel snapshot demo` for each session that is running here. It hands the new key to the session and uses it.
-4. Delete the old token in Cloudflare. If another session is still on a rented machine, wait until it is home: it saves with the old key.
+3. Run `satchel snapshot demo` for each session that is running here. It hands the session what it needs from the new key.
+4. Delete the old key at the provider. If another session is on a rented machine, wait until it is home.
 
 If you don't trust the host, also sign out of the logins the session had, such as Claude Code's. [SECURITY.md](../SECURITY.md) says what else a past host could do.
+
+## Updating satchel
+
+Bring rented sessions home **before** you update. Afterwards, restart the containers of the sessions that run here. A session goes on with the version that started it, and a version from before temporary keys refuses them with `secret_key is empty`. If a session is still away then, bring it home with the old binary.
 
 ## When a move goes wrong
 
@@ -293,7 +299,7 @@ Your Claude Code login is still there, also after a move home.
 
 ## Back up the first copy
 
-Every session's container can read and write the whole folder `~/.satchel/replica`, not only its own part. A move home also brings the files and the job from the rented machine. A hostile rented host could therefore delete both copies of your data after that: the one in R2, whose key it had, and the one at home. If your work matters, back up `~/.satchel/replica` regularly to a place that containers can't reach, such as another computer or a disk you unplug.
+Every session's container can read and write the whole folder `~/.satchel/replica`, not only its own part. A move home also brings the files and the job from the rented machine. A hostile rented host could therefore delete the copy at home after that, and overwrite the one in the bucket while its keys still work. If your work matters, back up `~/.satchel/replica` regularly to a place that containers can't reach, such as another computer or a disk you unplug.
 
 ## Keep satchel's own folder
 

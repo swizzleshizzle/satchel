@@ -33,6 +33,8 @@ func newRunCmd() *cobra.Command {
 	return cmd
 }
 
+const maxStopTimeout = 12 * time.Hour
+
 // jobSpec reads the arguments of run. The zero Spec stands for the saved job.
 func jobSpec(cmd *cobra.Command, args []string) (job.Spec, error) {
 	dash := cmd.ArgsLenAtDash()
@@ -55,6 +57,10 @@ func jobSpec(cmd *cobra.Command, args []string) (job.Spec, error) {
 	timeout, err := cmd.Flags().GetDuration("stop-timeout")
 	if err != nil {
 		return job.Spec{}, err
+	}
+	// A move sends the agent keys for a day, then stops the job and saves.
+	if timeout > maxStopTimeout {
+		return job.Spec{}, fmt.Errorf("--stop-timeout can be %d hours at most", maxStopTimeout/time.Hour)
 	}
 	return job.Spec{Command: args[1:], Dir: dir, StopTimeout: timeout}, nil
 }
@@ -195,7 +201,7 @@ func runJob(ctx context.Context, h home, name string, spec job.Spec) error {
 		return err
 	}
 	defer done()
-	// What the job saves at its end is held to today's limits.
+	// So that the session does not go on with limits and secret files of long ago.
 	if holder != "" {
 		if err := h.refresh(ctx, a, name, holder); err != nil {
 			fmt.Fprintln(h.errOut, "WARNING: the agent keeps the settings it had:", err)

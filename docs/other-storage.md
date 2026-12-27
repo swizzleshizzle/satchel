@@ -74,4 +74,4 @@ If your organization doesn't allow access with account keys, satchel can't use i
 
 ## Other services
 
-Use the endpoint and, if it has one, the region from the service's own instructions. Without `region`, satchel sends `auto`, which R2 wants. If a service refuses that, set `region`.
+Use the endpoint and, if it has one, the region from the service's own instructions. Without `region`, satchel sends `auto`, which R2 wants. If a service refuses that, set `region`. A rented machine gets the key of such a service itself, so [replace it after every rental](setup.md#after-a-rental).

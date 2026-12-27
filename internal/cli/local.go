@@ -272,7 +272,7 @@ func (h home) checkBinary() error {
 
 func (h home) settings(name string, d crypt.Domain, image string, newSession bool, replicas []config.ReplicaConfig) agent.Settings {
 	return agent.Settings{
-		Session: name, Domain: d, ChunkerPol: h.config.ChunkerPol, Replicas: backend.Lend(replicas),
+		Session: name, Domain: d, ChunkerPol: h.config.ChunkerPol, Replicas: backend.Lend(replicas, name),
 		BaseImage: image, AllowedLogins: h.config.AllowedLogins, NewSession: newSession,
 		ForwardPorts: h.config.ForwardPorts, SecretFiles: h.config.SecretFiles,
 		// The commands that make or start a container do so for this machine.

@@ -157,7 +157,7 @@ func TestAzureSuite(t *testing.T) {
 // An agent has a token and no key.
 func TestAzureSuiteWithALentToken(t *testing.T) {
 	runSuite(t, func(t *testing.T) Backend {
-		return lentOnly{newTestAzure(t, Lend([]config.ReplicaConfig{azureConfig(serveAzure(t, newFakeAzure()))})[0])}
+		return lentOnly{newTestAzure(t, Lend([]config.ReplicaConfig{azureConfig(serveAzure(t, newFakeAzure()))}, "demo")[0])}
 	}, "cloud")
 }
 
@@ -179,7 +179,7 @@ func TestLendKeepsTheAccountKeyHome(t *testing.T) {
 	home := config.ReplicaConfig{Name: "home", Kind: "local", Path: "p"}
 	bucket := s3Config("account.example.com")
 	given := []config.ReplicaConfig{home, azureConfig(""), bucket}
-	lent := Lend(given)
+	lent := Lend(given, "demo")
 	assert.Equal(t, testAccountKey, given[1].AccountKey, "the config itself was changed")
 	assert.Equal(t, home, lent[0])
 	assert.Equal(t, bucket, lent[2])
@@ -195,11 +195,11 @@ func TestLendKeepsTheAccountKeyHome(t *testing.T) {
 	a := newTestAzure(t, lent[1])
 	_, err = a.PresignGet(t.Context(), "a", time.Minute)
 	assert.ErrorContains(t, err, "only the home machine")
-	assert.Equal(t, lent[1], Lend(lent)[1], "a token is passed on as it is")
+	assert.Equal(t, lent[1], Lend(lent, "demo")[1], "a token is passed on as it is")
 
 	bad := azureConfig("")
 	bad.AccountKey = "not!base64"
-	assert.Empty(t, Lend([]config.ReplicaConfig{bad})[0].AccountKey)
+	assert.Empty(t, Lend([]config.ReplicaConfig{bad}, "demo")[0].AccountKey)
 }
 
 func TestNewAzureRejectsBadConfig(t *testing.T) {
@@ -262,7 +262,7 @@ func TestAzureFailuresAreNotMissing(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			assertAzureFails(t, newTestAzure(t, rc))
-			assertAzureFails(t, newTestAzure(t, Lend([]config.ReplicaConfig{rc})[0]))
+			assertAzureFails(t, newTestAzure(t, Lend([]config.ReplicaConfig{rc}, "demo")[0]))
 		})
 	}
 	assert.Zero(t, followed.Load(), "another server was sent the token")
@@ -401,7 +401,7 @@ func TestAzureSuiteOnTheEmulator(t *testing.T) {
 
 func TestAzureLentSuiteOnTheEmulator(t *testing.T) {
 	runSuite(t, func(t *testing.T) Backend {
-		return lentOnly{newTestAzure(t, Lend([]config.ReplicaConfig{emulator(t)})[0])}
+		return lentOnly{newTestAzure(t, Lend([]config.ReplicaConfig{emulator(t)}, "demo")[0])}
 	}, "cloud")
 }
 
@@ -437,7 +437,7 @@ func TestAzureOnTheEmulator(t *testing.T) {
 	assert.Equal(t, 403, status)
 
 	// What an agent is lent neither deletes nor reaches another container.
-	lent := newTestAzure(t, Lend([]config.ReplicaConfig{rc})[0])
+	lent := newTestAzure(t, Lend([]config.ReplicaConfig{rc}, "demo")[0])
 	_, err = lent.do(ctx, http.MethodDelete, "other", nil, nil)
 	assert.ErrorContains(t, err, "403")
 	lent.container = emulator(t).Container

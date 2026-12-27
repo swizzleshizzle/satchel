@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -40,6 +41,27 @@ func TestSnapshotLendsAnAzureTokenAndNotTheKey(t *testing.T) {
 	assert.Empty(t, sent.AccountKey)
 	assert.Contains(t, sent.Token, "sp=rcwl")
 	assert.NotContains(t, r.h.printable("the key "+key), key)
+}
+
+func TestSnapshotLendsR2KeysOfItsOwnSession(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	r.state = runtime.State{Status: "running", Image: "img:1"}
+	r.h.config.Replicas[1].Endpoint = "https://account1.r2.cloudflarestorage.com"
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	sent := r.settings[0].Replicas[1]
+	assert.Empty(t, sent.SecretKey)
+	claims, err := base64.RawURLEncoding.DecodeString(strings.Split(sent.Token, ".")[1])
+	require.NoError(t, err)
+	assert.Contains(t, string(claims), `"chunks/","snapshots/demo/"`)
+	assert.Equal(t, "  key [redacted]", r.h.printable("key "+strings.Fields(sent.Token)[0]))
+}
+
+func TestAStopTimeoutCannotOutlastTheKeys(t *testing.T) {
+	cmd := newRunCmd()
+	require.NoError(t, cmd.ParseFlags([]string{"--stop-timeout", "13h", "demo", "--", "true"}))
+	_, err := jobSpec(cmd, cmd.Flags().Args())
+	assert.ErrorContains(t, err, "12 hours at most")
 }
 
 // The agent might not know of a file that has become a secret since.

@@ -51,7 +51,8 @@ type ReplicaConfig struct {
 	Account    string `toml:"account,omitempty"`
 	Container  string `toml:"container,omitempty"`
 	AccountKey string `toml:"account_key,omitempty"`
-	// Token is what an agent gets in place of AccountKey. It is never in the file.
+	// Token is what an agent gets in place of SecretKey or AccountKey, if the
+	// service has something to give: see backend.Lend. It is never in the file.
 	Token string `toml:"-"`
 	// LimitGB caps the replica's size. For s3 and azure-blob, 0 means 9, never "unlimited";
 	// for local, 0 means no limit.
@@ -63,7 +64,8 @@ func (r ReplicaConfig) Remote() bool { return r.Kind == "s3" || r.Kind == "azure
 
 // Secrets is all of r that must not be shown.
 func (r ReplicaConfig) Secrets() []string {
-	return []string{r.AccessKey, r.SecretKey, r.AccountKey, r.Token}
+	// Token can be several.
+	return append([]string{r.AccessKey, r.SecretKey, r.AccountKey}, strings.Fields(r.Token)...)
 }
 
 // Address returns the host, with the port if any, of a remote replica's endpoint,

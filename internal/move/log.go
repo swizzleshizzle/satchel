@@ -8,6 +8,7 @@ import (
 	"sync"
 	"unicode"
 
+	"satchel/internal/backend"
 	"satchel/internal/proof"
 )
 
@@ -58,7 +59,7 @@ func (m *Mover) scrub(text string) string {
 	m.mu.Lock()
 	secrets := append([]string{m.Cfg.Tailscale.OAuthClientSecret, m.Cfg.Vast.APIKey}, m.hidden...)
 	m.mu.Unlock()
-	text = proof.Redact(text)
+	text = backend.RedactLent(proof.Redact(text))
 	for _, r := range m.Cfg.Replicas {
 		secrets = append(secrets, r.Secrets()...)
 	}
