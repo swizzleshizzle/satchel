@@ -21,6 +21,7 @@ Say what an attacker could do, how to reproduce it, and which commit you used. L
 - It gets the session's keys, which never change. A past host that also still has a working storage key can read later snapshots of that session and add forged ones. Starting such a snapshot with `satchel up` runs its files and its job on your home machine, in the session's container.
 - It can read the secret with which its agent proves itself, like any program that runs as root in a session's container. That secret is no use for another machine or a later start.
 - It can imitate that session's SSH host key, which comes from the same keys.
+- With Azure, it gets no key but a token for the one container. It can't delete with that, but it can overwrite, lock or archive objects. The token expires a day after satchel last sent one.
 - **After every rental, [replace the storage key](docs/setup.md#after-a-rental).** Use a bucket that holds nothing but satchel's data.
 
 **After a move home**

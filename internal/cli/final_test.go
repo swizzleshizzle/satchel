@@ -308,10 +308,16 @@ func TestCapsOfOneAccountAreAddedUp(t *testing.T) {
 		replicas []config.ReplicaConfig
 		warns    bool
 	}{
-		"one":                 {[]config.ReplicaConfig{s3("a", "x.example.com", 20)}, false},
-		"two defaults":        {[]config.ReplicaConfig{s3("a", "x.example.com", 0), s3("b", "https://X.example.com/", 0)}, true},
-		"two that fit":        {[]config.ReplicaConfig{s3("a", "x.example.com", 4), s3("b", "x.example.com", 5)}, false},
-		"other accounts":      {[]config.ReplicaConfig{s3("a", "x.example.com", 0), s3("b", "y.example.com", 0)}, false},
+		"one":            {[]config.ReplicaConfig{s3("a", "x.example.com", 20)}, false},
+		"two defaults":   {[]config.ReplicaConfig{s3("a", "x.example.com", 0), s3("b", "https://X.example.com/", 0)}, true},
+		"two that fit":   {[]config.ReplicaConfig{s3("a", "x.example.com", 4), s3("b", "x.example.com", 5)}, false},
+		"other accounts": {[]config.ReplicaConfig{s3("a", "x.example.com", 0), s3("b", "y.example.com", 0)}, false},
+		"one Azure account": {[]config.ReplicaConfig{
+			{Name: "a", Kind: "azure-blob", Account: "x"}, {Name: "b", Kind: "azure-blob", Account: "x"},
+		}, true},
+		"two Azure accounts": {[]config.ReplicaConfig{
+			{Name: "a", Kind: "azure-blob", Account: "x"}, {Name: "b", Kind: "azure-blob", Account: "y"},
+		}, false},
 		"a local one as well": {[]config.ReplicaConfig{s3("a", "", 9), {Name: "b", Kind: "local", LimitGB: 50}}, false},
 	} {
 		var out bytes.Buffer

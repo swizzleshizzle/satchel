@@ -1,5 +1,6 @@
 // Package backend puts, gets and lists named objects in one place where
-// session data is kept: a local folder or an S3-compatible bucket.
+// session data is kept: a local folder, an S3-compatible bucket
+// or a container of Azure Blob Storage.
 package backend
 
 import (

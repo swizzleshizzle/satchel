@@ -69,7 +69,7 @@ func (s *Server) configure(set Settings) error {
 		return fmt.Errorf("%w: it holds %q, not %q", errOtherSession, s.session, set.Session)
 	}
 	for _, r := range set.Replicas {
-		s.keepOut(r.AccessKey, r.SecretKey)
+		s.keepOut(r.Secrets()...)
 	}
 	// A store over no replicas would report every write as done.
 	if len(set.Replicas) == 0 {

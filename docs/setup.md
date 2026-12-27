@@ -68,7 +68,7 @@ This creates three things in `~/.satchel`:
 
 `init` never overwrites an existing `root.key` or `config.toml`. Set `SATCHEL_HOME` to use a folder other than `~/.satchel`.
 
-Now open `~/.satchel/config.toml`. Add the R2 replica at the end ([other storage](other-storage.md), such as Amazon S3, works the same way):
+Now open `~/.satchel/config.toml`. Add the R2 replica at the end (or [other storage](other-storage.md), such as Amazon S3 or Azure):
 
 ```toml
 [[replicas]]
@@ -116,7 +116,7 @@ Other settings you may want to change:
 | `disk_gb` | 100 | disk to rent on Vast |
 | `forward_ports` | `[8888, 6006]` | ports of a session you can reach (Jupyter, TensorBoard) |
 | `secret_files` | Claude Code's login | secrets, by full path, that never enter a snapshot. Up to 16 files of at most 1 MiB; list files, not folders. If you set this, repeat Claude Code's login (`/root/.claude/.credentials.json`) to keep it in the list. See [below](#secret-files) |
-| `limit_gb` (per replica) | 9 for `s3`, none for `local` | storage cap, see the [README](../README.md#how-your-data-is-kept). It is for one bucket, but R2's free 10 GB are for your whole Cloudflare account: with several buckets, keep the sum of their limits at 9 or below. `satchel ls` warns if it is more |
+| `limit_gb` (per replica) | 9 for `s3` and `azure-blob`, none for `local` | storage cap, see the [README](../README.md#how-your-data-is-kept). It is for one bucket, but R2's free 10 GB are for your whole Cloudflare account: with several buckets, keep the sum of their limits at 9 or below. `satchel ls` warns if it is more |
 
 ### A fixed image
 
@@ -213,7 +213,7 @@ satchel move demo --to vast --gpu RTX_4090 --max-price 1.0
 satchel move demo --to local
 ```
 
-A move to Vast needs a running session, an `s3` replica with at least 1 GB free under its cap, and a Vast key. `--max-price` is dollars per hour, 1.00 if you leave it out. satchel rents the cheapest verified datacenter machine that fits. It prints the hourly price and the traffic price per GB before it rents, but **it does not ask you to confirm**. Traffic is billed on top of the hourly price.
+A move to Vast needs a running session, an `s3` or `azure-blob` replica with at least 1 GB free under its cap, and a Vast key. `--max-price` is dollars per hour, 1.00 if you leave it out. satchel rents the cheapest verified datacenter machine that fits. It prints the hourly price and the traffic price per GB before it rents, but **it does not ask you to confirm**. Traffic is billed on top of the hourly price.
 
 | Flag | With | Meaning |
 |---|---|---|
@@ -226,7 +226,7 @@ A move to Vast needs a running session, an `s3` replica with at least 1 GB free 
 
 ### After a rental
 
-The owner of a rented machine could have copied your R2 key. Replace it once the session is home:
+The owner of a rented machine could have copied your R2 key. (With Azure there is [no key to replace](other-storage.md#azure-blob-storage).) Replace it once the session is home:
 
 1. In Cloudflare, make a new token as in [getting-access.md](getting-access.md#2-cloudflare-r2), step 5.
 2. Put its two values into `access_key` and `secret_key` in `~/.satchel/config.toml`.

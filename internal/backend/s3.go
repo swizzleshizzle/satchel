@@ -42,6 +42,9 @@ func NewS3(rc config.ReplicaConfig) (*S3, error) {
 		}
 	}
 	address, secure := rc.Address()
+	if strings.Contains(address, "://") {
+		return nil, fmt.Errorf("replica %q: endpoint is not a host, optionally after a single http:// or https://", rc.Name)
+	}
 	address = strings.ToLower(address) // the library knows Amazon only like that
 	region, amazon, err := s3Region(rc, address)
 	if err != nil {
@@ -107,6 +110,8 @@ func s3Region(rc config.ReplicaConfig, address string) (region string, amazon bo
 		switch {
 		case m[1] != "":
 			return "", true, errors.New("endpoint has a bucket's name in it: leave that out, as in s3.eu-west-1.amazonaws.com")
+		case m[2] == "" && strings.HasSuffix(u.Hostname(), ".cn"):
+			return "", true, errors.New("endpoint has to name the region, as in s3.cn-north-1.amazonaws.com.cn")
 		case m[2] != "" && region != "" && region != m[2]:
 			return "", true, errors.New("region is not the one that endpoint names")
 		}
@@ -191,14 +196,7 @@ func (s *S3) GetSized(ctx context.Context, name string, size int64) ([]byte, err
 	}
 	// All that is wanted of it has been read by then.
 	defer func() { _ = body.Close() }()
-	// A size of -1 means the server did not give one.
-	if declared >= 0 && declared != size {
-		return nil, s.fail("get", name, ErrOtherSize)
-	}
-	data, err := io.ReadAll(io.LimitReader(body, size+1))
-	if err == nil && int64(len(data)) != size {
-		err = ErrOtherSize
-	}
+	data, err := readSized(body, declared, size)
 	if err != nil {
 		return nil, s.fail("get", name, err)
 	}

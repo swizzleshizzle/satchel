@@ -12,7 +12,7 @@ This is a first version, made by one person and used on one setup. Expect rough 
 |---|---|
 | Tested for real | Two trips to a rented machine on Vast.ai and back, without losing a training step: a 1 GB model on December 25, 2026, with an earlier version, and a small session on December 26 with this one, including the check that a machine is the one satchel started ([details](docs/preflight.md#a-real-move-to-vast-and-back)) |
 | Tested against a stand-in for Vast | Hosts that fail to start, a move that is interrupted or killed, and a rental that Vast won't end |
-| Not tried | A host dying in the middle of a real move, VS Code, more than one GPU, storage at any provider other than Cloudflare R2 (Amazon S3 is built in, but tested only against a stand-in), and a home machine other than the one it was built on (WSL2 with a GTX 1070) |
+| Not tried | A host dying in the middle of a real move, VS Code, more than one GPU, storage at any provider other than Cloudflare R2 (Amazon S3 and Azure are built in, but tested only against stand-ins), and a home machine other than the one it was built on (WSL2 with a GTX 1070) |
 
 ## A two-minute tour
 
@@ -42,7 +42,7 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 
 - A **home machine**: Linux or WSL2 with Docker and an NVIDIA GPU
 - **Tailscale**, which connects your machines and sessions
-- For moving: a **Cloudflare R2** bucket, or [other S3 storage](docs/other-storage.md) such as Amazon S3 (tested only against a stand-in so far), and a **Vast.ai** account with prepaid credit
+- For moving: a **Cloudflare R2** bucket, or [other storage](docs/other-storage.md) such as Amazon S3 or Azure (tested only against stand-ins so far), and a **Vast.ai** account with prepaid credit
 - **Go** 1.27.5 or newer, to build it. There are no ready-made downloads yet
 
 ## Guides
@@ -89,7 +89,7 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 
 **Security**
 
-- A rented machine gets your R2 key and the session's keys, and **can keep copies after the rental**. The R2 key can read, write and delete anything in that bucket. With both, a past host can read later snapshots of that session and forge new ones. Replace the R2 key [after every rental](docs/setup.md#after-a-rental), and use a bucket that holds nothing but satchel's data. Only datacenter hosts are rented.
+- A rented machine gets your R2 or S3 key and the session's keys, and **can keep copies after the rental**. The R2 key can read, write and delete anything in that bucket. With both, a past host can read later snapshots of that session and forge new ones. Replace the R2 key [after every rental](docs/setup.md#after-a-rental), and use a bucket that holds nothing but satchel's data. With Azure it gets a token that expires [instead of the key](docs/other-storage.md#azure-blob-storage). Only datacenter hosts are rented.
 - The owner of a rented machine can read everything in the session there, including Claude Code's login.
 - Every session's container can reach the whole first copy of your data, `~/.satchel/replica`. A hostile rented host could therefore delete both copies after a move home, because its files and its job then run there. The protection is [a backup of that folder](docs/setup.md#back-up-the-first-copy) where containers can't reach it.
 - That container can also reach your home network. It is not a sandbox for hostile code.

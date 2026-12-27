@@ -128,7 +128,7 @@ func runList(ctx context.Context, out, errOut io.Writer, st *store.Store,
 const freeGB = 9
 
 // warnSharedAccount warns of several buckets at one endpoint, which are most
-// likely one account's, if together they may grow past the default cap: a cap is
+// likely one account's, or in one account of Azure's, if together they may grow past the default cap: a cap is
 // for one bucket, and what a service has free is for the account.
 func warnSharedAccount(w io.Writer, replicas []config.ReplicaConfig) {
 	type account struct {
@@ -143,6 +143,9 @@ func warnSharedAccount(w io.Writer, replicas []config.ReplicaConfig) {
 		}
 		at := strings.ToLower(strings.TrimSuffix(r.Endpoint, "/"))
 		at = strings.TrimPrefix(strings.TrimPrefix(at, "https://"), "http://")
+		if r.Account != "" {
+			at = r.Account // of Azure's; the endpoint may be left out
+		}
 		a, known := accounts[at]
 		if !known {
 			endpoints = append(endpoints, at)
@@ -161,7 +164,7 @@ func warnSharedAccount(w io.Writer, replicas []config.ReplicaConfig) {
 			if strings.HasSuffix(at, ".r2.cloudflarestorage.com") {
 				free = "The 10 GB that R2 has free are for the whole account"
 			}
-			fmt.Fprintf(w, "WARNING: the replicas %s share an endpoint, and their limits add up to %.1f GB. "+
+			fmt.Fprintf(w, "WARNING: the replicas %s are in one account, and their limits add up to %.1f GB. "+
 				"%s: lower limit_gb to stay within it\n",
 				strings.Join(a.names, " and "), a.limit, free)
 		}

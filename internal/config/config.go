@@ -40,22 +40,33 @@ type Config struct {
 // ReplicaConfig describes one place where session data is stored.
 type ReplicaConfig struct {
 	Name      string `toml:"name"`
-	Kind      string `toml:"kind"` // "s3" or "local"
+	Kind      string `toml:"kind"` // "s3", "azure-blob" or "local"
 	Endpoint  string `toml:"endpoint"`
 	Bucket    string `toml:"bucket"`
 	AccessKey string `toml:"access_key"`
 	SecretKey string `toml:"secret_key"`
 	Region    string `toml:"region"`
 	Path      string `toml:"path"`
-	// LimitGB caps the replica's size. For s3, 0 means 9, never "unlimited";
+	// Account, Container and AccountKey are for azure-blob.
+	Account    string `toml:"account,omitempty"`
+	Container  string `toml:"container,omitempty"`
+	AccountKey string `toml:"account_key,omitempty"`
+	// Token is what an agent gets in place of AccountKey. It is never in the file.
+	Token string `toml:"-"`
+	// LimitGB caps the replica's size. For s3 and azure-blob, 0 means 9, never "unlimited";
 	// for local, 0 means no limit.
 	LimitGB float64 `toml:"limit_gb"`
 }
 
 // Remote reports a replica that machines other than this one can reach.
-func (r ReplicaConfig) Remote() bool { return r.Kind == "s3" }
+func (r ReplicaConfig) Remote() bool { return r.Kind == "s3" || r.Kind == "azure-blob" }
 
-// Address returns the host, with the port if any, of an s3 replica's endpoint,
+// Secrets is all of r that must not be shown.
+func (r ReplicaConfig) Secrets() []string {
+	return []string{r.AccessKey, r.SecretKey, r.AccountKey, r.Token}
+}
+
+// Address returns the host, with the port if any, of a remote replica's endpoint,
 // and whether it is reached over https, which it is unless it says http://.
 func (r ReplicaConfig) Address() (address string, secure bool) {
 	address, secure = r.Endpoint, true
@@ -70,11 +81,11 @@ func (r ReplicaConfig) Address() (address string, secure bool) {
 	return strings.TrimSuffix(address, "/"), secure
 }
 
-// Unprotected reports an s3 replica that is reached over a network without
+// Unprotected reports a remote replica that is reached over a network without
 // encryption.
 func (r ReplicaConfig) Unprotected() bool {
 	address, secure := r.Address()
-	if r.Kind != "s3" || secure {
+	if !r.Remote() || secure {
 		return false
 	}
 	u, err := url.Parse("http://" + address)

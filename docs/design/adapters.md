@@ -1,13 +1,13 @@
 # Proposal: satchel without a fixed provider
 
-**Status: begun.** Storage, machines and the network are behind interfaces inside the program. Amazon S3 is built in, but not tried with Amazon itself. No other service is new, and no setting. The goal: satchel's core knows no company's product. Storage, rented machines, the network and the container program each sit behind an interface, and today's services become the first implementation of each. Amazon S3 should be as easy to set up as R2.
+**Status: begun.** Storage, machines and the network are behind interfaces inside the program. Amazon S3 and Azure Blob are built in, but not tried with Amazon or Azure themselves. The goal: satchel's core knows no company's product. Storage, rented machines, the network and the container program each sit behind an interface, and today's services become the first implementation of each. Amazon S3 should be as easy to set up as R2.
 
 "Checked" below means read in this repository or in the provider's documentation. What nobody has checked is marked **to test**.
 
 ## Summary
 
 - Use **adapters compiled into the one binary**, chosen in the config. No plug-ins loaded at run time.
-- Storage is nearly there. Amazon S3 is built but not tried with Amazon itself, and Azure Blob needs one new adapter.
+- Storage is nearly there. Amazon S3 and Azure Blob are built, but tried only against stand-ins.
 - Rented machines are behind an interface, but messages, settings and leases still name Vast.
 - The network is the hard part. Tailscale does three jobs at once. The realistic alternative is **SSH, dialled from home to the rented machine**, and it does less than Tailscale.
 - Containers already have an interface. A second implementation has little value now.
@@ -16,7 +16,7 @@
 
 | Part | Interface | The one implementation | What still ties it to one service |
 |---|---|---|---|
-| Storage | `backend.Backend` | a local folder, S3 | Nothing. Only R2 has been tried with a real account. Without a region satchel sends `auto`, which is R2's, except to Amazon, whose address names the region |
+| Storage | `backend.Backend` | a local folder, S3, Azure Blob | Nothing. Only R2 has been tried with a real account. Without a region satchel sends `auto`, which is R2's, except to Amazon, whose address names the region |
 | Machines | `compute.Provider` | `internal/provider/vast` | Leases and records name a machine `vast:<number>`. Messages name Vast and its console, and so do the config and `--to vast` |
 | Network | `agent.Node` and `agent.Network` for connections, `networkAdmin` in `internal/cli/services.go`, with `move.Mesh` as the part that a move needs, for keys and devices, `network.Peer` for who is calling | `internal/mesh`, with Tailscale | The key in `TS_AUTHKEY`, the config and the messages. The SSH server and the forwards are in `internal/mesh` too, though they need little of it |
 | Containers | `runtime.Runtime` | Docker | Settings and messages name Docker. Only the home machine uses it |
@@ -45,9 +45,9 @@ The names are suggestions. The promises are what matters, because the shared tes
 
 Promises:
 
-- An object is there completely or not at all. A `Get`, `Exists` or `List` that starts after a `Put` has succeeded sees it. Leases and "the latest snapshot" rely on that. Amazon documents it for S3. For Azure: **to test**, and to look up.
+- An object is there completely or not at all. A `Get`, `Exists` or `List` that starts after a `Put` has succeeded sees it. Leases and "the latest snapshot" rely on that. Amazon documents it for S3. Azure's documentation promises it too.
 - "Not found" is told apart from every other failure. A wrong address or a refused key must never read as "no such object".
-- `Usage` counts everything that is billed, including unfinished uploads.
+- `Usage` counts everything that is billed, including unfinished uploads. (On Azure it misses those over an object that exists, which no listing shows. Azure drops them after a week.)
 - Errors never hold a key.
 
 Optional abilities, which the core asks for and can do without:
@@ -158,7 +158,7 @@ name = "work"
 kind = "azure-blob"
 account = "..."
 container = "satchel"
-sas_token = "..."                 # for this one container, not the account's key
+account_key = "..."               # stays at home; sessions get tokens signed with it
 
 [compute.vast]
 api_key = "..."
@@ -209,7 +209,7 @@ Sizes are changed lines, tests included. They are rough guesses from the size of
 | Step | What | Size | Needs from the user |
 |---|---|---|---|
 | 1 | **Storage, neutral, with Amazon S3**. Done: the region, messages, the shared storage tests against a real S3 server on the test machine, a [setup guide](../other-storage.md). Left: the test with Amazon itself | done | an AWS account and a bucket key for the test |
-| 2 | **Azure Blob** | medium, about 1,000 | an Azure storage account |
+| 2 | **Azure Blob**. Done: the adapter, tokens for sessions, the shared tests against Azurite, a [setup guide](../other-storage.md#azure-blob-storage). Left: the test with Azure itself | done | an Azure storage account for the test |
 | 3 | **Compute, neutral**. Done: own types, IDs as text, start script moved. Left: the new config with the old one still read, leases that name the provider (`vast:` is also written out in `internal/session` and `internal/agent/secrets.go`), messages, the shared tests | medium, about 700 left | nothing |
 | 4 | **A second compute provider: RunPod** | medium, about 1,000 | an account and approval for a paid test |
 | 5 | **Network, neutral**. Done: outside tests, only `internal/cli/services.go` imports `internal/mesh`. Left: the SSH server and the forwards on any network | small, about 300 left | nothing |
@@ -220,9 +220,11 @@ Steps 1 and 2 don't depend on the others. Step 3 comes before 4 and 7, and step 
 
 **To test in step 1:** whether Amazon S3 works with the way satchel names buckets in addresses. Amazon's documentation says that this way is still supported.
 
-**To settle in step 2:** the link with which a rented machine downloads satchel. An S3 key can sign a link for that one file. An Azure token (`sas_token`) can't, so the link would hold the whole token, and Vast would see it. With the account's key at home, satchel could sign such a link, and a limited token for each rental as well, but that key opens the whole storage account.
+**Settled in step 2:** satchel has the account's key, and only at home. With it, home signs a link to download satchel, for that one file and 30 minutes, and a token for each session, for the one container and 24 hours. The token can read, create, write and list, but not delete. Every order that has a session use storage brings a new token, so the 24 hours only have to outlast the longest save or restore. A single token can only be ended by regenerating the key.
 
-**To test in step 2:** whether an Azure token with only the "create" right stops overwriting. Its table of rights suggests so. That would fit the limited keys proposal.
+satchel speaks to Azure without Microsoft's library, which would bring many others along for five kinds of request. All requests are made with such tokens, also home's own, so there is one way of signing.
+
+**To test with a real account:** the rights of the token, as the emulator may be less strict; what the listing shows of soft-deleted copies and versions, which count towards the cap; and whether an Azure token with only the "create" right stops overwriting. Its table of rights suggests so. That would fit the limited keys proposal.
 
 ## Decisions of the maintainer
 
@@ -232,3 +234,4 @@ Made on 2026-12-26:
 2. Azure is for storage only, so step 7 isn't planned.
 3. The basic features have to work without Tailscale: step 6.
 4. The 9 GB cap is the default for every paid storage service.
+5. At Azure, satchel signs in with the storage account's key. Signing in with a Microsoft account may follow.

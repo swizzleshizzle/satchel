@@ -19,7 +19,7 @@ const ReplicasChanged = "The local replicas in the config are not the ones this 
 
 // ContainerReplicas returns the replicas for the agent of a container that was
 // made with these mounts. The folders it has were fixed then, so only limits and
-// s3 replicas follow the config; a local replica keeps its place and name but
+// remote replicas follow the config; a local replica keeps its place and name but
 // stays in the folder the container has. changed says that the config's local
 // replicas are no longer the container's.
 func ContainerReplicas(all []config.ReplicaConfig, mounts []runtime.Mount) (sent []config.ReplicaConfig, changed bool) {

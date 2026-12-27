@@ -79,7 +79,7 @@ func (h home) exitedError(ctx context.Context, container string) error {
 func (h home) printable(text string) string {
 	secrets := []string{h.config.Tailscale.OAuthClientSecret, h.config.Vast.APIKey}
 	for _, r := range h.config.Replicas {
-		secrets = append(secrets, r.AccessKey, r.SecretKey)
+		secrets = append(secrets, r.Secrets()...)
 	}
 	for _, secret := range secrets {
 		if len(secret) >= 4 {

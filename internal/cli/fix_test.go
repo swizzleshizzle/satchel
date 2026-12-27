@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 
 	"satchel/internal/agent"
 	"satchel/internal/compute"
+	"satchel/internal/config"
 	"satchel/internal/move"
 	"satchel/internal/runtime"
 )
@@ -25,6 +27,19 @@ func TestSnapshotTellsTheAgentTodaysLimit(t *testing.T) {
 	assert.Equal(t, 20.0, r.settings[0].Replicas[1].LimitGB)
 	assert.Equal(t, "img:1", r.settings[0].BaseImage)
 	assert.Less(t, indexOf(r.events, "configure"), indexOf(r.events, "snapshot"))
+}
+
+func TestSnapshotLendsAnAzureTokenAndNotTheKey(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	r.state = runtime.State{Status: "running", Image: "img:1"}
+	key := base64.StdEncoding.EncodeToString([]byte("of the account"))
+	r.h.config.Replicas[1] = config.ReplicaConfig{Name: "work", Kind: "azure-blob", Account: "testaccount", Container: "satchel", AccountKey: key}
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	sent := r.settings[0].Replicas[1]
+	assert.Empty(t, sent.AccountKey)
+	assert.Contains(t, sent.Token, "sp=rcwl")
+	assert.NotContains(t, r.h.printable("the key "+key), key)
 }
 
 // The agent might not know of a file that has become a secret since.

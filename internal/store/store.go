@@ -94,7 +94,7 @@ const (
 )
 
 // LimitsFor gives the cap in bytes of each replica that has one: 95% of its
-// LimitGB. An s3 replica always has one: a value that cannot be a limit means
+// LimitGB. A remote replica always has one: a value that cannot be a limit means
 // the default, not none.
 func LimitsFor(rcs []config.ReplicaConfig) map[string]int64 {
 	limits := map[string]int64{}

@@ -1,8 +1,8 @@
 # Storage other than Cloudflare R2
 
-satchel stores sessions in any service that speaks S3. R2 is the one it was built with. **Amazon S3 hasn't been tried with a real account yet.** The same tests pass against another S3 server that checks keys, signatures and regions.
+satchel stores sessions in any service that speaks S3, and in Azure Blob Storage. R2 is the one it was built with. **Amazon S3 and Azure haven't been tried with a real account yet.** The same tests pass against another S3 server that checks keys, signatures and regions, and against Azurite, Microsoft's emulator of Azure.
 
-Every replica of kind `s3` has a cap of 9 GB until you set another `limit_gb`, whoever runs the service.
+Every replica of kind `s3` or `azure-blob` has a cap of 9 GB until you set another `limit_gb`, whoever runs the service.
 
 ## Amazon S3
 
@@ -44,6 +44,33 @@ Every replica of kind `s3` has a cap of 9 GB until you set another `limit_gb`, w
 4. Set a budget alert at Amazon.
 
 **What it costs:** Amazon bills for storage, for requests, and for data that leaves it. These download: every move to a rented machine (the session and the satchel program), every move home (the work done there), and every `satchel check` (the whole latest snapshot, each time). Look at [Amazon's prices](https://aws.amazon.com/s3/pricing/) for your region first. R2 doesn't charge for downloads.
+
+## Azure Blob Storage
+
+1. Create a storage account **just for satchel**: its key opens everything in the account. Take a standard account (general-purpose v2) without a hierarchical namespace, and don't allow anonymous access.
+2. On the account's data protection page, turn off **soft delete for blobs** and **versioning**. The Azure portal turns soft delete on for new accounts. Azure then keeps, and bills, a copy of all that is overwritten. satchel counts these copies towards its cap.
+3. Create a container in it, with private access.
+4. Under "Access keys", copy one of the two keys, and add the replica to `~/.satchel/config.toml`:
+
+   ```toml
+   [[replicas]]
+   name = 'cloud'
+   kind = 'azure-blob'
+   account = 'mysatchel'
+   container = 'satchel'
+   account_key = '...'
+   ```
+
+   For Azure in China or for the US government, add `endpoint`, such as `'https://mysatchel.blob.core.usgovcloudapi.net'`.
+5. Set a budget alert at Azure.
+
+**The key stays with the `satchel` command on your home machine.** A session, at home or on a rented machine, gets a token that home signs with the key. It can read, write and list in this one container. It can't delete, but it can overwrite, and lock an object or move it to the archive tier, which you would have to undo in the Azure portal. It is valid for 24 hours, and satchel sends a new one whenever it has a session save or restore.
+
+**After a rental** there is no key to replace, but the machine's last token stays valid until its 24 hours are over. If you don't trust the host, end it at once: put the account's second key into the config, then regenerate the first one at Azure. That also ends the token of a session on another rented machine, until satchel sends it a new one.
+
+If your organization doesn't allow access with account keys, satchel can't use its Azure storage yet. If it limits how long shared access signatures may be valid, that has to be 25 hours or more.
+
+**What it costs:** Azure bills for storage, for requests, and for data that leaves it. See above for what satchel downloads.
 
 ## Other services
 

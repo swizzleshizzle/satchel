@@ -48,7 +48,7 @@ func (m *Mover) hide(secret string) {
 
 var (
 	tailnetKey = regexp.MustCompile(`tskey-[A-Za-z0-9_-]+`)
-	signedURL  = regexp.MustCompile(`https?://[^\s"']*X-Amz-[^\s"']*`)
+	signedURL  = regexp.MustCompile(`https?://[^\s"']*(?:X-Amz-|sig=)[^\s"']*`)
 )
 
 // scrub makes text fit to show and to keep: without keys or signed links, and
@@ -60,7 +60,7 @@ func (m *Mover) scrub(text string) string {
 	m.mu.Unlock()
 	text = proof.Redact(text)
 	for _, r := range m.Cfg.Replicas {
-		secrets = append(secrets, r.AccessKey, r.SecretKey)
+		secrets = append(secrets, r.Secrets()...)
 	}
 	for _, secret := range secrets {
 		// Replacing something very short would only garble the message.

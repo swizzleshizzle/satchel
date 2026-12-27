@@ -191,7 +191,7 @@ func (c *Client) statusError(status int, data []byte, secrets ...string) error {
 	answer := parseRefusal(data)
 	msg := cmp.Or(answer.Msg, answer.Error)
 	// A shortened or re-encoded secret would not match as a whole.
-	if lower := strings.ToLower(msg); strings.Contains(lower, "x-amz-") || strings.Contains(lower, "tskey-") ||
+	if lower := strings.ToLower(msg); strings.Contains(lower, "x-amz-") || strings.Contains(lower, "sig=") || strings.Contains(lower, "tskey-") ||
 		proof.Redact(lower) != lower {
 		msg = ""
 	}

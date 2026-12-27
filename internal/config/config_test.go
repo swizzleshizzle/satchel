@@ -319,7 +319,11 @@ func TestAddress(t *testing.T) {
 		require.Equal(t, want.address, address, endpoint)
 		require.Equal(t, want.secure, secure, endpoint)
 		require.Equal(t, want.unguarded, r.Unprotected(), endpoint)
+		r.Kind = "azure-blob"
+		require.Equal(t, want.unguarded, r.Unprotected(), endpoint)
+		require.True(t, r.Remote())
 		r.Kind = "local"
+		require.False(t, r.Remote())
 		require.False(t, r.Unprotected(), "a folder has no endpoint")
 	}
 }

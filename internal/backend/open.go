@@ -30,6 +30,18 @@ func Open(rcs []config.ReplicaConfig) ([]Backend, error) {
 
 func open(rc config.ReplicaConfig) (Backend, error) {
 	switch rc.Kind {
+	case AzureKind, "s3", "local":
+		if err := foreign(rc); err != nil {
+			return nil, err
+		}
+	}
+	switch rc.Kind {
+	case AzureKind:
+		a, err := NewAzure(rc)
+		if err != nil {
+			return nil, err // as below
+		}
+		return a, nil
 	case "s3":
 		s, err := NewS3(rc)
 		if err != nil {
@@ -43,6 +55,27 @@ func open(rc config.ReplicaConfig) (Backend, error) {
 		}
 		return NewLocal(rc.Name, rc.Path), nil
 	default:
-		return nil, fmt.Errorf("replica %q: unknown kind %q: want \"s3\" or \"local\"", rc.Name, rc.Kind)
+		return nil, fmt.Errorf("replica %q: unknown kind %q: want \"s3\", \"azure-blob\" or \"local\"", rc.Name, rc.Kind)
 	}
+}
+
+// foreign refuses settings that another kind of replica has, which would
+// otherwise be ignored.
+func foreign(rc config.ReplicaConfig) error {
+	s3 := []struct{ key, value string }{
+		{"bucket", rc.Bucket}, {"access_key", rc.AccessKey}, {"secret_key", rc.SecretKey}, {"region", rc.Region},
+	}
+	azure := []struct{ key, value string }{
+		{"account", rc.Account}, {"container", rc.Container}, {"account_key", rc.AccountKey},
+	}
+	others := azure
+	if rc.Kind == AzureKind {
+		others = s3
+	}
+	for _, o := range others {
+		if o.value != "" {
+			return fmt.Errorf("replica %q: a replica of kind %q has no %s", rc.Name, rc.Kind, o.key)
+		}
+	}
+	return nil
 }

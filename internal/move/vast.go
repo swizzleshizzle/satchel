@@ -104,7 +104,7 @@ func (v *toVast) prepare(ctx context.Context, q compute.Need) error {
 		return err
 	}
 	if len(HostReplicas(v.replicas)) == 0 {
-		return errors.New("a rented machine cannot reach a local replica: add an s3 replica to the config")
+		return errors.New("a rented machine cannot reach a local replica: add an s3 or azure-blob replica to the config")
 	}
 	m.say("Asking the session about its GPU...")
 	home, err := m.locate(ctx, v.name, "local")

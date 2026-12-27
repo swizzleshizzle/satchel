@@ -162,7 +162,7 @@ func (h home) moveLog(name string, now time.Time) (*os.File, error) {
 	return f, nil
 }
 
-// program gives a rented machine the satchel binary, from an s3 replica.
+// program gives a rented machine the satchel binary, from a replica that it can reach.
 func (h home) program() func(ctx context.Context) (move.Program, error) {
 	return func(ctx context.Context) (move.Program, error) {
 		for _, b := range h.backends {
@@ -170,7 +170,7 @@ func (h home) program() func(ctx context.Context) (move.Program, error) {
 				return move.BinLink(h.store, r, h.bin)(ctx)
 			}
 		}
-		return move.Program{}, errors.New("no replica can hand out a link to the satchel binary: add an s3 replica")
+		return move.Program{}, errors.New("no replica can hand out a link to the satchel binary: add an s3 or azure-blob replica")
 	}
 }
 

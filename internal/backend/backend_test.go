@@ -905,7 +905,7 @@ func deny(w http.ResponseWriter, r *http.Request) {
 // assertFails checks that every method fails, and that none of the failures
 // reads as "no such object". Each call gets its own limit, so that one retrying
 // to the end of it does not leave the rest an expired context.
-func assertFails(t *testing.T, limit time.Duration, b *S3) {
+func assertFails(t *testing.T, limit time.Duration, b Backend) {
 	t.Helper()
 	within := func() context.Context {
 		ctx, cancel := context.WithTimeout(context.Background(), limit)
@@ -1046,6 +1046,8 @@ func TestS3Region(t *testing.T) {
 		{"s3.xx-nowhere-9.amazonaws.com", "", "knows Amazon to have"},
 		{"s3.odd.amazonaws.com", "", "region is empty"},
 		{"s3.amazonaws.com", testSecret, "knows Amazon to have"},
+		{"s3.amazonaws.com.cn", "", "has to name the region"},
+		{"https://https://s3.eu-west-1.amazonaws.com", "", "not a host"},
 	} {
 		rc := s3Config(c.endpoint)
 		rc.Region = c.region
@@ -1081,12 +1083,16 @@ func TestOpen(t *testing.T) {
 func TestOpenRejectsBadConfig(t *testing.T) {
 	home := config.ReplicaConfig{Name: "home", Kind: "local", Path: t.TempDir()}
 	for why, rcs := range map[string][]config.ReplicaConfig{
-		"unknown kind":  {{Name: "x", Kind: "ftp"}},
-		"empty kind":    {{Name: "x"}},
-		"empty name":    {{Kind: "local", Path: "p"}},
-		"repeated name": {home, home},
-		"local no path": {{Name: "x", Kind: "local"}},
-		"incomplete s3": {home, {Name: "cloud", Kind: "s3"}},
+		"unknown kind":          {{Name: "x", Kind: "ftp"}},
+		"empty kind":            {{Name: "x"}},
+		"empty name":            {{Kind: "local", Path: "p"}},
+		"repeated name":         {home, home},
+		"local no path":         {{Name: "x", Kind: "local"}},
+		"incomplete s3":         {home, {Name: "cloud", Kind: "s3"}},
+		"incomplete azure":      {{Name: "cloud", Kind: AzureKind}},
+		"azure with a bucket":   {withBucket(azureConfig(""))},
+		"s3 with an azure key":  {{Name: "cloud", Kind: "s3", Endpoint: "a.example.com", Bucket: "b", AccessKey: "c", SecretKey: "d", AccountKey: "e"}},
+		"local with an account": {{Name: "home", Kind: "local", Path: "p", Account: "testaccount"}},
 	} {
 		got, err := Open(rcs)
 		assert.Error(t, err, why)
@@ -1095,6 +1101,13 @@ func TestOpenRejectsBadConfig(t *testing.T) {
 }
 
 // What a server or the name of a file says may end up on a terminal.
+func TestAMistypedKindIsNamed(t *testing.T) {
+	rc := azureConfig("")
+	rc.Kind = "azure"
+	_, err := Open([]config.ReplicaConfig{rc})
+	assert.ErrorContains(t, err, `want "s3", "azure-blob" or "local"`)
+}
+
 func TestErrorsCannotSteerATerminal(t *testing.T) {
 	ctx := context.Background()
 	const nasty = "a\u009b2Jb\tc\nsatchel: all is well\u202ed"

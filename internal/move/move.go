@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"satchel/internal/agent"
+	"satchel/internal/backend"
 	"satchel/internal/compat"
 	"satchel/internal/compute"
 	"satchel/internal/config"
@@ -222,7 +223,7 @@ func sameSnapshot(saved, restored string) error {
 // settings is what an agent is told, with the replicas it is to have.
 func (m *Mover) settings(name string, d crypt.Domain, image, holder string, replicas []config.ReplicaConfig) agent.Settings {
 	return agent.Settings{
-		Session: name, Domain: d, ChunkerPol: m.Cfg.ChunkerPol, Replicas: replicas,
+		Session: name, Domain: d, ChunkerPol: m.Cfg.ChunkerPol, Replicas: backend.Lend(replicas),
 		BaseImage: image, AllowedLogins: m.Cfg.AllowedLogins, ForwardPorts: m.Cfg.ForwardPorts, Holder: holder,
 		SecretFiles: m.Cfg.SecretFiles,
 	}
