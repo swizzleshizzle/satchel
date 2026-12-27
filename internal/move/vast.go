@@ -14,6 +14,7 @@ import (
 	"satchel/internal/crypt"
 	"satchel/internal/proof"
 	"satchel/internal/session"
+	"satchel/internal/snapshot"
 	"satchel/internal/starts"
 )
 
@@ -47,9 +48,9 @@ type toVast struct {
 	// leaseTried is that the lease write failed, maybe part way.
 	leaseTried bool
 	query      compute.Need
-	saved      string // the snapshot the host has to restore
-	size       int64  // of its files, or -1 if that is not known
-	instance   string // "" if none is known to exist
+	saved      snapshot.Ref // the snapshot the host has to restore
+	size       int64        // of its files, or -1 if that is not known
+	instance   string       // "" if none is known to exist
 	host       AgentAPI
 }
 
@@ -172,7 +173,7 @@ func (v *toVast) upToLease(ctx context.Context) error {
 	}
 	v.step = "save the session"
 	saving := m.now()
-	if v.saved, err = m.save(ctx, home); err != nil {
+	if v.saved, err = m.save(ctx, home, v.name, v.image); err != nil {
 		return err
 	}
 	// Offers come and go, and their prices with them.
@@ -185,7 +186,7 @@ func (v *toVast) upToLease(ctx context.Context) error {
 	v.step = "check that the session fits on the disk to rent"
 	v.size = -1
 	// Whatever is wrong with the snapshot, the restore will tell.
-	if saved, err := m.Data.Latest(ctx, v.name); err == nil {
+	if saved, err := m.Data.Confirmed(ctx, v.name); err == nil {
 		v.size = saved.Size
 	}
 	// Only what is sure to fail: how much the image takes beside it is not known,
@@ -241,7 +242,7 @@ func (v *toVast) setUpHost(ctx context.Context, secrets secretFiles) error {
 	}
 	v.step = "restore on the rented machine"
 	m.say("Restoring on the rented machine...")
-	if err := v.host.Restore(ctx); err != nil {
+	if err := v.host.Restore(ctx, v.saved); err != nil {
 		return err
 	}
 	st, err := v.host.WaitState(ctx, "ready", restoreWait)

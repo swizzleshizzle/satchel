@@ -6,6 +6,8 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -898,18 +900,61 @@ func (s *Store) PutSealed(ctx context.Context, d crypt.Domain, name string, v an
 // which are never rewritten, are repaired: repairing a lease could put an old
 // one over a newer one, even one written by another process.
 func (s *Store) GetSealed(ctx context.Context, d crypt.Domain, name string, v any) error {
+	_, err := s.GetSealedAs(ctx, d, name, "", v)
+	return err
+}
+
+// Digest is what tells one value stored by PutSealed from any other: the SHA-256
+// of its JSON, in hex.
+func Digest(value []byte) string {
+	sum := sha256.Sum256(value)
+	return hex.EncodeToString(sum[:])
+}
+
+// GetSealedAs is GetSealed for the value with this Digest, or for any if it is "",
+// and returns the digest. A copy with another value counts as damaged, however
+// well it is sealed: a past host still has the session's keys.
+func (s *Store) GetSealedAs(ctx context.Context, d crypt.Domain, name, digest string, v any) (string, error) {
 	var value json.RawMessage
 	err := s.readValid(ctx, name, strings.HasPrefix(name, "snapshots/"), func(sealed []byte) (ok bool) {
-		value, ok = openSealed(d, name, sealed)
+		value, ok = openSealedAs(d, name, digest, sealed)
 		return ok
 	})
 	if err != nil {
-		return fmt.Errorf("read %q: %w", name, err)
+		return "", fmt.Errorf("read %q: %w", name, err)
 	}
 	if err := json.Unmarshal(value, v); err != nil {
-		return fmt.Errorf("decode %q: %w", name, err)
+		return "", fmt.Errorf("decode %q: %w", name, err)
 	}
-	return nil
+	return Digest(value), nil
+}
+
+// EachSealed returns what every replica has under name, for a value of which the
+// replicas may hold different ones, and how many replicas lack it. Beside the
+// values that could be read, the error matches ErrCorrupt if a copy is damaged,
+// and says why if a replica did not answer.
+func (s *Store) EachSealed(ctx context.Context, d crypt.Domain, name string) (values []json.RawMessage, missing int, err error) {
+	var failed error
+	for _, r := range s.replicas {
+		sealed, err := readCopy(ctx, r, name)
+		if errors.Is(err, backend.ErrNotFound) {
+			missing++
+			continue
+		}
+		if err == nil {
+			value, ok := openSealed(d, name, sealed)
+			if ok {
+				values = append(values, value)
+				continue
+			}
+			err = fmt.Errorf("the copy on %q: %w", r.Name(), ErrCorrupt)
+		}
+		failed = errors.Join(failed, err)
+	}
+	if failed != nil {
+		return values, missing, fmt.Errorf("read %q: %w", name, failed)
+	}
+	return values, missing, nil
 }
 
 // SealedCopies is what CheckSealed found of one object.
@@ -924,8 +969,8 @@ type SealedCopies struct {
 
 // CheckSealed is CheckDetail for one object stored by PutSealed. Only a name
 // under snapshots/ is accepted: those are never rewritten, while copying an old
-// lease or record could put it over a newer one.
-func (s *Store) CheckSealed(ctx context.Context, d crypt.Domain, name string) (SealedCopies, error) {
+// lease or record could put it over a newer one. digest is as for GetSealedAs.
+func (s *Store) CheckSealed(ctx context.Context, d crypt.Domain, name, digest string) (SealedCopies, error) {
 	if !strings.HasPrefix(name, "snapshots/") {
 		return SealedCopies{}, fmt.Errorf("check %q: only objects under snapshots/ can be repaired", name)
 	}
@@ -941,7 +986,7 @@ func (s *Store) CheckSealed(ctx context.Context, d crypt.Domain, name string) (S
 		if err != nil {
 			return SealedCopies{}, fmt.Errorf("check %q: %w", name, err)
 		}
-		if _, ok := openSealed(d, name, sealed); ok {
+		if _, ok := openSealedAs(d, name, digest, sealed); ok {
 			good = sealed
 			found.Valid++
 		} else {
@@ -970,6 +1015,15 @@ func (s *Store) CheckSealed(ctx context.Context, d crypt.Domain, name string) (S
 func openSealed(d crypt.Domain, name string, sealed []byte) (json.RawMessage, bool) {
 	value, err := d.Open(crypt.ObjectPlace(name), sealed)
 	if err != nil || !json.Valid(value) {
+		return nil, false
+	}
+	return value, true
+}
+
+// openSealedAs is openSealed for the value with this digest, or for any if it is "".
+func openSealedAs(d crypt.Domain, name, digest string, sealed []byte) (json.RawMessage, bool) {
+	value, ok := openSealed(d, name, sealed)
+	if !ok || digest != "" && Digest(value) != digest {
 		return nil, false
 	}
 	return value, true

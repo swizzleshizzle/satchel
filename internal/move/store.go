@@ -30,6 +30,10 @@ const (
 type Stored struct {
 	Store  *store.Store
 	Domain func(name string) (crypt.Domain, error) // checks the name
+	// Book says which snapshots count. Only a Data needs it.
+	Book session.Book
+	// Warn is told what the user should know of them.
+	Warn func(line string)
 }
 
 // Keys implements Data.
@@ -59,13 +63,20 @@ func (s Stored) Set(ctx context.Context, l session.Lease, expectHolder string) e
 	return session.SetLease(ctx, s.Store, d, l, expectHolder)
 }
 
-// Latest implements Data.
-func (s Stored) Latest(ctx context.Context, name string) (Saved, error) {
+// Confirmed implements Data.
+func (s Stored) Confirmed(ctx context.Context, name string) (Saved, error) {
 	d, err := s.Domain(name)
 	if err != nil {
 		return Saved{}, err
 	}
-	m, idx, err := snapshot.Latest(ctx, s.Store, d, name)
+	look, err := s.Book.Settle(ctx, name, d)
+	if err != nil {
+		return Saved{}, err
+	}
+	for _, line := range look.Warnings(name) {
+		s.Warn(line)
+	}
+	m, idx, err := snapshot.Read(ctx, s.Store, d, name, look.Snapshot)
 	if err != nil {
 		return Saved{}, err
 	}
@@ -74,6 +85,37 @@ func (s Stored) Latest(ctx context.Context, name string) (Saved, error) {
 		saved.Size += e.Size
 	}
 	return saved, nil
+}
+
+// Confirm implements Data.
+func (s Stored) Confirm(ctx context.Context, name string, ref snapshot.Ref, image string) error {
+	d, err := s.Domain(name)
+	if err != nil {
+		return err
+	}
+	if err := ConfirmSaved(ctx, s.Book, d, name, ref, image); err != nil {
+		return fmt.Errorf("snapshot %s was saved, but not confirmed: %w", ref.ID, err)
+	}
+	return nil
+}
+
+// ConfirmSaved makes the snapshot that an agent says it has just saved count, if
+// it is stored as the agent says and was made from image, or from any if that is
+// "". What is stored alone proves nothing: a past host can swap the manifest
+// before home reads it.
+func ConfirmSaved(ctx context.Context, b session.Book, d crypt.Domain, name string, ref snapshot.Ref, image string) error {
+	if !ref.Pinned() {
+		return errors.New("the session's agent did not say what is in it, as it is of an older version of satchel. " +
+			"If the session is on this machine, restart its container; if not, bring it home with that version")
+	}
+	m, _, err := snapshot.ReadManifest(ctx, b.Store, d, name, ref)
+	if err != nil {
+		return err
+	}
+	if image != "" && m.BaseImage != image {
+		return fmt.Errorf("it names another image than the session was made from: %q", m.BaseImage)
+	}
+	return b.Confirm(ctx, name, ref)
 }
 
 // Replica is one that can hand out links.

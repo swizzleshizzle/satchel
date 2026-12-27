@@ -20,28 +20,34 @@ import (
 	"satchel/internal/session"
 	"satchel/internal/snapshot"
 	"satchel/internal/starts"
+	"satchel/internal/store"
 )
 
 func newUpCmd() *cobra.Command {
 	var takeOver bool
-	var image string
+	var image, accept string
 	cmd := &cobra.Command{
 		Use:   "up <name>",
-		Short: "Start a session here again, from its stopped container or its latest snapshot",
+		Short: "Start a session here again, from its stopped container or its last confirmed snapshot",
 		Args:  cobra.ExactArgs(1),
 		RunE: onHome("up", func(cmd *cobra.Command, h home, args []string) error {
-			return runUp(cmd.Context(), h, args[0], takeOver, image)
+			return runUp(cmd.Context(), h, args[0], takeOver, image, accept)
 		}),
 	}
 	cmd.Flags().BoolVar(&takeOver, "take-over", false,
 		"take a session that has no lease, or whose rented machine is gone; only if no other machine runs it")
 	cmd.Flags().StringVar(&image, "image", "",
 		"the image the session was made from, if it is not the configured base_image")
+	cmd.Flags().StringVar(&accept, "accept", "",
+		"the ID of the snapshot to start, when satchel asks about one that it did not confirm")
 	return cmd
 }
 
 // runUp never replaces or removes a container that it did not make.
-func runUp(ctx context.Context, h home, name string, takeOver bool, image string) error {
+func runUp(ctx context.Context, h home, name string, takeOver bool, image, accept string) error {
+	if accept != "" && !snapshot.ValidID(accept) {
+		return fmt.Errorf("--accept: %q is not the ID of a snapshot", accept)
+	}
 	if image != "" {
 		if err := runtime.CheckImage(image); err != nil {
 			return err
@@ -131,12 +137,17 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 	if err != nil {
 		return err
 	}
+	if accept != "" && state.Status != "" {
+		return fmt.Errorf("the container %s is here (%s) and holds the session, so no snapshot is needed: run this again "+
+			"without --accept. To start the snapshot instead, set the container aside with `%s stop %s` and `%s rename %s %s-old`",
+			containerName(name), state.Status, h.docker(), containerName(name), h.docker(), containerName(name), containerName(name))
+	}
 	if state.Status == "running" && (takeOver || noted) || lost != "" && state.Status != "" && !noted {
 		return h.takeBack(ctx, name, d, state, noted, leased && lost == "", takeLease)
 	}
 	switch state.Status {
 	case "":
-		return h.upFresh(ctx, name, image, d, takeLease)
+		return h.upFresh(ctx, name, image, accept, d, takeLease)
 	case "exited", "created":
 		return h.upStopped(ctx, name, d, state, takeLease)
 	case "running":
@@ -148,9 +159,71 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image string
 	}
 }
 
-// upFresh restores the latest snapshot into a new container.
-func (h home) upFresh(ctx context.Context, name, image string, d crypt.Domain, takeLease func() error) error {
-	m, err := snapshot.LatestManifest(ctx, h.store, d, name)
+// choose returns the snapshot to start: the confirmed one, or the one the user
+// accepts. If somebody has added newer ones, only the user can say which it is.
+func (h home) choose(ctx context.Context, name, accept string, d crypt.Domain) (snapshot.Manifest, snapshot.Ref, error) {
+	var none snapshot.Manifest
+	other := func(look session.Look, err error) error {
+		ids := slices.DeleteFunc(slices.Clone(look.All), func(id string) bool { return id == look.Snapshot.ID })
+		if len(ids) == 0 {
+			return err
+		}
+		return fmt.Errorf("%w\nsatchel does not go back to another one by itself. There are others (%s): "+
+			"`satchel up %s --accept <id>` starts one, without the work done after it", err, session.Newest(ids), name)
+	}
+	if accept != "" {
+		all, err := snapshot.IDs(ctx, h.store, name)
+		if err != nil {
+			return none, snapshot.Ref{}, err
+		}
+		if !slices.Contains(all, accept) {
+			return none, snapshot.Ref{}, fmt.Errorf("session %q has no snapshot %s", name, accept)
+		}
+		ref := snapshot.Ref{ID: accept}
+		// What is known of the confirmed one still holds.
+		if look, err := h.book.Look(ctx, name); err == nil && look.Snapshot.ID == accept {
+			ref = look.Snapshot
+		}
+		return snapshot.ReadManifest(ctx, h.store, d, name, ref)
+	}
+	look, err := h.book.Settle(ctx, name, d)
+	if err != nil {
+		if errors.Is(err, store.ErrCorrupt) {
+			ids, _ := snapshot.IDs(ctx, h.store, name) // without them it is still what to do
+			err = fmt.Errorf("%w\nIf you know which snapshot to start, `satchel up %s --accept <id>` does it. There are: %s",
+				err, name, session.Newest(ids))
+		}
+		return none, snapshot.Ref{}, err
+	}
+	counts := look.Snapshot.ID
+	if look.Missing() {
+		return none, snapshot.Ref{}, other(look, fmt.Errorf("the confirmed snapshot %s of %q is not in the storage any more", counts, name))
+	}
+	if len(look.Newer) > 0 {
+		newest := look.Newer[len(look.Newer)-1]
+		return none, snapshot.Ref{}, fmt.Errorf("nothing was started: %s of %q, newer than the last confirmed one, %s.\n"+
+			"Either a save was cut off before satchel could confirm it, or someone with access to the storage added it, such as "+
+			"the owner of a machine you rented earlier.\n"+
+			"If a `satchel snapshot` or a move was cut off then (%s), start what it saved: `satchel up %s --accept %s`\n"+
+			"Otherwise start the confirmed one (%s): `satchel up %s --accept %s`",
+			session.Unconfirmed(look.Newer), name, counts, taken(newest), name, newest, taken(counts), name, counts)
+	}
+	for _, line := range look.Warnings(name) {
+		fmt.Fprintln(h.errOut, line)
+	}
+	m, ref, err := snapshot.ReadManifest(ctx, h.store, d, name, look.Snapshot)
+	if errors.Is(err, store.ErrCorrupt) {
+		err = other(look, err)
+	}
+	return m, ref, err
+}
+
+// taken is when a snapshot was made, for a message.
+func taken(id string) string { return snapshot.Time(id).Local().Format("2 Jan 2006 15:04 MST") }
+
+// upFresh restores the snapshot that counts into a new container.
+func (h home) upFresh(ctx context.Context, name, image, accept string, d crypt.Domain, takeLease func() error) error {
+	m, ref, err := h.choose(ctx, name, accept, d)
 	if errors.Is(err, snapshot.ErrNoSnapshot) {
 		return fmt.Errorf("%w, and there is no container here: start it with `satchel new %s`", err, name)
 	}
@@ -176,6 +249,16 @@ func (h home) upFresh(ctx context.Context, name, image string, d crypt.Domain, t
 		return err
 	}
 	defer done()
+	if accept != "" {
+		passed, err := h.book.Accept(ctx, name, ref)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(h.out, "Snapshot %s is confirmed now.\n", ref.ID)
+		if len(passed) > 0 {
+			fmt.Fprintf(h.out, "Newer ones are passed over from now on: %s\n", session.Newest(passed))
+		}
+	}
 	if err := takeLease(); err != nil {
 		return err
 	}
@@ -189,7 +272,7 @@ func (h home) upFresh(ctx context.Context, name, image string, d crypt.Domain, t
 			return err
 		}
 		fmt.Fprintf(h.out, "Restoring snapshot %s...\n", m.ID)
-		if err := a.Restore(ctx); err != nil {
+		if err := a.Restore(ctx, ref); err != nil {
 			return err
 		}
 		st, err := h.waitAgent(ctx, containerName(name), a, "ready", restoreWait)

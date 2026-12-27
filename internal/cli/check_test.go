@@ -27,7 +27,7 @@ const configPath = "/somewhere/config.toml"
 func check(t *testing.T, f fixture, name string) (stdout, stderr string, err error) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	err = cli.RunCheck(ctx, &out, &errOut, f.st, domain(t, name), name, configPath)
+	err = cli.RunCheck(ctx, &out, &errOut, f.book(), domain(t, name), name, configPath)
 	return out.String(), errOut.String(), err
 }
 
@@ -393,10 +393,11 @@ func TestDebugIndex(t *testing.T) {
 		idx.Entries[i].Mode = 0o644
 	}
 	m := snapshot.Manifest{ID: snapshot.NewID(time.Now(), ""), Session: "demo"}
-	require.NoError(t, snapshot.Save(ctx, f.st, d, m, idx))
+	_, err := snapshot.Save(ctx, f.st, d, m, idx)
+	require.NoError(t, err)
 
 	var out bytes.Buffer
-	require.NoError(t, cli.RunDebugIndex(ctx, &out, f.st, d, "demo"))
+	require.NoError(t, cli.RunDebugIndex(ctx, &out, &out, f.book(), d, "demo"))
 	assert.Equal(t, "/a b/café\n\"/bad\\xff\"\n/gone\n\"/line\\nbreak\"\n", out.String())
 }
 

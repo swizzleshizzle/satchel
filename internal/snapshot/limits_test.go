@@ -79,7 +79,7 @@ func TestTheLargestFileCanBeReadAgain(t *testing.T) {
 
 	e.Chunks = append(e.Chunks, e.Chunks[0])
 	e.Size++
-	err = Save(ctx, st, domain, Manifest{ID: NewID(time.Now(), ""), Session: "demo"}, Index{Entries: []Entry{e}})
+	_, err = Save(ctx, st, domain, Manifest{ID: NewID(time.Now(), ""), Session: "demo"}, Index{Entries: []Entry{e}})
 	assert.ErrorIs(t, err, ErrIndexTooLarge)
 }
 
@@ -106,7 +106,7 @@ func TestIndexLimitsHoldForSavingAndReading(t *testing.T) {
 		old := save(t, st, "", idx)
 		limitIndex(t, c.bytes, c.entries)
 		_, got, err := Latest(ctx, st, domain, "demo")
-		saveErr := Save(ctx, st, domain, Manifest{ID: NewID(time.Now(), old.ID), Session: "demo", Parent: old.ID}, idx)
+		_, saveErr := Save(ctx, st, domain, Manifest{ID: NewID(time.Now(), old.ID), Session: "demo", Parent: old.ID}, idx)
 		if c.fits {
 			require.NoError(t, err, name)
 			assert.Equal(t, idx, got, name)

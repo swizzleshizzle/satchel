@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"satchel/internal/move"
 )
 
 // snapshotWait is long: the first save of a large session uploads all of it.
@@ -57,6 +59,14 @@ func runSnapshot(ctx context.Context, h home, name string) error {
 	printStorage(io.Discard, h.errOut, usages)
 	if err != nil {
 		return err
+	}
+	// Until it is confirmed, `up` would ask about it.
+	d, err := h.domain(name)
+	if err == nil {
+		err = move.ConfirmSaved(ctx, h.book, d, name, st.Saved(), "")
+	}
+	if err != nil {
+		return fmt.Errorf("snapshot %s was saved, but satchel could not note that it counts: %w", st.Snapshot, err)
 	}
 	fmt.Fprintln(h.out, st.Snapshot)
 	if warning := st.NotSavedWarning(); warning != "" {

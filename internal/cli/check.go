@@ -25,7 +25,7 @@ const maxNamed = 10
 func newCheckCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "check <name>",
-		Short: "Verify every copy of a session's latest snapshot and repair what can be",
+		Short: "Verify every copy of a session's last confirmed snapshot and repair what can be",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := loadEnv(cmd.ErrOrStderr())
@@ -34,7 +34,7 @@ func newCheckCmd() *cobra.Command {
 				d, err = e.domain(args[0])
 			}
 			if err == nil {
-				err = runCheck(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), e.store, d, args[0], e.configPath)
+				err = runCheck(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), e.book, d, args[0], e.configPath)
 			}
 			if err != nil {
 				return fmt.Errorf("check: %w", err)
@@ -44,25 +44,34 @@ func newCheckCmd() *cobra.Command {
 	}
 }
 
-// runCheck verifies the latest snapshot of a session, saves what it found and
+// runCheck verifies the snapshot of a session that counts, saves what it found and
 // prints it. It fails if data is lost or the result could not be saved.
-func runCheck(ctx context.Context, out, errOut io.Writer, st *store.Store, d crypt.Domain, name, configPath string) error {
+func runCheck(ctx context.Context, out, errOut io.Writer, b session.Book, d crypt.Domain, name, configPath string) error {
+	st := b.Store
 	if err := session.ValidName(name); err != nil {
 		return err
 	}
 	// Last, below the result, and from before the first read, which repairs too.
 	before := st.Repaired()
 	defer func() { printRepaired(out, st.Repaired()-before) }()
-	m, idx, err := snapshot.Latest(ctx, st, d, name)
+	look, err := b.Look(ctx, name)
+	if err != nil {
+		return err
+	}
+	for _, line := range look.Warnings(name) {
+		fmt.Fprintln(errOut, line)
+	}
+	id := look.Snapshot.ID
+	if look.Missing() {
+		return errors.Join(fmt.Errorf("the confirmed snapshot %s of %q is not in the storage any more", id, name),
+			saveRecord(ctx, out, st, d, name, session.HealthRecord{Snapshot: id, Unreadable: true}))
+	}
+	m, idx, err := snapshot.Read(ctx, st, d, name, look.Snapshot)
 	indexErr := err
 	if errors.Is(err, store.ErrCorrupt) {
 		// The index itself may be what is damaged: its chunks are still checked,
 		// so that the damage is counted and recorded.
-		id, _, listErr := snapshot.LatestTime(ctx, st, name)
-		if listErr != nil {
-			return listErr
-		}
-		m, err = snapshot.LatestManifest(ctx, st, d, name)
+		m, _, err = snapshot.ReadManifest(ctx, st, d, name, look.Snapshot)
 		// Every replica answered and none has a manifest that can be read. One
 		// that did not answer gives another error, which is not damage.
 		if errors.Is(err, store.ErrCorrupt) {
@@ -93,7 +102,7 @@ func runCheck(ctx context.Context, out, errOut io.Writer, st *store.Store, d cry
 	}
 	// A replica that lacks the manifest can restore nothing, whatever chunks it
 	// has, so its copies count too.
-	manifest, manifestErr := st.CheckSealed(ctx, d, "snapshots/"+name+"/"+m.ID)
+	manifest, manifestErr := st.CheckSealed(ctx, d, "snapshots/"+name+"/"+m.ID, look.Snapshot.Digest)
 	switch {
 	case manifestErr != nil:
 		// Half a check cannot call the work safe, but it can say that it is

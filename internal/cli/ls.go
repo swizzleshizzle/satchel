@@ -32,7 +32,7 @@ func newListCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			e, err := loadEnv(cmd.ErrOrStderr())
 			if err == nil {
-				err = runList(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), e.store, e.domain, time.Now())
+				err = runList(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), e.book, e.domain, time.Now())
 				warnSharedAccount(cmd.ErrOrStderr(), e.config.Replicas)
 				h := home{dir: config.Dir(), starts: starts.New(filepath.Join(config.Dir(), startsFolder))}
 				rentals := rentalsFor(e.config)
@@ -55,8 +55,9 @@ func newListCmd() *cobra.Command {
 
 // runList prints the table of sessions and how full the capped replicas are. It
 // prints all that it can read, and fails if that was not everything.
-func runList(ctx context.Context, out, errOut io.Writer, st *store.Store,
+func runList(ctx context.Context, out, errOut io.Writer, b session.Book,
 	domain func(string) (crypt.Domain, error), now time.Time) error {
+	st := b.Store
 	names, err := session.Sessions(ctx, st)
 	if err != nil {
 		return err
@@ -86,14 +87,19 @@ func runList(ctx context.Context, out, errOut io.Writer, st *store.Store,
 			holder = l.Holder
 		}
 
-		var newest, last string
-		switch id, at, err := snapshot.LatestTime(ctx, st, name); {
+		var counts, last string
+		switch look, err := b.Look(ctx, name); {
 		case errors.Is(err, snapshot.ErrNoSnapshot):
 			last = "none"
 		case err != nil:
 			last = problem(err)
+		case look.Missing():
+			last = problem(fmt.Errorf("the confirmed snapshot %s of %q is not in the storage any more", look.Snapshot.ID, name))
 		default:
-			newest, last = id, session.Ago(now, at)
+			counts, last = look.Snapshot.ID, session.Ago(now, snapshot.Time(look.Snapshot.ID))
+			for _, line := range look.Warnings(name) {
+				fmt.Fprintln(errOut, line)
+			}
 		}
 
 		var health string
@@ -103,7 +109,7 @@ func runList(ctx context.Context, out, errOut io.Writer, st *store.Store,
 		case err != nil:
 			health = problem(err)
 		default:
-			health = h.Beside(newest)
+			health = h.Beside(counts)
 		}
 
 		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", name, holder, last, health)

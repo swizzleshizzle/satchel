@@ -11,6 +11,7 @@ import (
 	"satchel/internal/crypt"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
+	"satchel/internal/snapshot"
 	"satchel/internal/starts"
 	"satchel/internal/store"
 )
@@ -27,7 +28,7 @@ type toLocal struct {
 	secrets          secretFiles
 	wasRunning       bool
 	remote, arriving AgentAPI
-	saved            string // the snapshot to restore here
+	saved            snapshot.Ref // the snapshot to restore here
 	// stuck is why the lease could not be put back though it reads local, so
 	// that the move was finished instead; stranded that it reads otherwise.
 	stuck    error
@@ -118,10 +119,10 @@ func (l *toLocal) prepare(ctx context.Context) error {
 	return err
 }
 
-// trustedImage is the image of the latest snapshot, which a rented host may have
-// written, so it has to be one the user named.
+// trustedImage is the image of the confirmed snapshot, which a rented host may
+// have written, so it has to be one the user named.
 func (l *toLocal) trustedImage(ctx context.Context) (string, error) {
-	saved, err := l.m.Data.Latest(ctx, l.name)
+	saved, err := l.m.Data.Confirmed(ctx, l.name)
 	if err != nil {
 		return "", err
 	}
@@ -144,14 +145,8 @@ func (l *toLocal) upToLease(ctx context.Context) error {
 		return err
 	}
 	l.step = "save the session"
-	if l.saved, err = m.save(ctx, l.remote); err != nil {
+	if l.saved, err = m.save(ctx, l.remote, l.name, l.image); err != nil {
 		return err
-	}
-	switch image, err := l.trustedImage(ctx); {
-	case err != nil:
-		return err
-	case image != l.image:
-		return fmt.Errorf("the new snapshot names another image than the one before: %q", image)
 	}
 	l.step = "start the session here"
 	l.arriving = m.Agents(container+incoming, "local")
@@ -185,7 +180,7 @@ func (l *toLocal) setUp(ctx context.Context) error {
 	}
 	l.step = "restore here"
 	m.say("Restoring here...")
-	if err := a.Restore(ctx); err != nil {
+	if err := a.Restore(ctx, l.saved); err != nil {
 		return err
 	}
 	st, err := m.Home.Wait(ctx, container, a, "ready", restoreWait)

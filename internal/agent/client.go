@@ -100,9 +100,10 @@ func (c *Client) FetchSecrets(ctx context.Context) ([]SecretFile, error) {
 	return reply.Files, nil
 }
 
-// Restore begins restoring the latest snapshot; WaitState tells how it ends.
-func (c *Client) Restore(ctx context.Context) error {
-	return c.call(ctx, "restore", http.MethodPost, "/v1/restore", nil, nil)
+// Restore begins restoring the snapshot given, which must be pinned; WaitState
+// tells how it ends.
+func (c *Client) Restore(ctx context.Context, ref snapshot.Ref) error {
+	return c.call(ctx, "restore", http.MethodPost, "/v1/restore", ref, nil)
 }
 
 // Snapshot begins saving the session; WaitState tells how it ends.
@@ -320,6 +321,9 @@ func (c *Client) status(ctx context.Context) (Status, error) {
 	}
 	if st.Snapshot != "" && !snapshot.ValidID(st.Snapshot) {
 		return Status{}, errors.New("status: not a snapshot ID")
+	}
+	if st.Digest != "" && !st.Saved().Pinned() {
+		return Status{}, errors.New("status: not a snapshot's digest")
 	}
 	st.Session, st.Hostname, st.Job.State = clean(st.Session), clean(st.Hostname), clean(st.Job.State)
 	st.Holder = clean(st.Holder)

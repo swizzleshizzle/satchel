@@ -501,7 +501,7 @@ func TestNothingWorksBeforeConfigure(t *testing.T) {
 		}
 		assert.Equal(t, http.StatusConflict, status(t, c, e.method, e.path, "{}"), e.path)
 	}
-	assert.ErrorContains(t, c.Restore(t.Context()), "not configured")
+	assert.ErrorContains(t, c.Restore(t.Context(), someRef), "not configured")
 	st := waitState(t, c, "idle")
 	assert.Equal(t, "demo", st.Session)
 	assert.Equal(t, "satchel-demo", st.Hostname)
@@ -570,7 +570,7 @@ func TestErrorsNeverShowKeys(t *testing.T) {
 	require.NoError(t, os.WriteFile(blocked, nil, 0o600))
 	s.Replicas[0].Path = blocked
 	configure(t, c, s)
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, h)))
 	st, err := c.WaitState(t.Context(), "ready", wait)
 	require.Error(t, err)
 	require.NotNil(t, st.Error)
@@ -687,7 +687,7 @@ func TestSnapshotThenRestoreViaAPI(t *testing.T) {
 	require.True(t, snapshot.ValidID(first), first)
 
 	require.NoError(t, os.RemoveAll(filepath.Join(h.root, "work")))
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, h)))
 	st := waitState(t, c, "ready")
 	assert.Equal(t, first, st.Snapshot)
 	assert.Nil(t, st.Error)
@@ -745,7 +745,7 @@ func TestRestoreOtherBaseImage(t *testing.T) {
 
 	s.BaseImage = "image:2"
 	configure(t, c, s)
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, h)))
 	_, err := c.WaitState(t.Context(), "ready", wait)
 	require.ErrorContains(t, err, "image:1")
 	assert.ErrorContains(t, err, "image:2")
@@ -869,7 +869,7 @@ func TestClientDoesNotTrustTheServer(t *testing.T) {
 		io.WriteString(w, `{"error":"`+strings.Repeat("a", 5000)+`\u001b"}`)
 	})
 	_, _ = c.WaitState(t.Context(), "ready", 5*tick) // the first dial fails
-	err := c.Restore(t.Context())
+	err := c.Restore(t.Context(), someRef)
 	require.ErrorContains(t, err, "aaa")
 	assert.Less(t, len(err.Error()), 2000)
 	assert.NotContains(t, err.Error(), "\x1b")
@@ -878,7 +878,7 @@ func TestClientDoesNotTrustTheServer(t *testing.T) {
 		http.Redirect(w, r, "http://elsewhere.invalid/", http.StatusTemporaryRedirect)
 	})
 	_, _ = c.WaitState(t.Context(), "ready", 5*tick)
-	assert.ErrorContains(t, c.Restore(t.Context()), "307")
+	assert.ErrorContains(t, c.Restore(t.Context(), someRef), "307")
 }
 
 func TestUserAccessClosedBeforeConfigure(t *testing.T) {
@@ -1007,7 +1007,11 @@ func TestSecondOperationRefused(t *testing.T) {
 	st := waitState(t, c, "stopping")
 	assert.Nil(t, st.Stop, "no result while it runs")
 	for _, path := range []string{"/v1/restore", "/v1/snapshot", "/v1/job/stop", "/v1/job/resume"} {
-		assert.Equal(t, http.StatusConflict, status(t, c, "POST", path, ""), path)
+		body := ""
+		if path == "/v1/restore" {
+			body = `{"id":"` + someRef.ID + `","digest":"` + someRef.Digest + `"}`
+		}
+		assert.Equal(t, http.StatusConflict, status(t, c, "POST", path, body), path)
 	}
 	assert.ErrorContains(t, c.StartJob(t.Context(), job.Spec{Command: []string{"true"}, Dir: dir}), "409")
 
@@ -1025,7 +1029,7 @@ func TestRestoreRefusedWhileAJobRuns(t *testing.T) {
 	require.NoError(t, os.Remove(filepath.Join(h.root, "work/a")))
 	dir := startJob(t, c, stubbornJob, time.Minute)
 
-	err := c.Restore(t.Context())
+	err := c.Restore(t.Context(), newest(t, h))
 	require.ErrorContains(t, err, "409")
 	assert.ErrorContains(t, err, "job is already running")
 	assert.Equal(t, "ready", waitState(t, c, "ready").State)
@@ -1033,7 +1037,7 @@ func TestRestoreRefusedWhileAJobRuns(t *testing.T) {
 
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "quit"), nil, 0o600))
 	require.Eventually(t, func() bool { return h.s.jobs.Status().State == "exited" }, wait, tick)
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, h)))
 	waitState(t, c, "ready")
 	assert.Equal(t, "a", h.read("work/a"))
 }
@@ -1054,9 +1058,9 @@ func TestErrorKindsSurviveTheAPI(t *testing.T) {
 	configure(t, c, s)
 
 	// In the status of an operation.
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, h)))
 	_, err := c.WaitState(t.Context(), "ready", wait)
-	require.ErrorIs(t, err, snapshot.ErrNoSnapshot)
+	require.ErrorContains(t, err, someRef.ID)
 
 	s.Replicas[0].LimitGB = 1e-6
 	configure(t, c, s)

@@ -28,6 +28,8 @@ import (
 	"satchel/internal/move"
 	"satchel/internal/proof"
 	"satchel/internal/runtime"
+	"satchel/internal/session"
+	"satchel/internal/snapshot"
 	"satchel/internal/starts"
 	"satchel/internal/store"
 )
@@ -58,7 +60,7 @@ type containers interface {
 
 type sessionAgent interface {
 	Configure(ctx context.Context, s agent.Settings) error
-	Restore(ctx context.Context) error
+	Restore(ctx context.Context, ref snapshot.Ref) error
 	Snapshot(ctx context.Context) error
 	WaitState(ctx context.Context, want string, timeout time.Duration) (agent.Status, error)
 	StartJob(ctx context.Context, spec job.Spec) error
@@ -79,6 +81,7 @@ type home struct {
 	tailnet    move.Mesh
 	store      *store.Store
 	domain     func(name string) (crypt.Domain, error)
+	book       session.Book
 	containers containers
 	bin        string        // the satchel binary the containers run
 	starts     *starts.Store // the agents that satchel has started, and may talk to
@@ -120,6 +123,7 @@ func loadHome(cmd *cobra.Command) (home, error) {
 		tailnet:    sessions,
 		store:      e.store,
 		domain:     e.domain,
+		book:       e.book,
 		containers: runtime.NewDocker(runtime.Exec(e.config.DockerBin, e.config.DockerHost)),
 		bin:        bin,
 		starts:     started,

@@ -107,6 +107,15 @@ func SessionDomain(root Key, session string) Domain {
 	}
 }
 
+// HomeDomain derives, for what home notes about session, keys that no agent is
+// given: a past host can neither read nor make what is sealed with them.
+func HomeDomain(root Key, session string) Domain {
+	return Domain{
+		Enc:   derive(root, "satchel/home/"+session+"/enc"),
+		IDKey: derive(root, "satchel/home/"+session+"/id"),
+	}
+}
+
 func derive(root Key, info string) (k Key) {
 	// HKDF only fails when asked for more than 255 hashes of output.
 	if _, err := io.ReadFull(hkdf.New(sha256.New, root[:], nil, []byte(info)), k[:]); err != nil {

@@ -37,7 +37,7 @@ func arrive(t *testing.T, s Settings, files map[string]string) (*harness, *Clien
 	h, c := image(t, files)
 	s.NewSession = false
 	configure(t, c, s)
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, h)))
 	waitState(t, c, "ready")
 	return h, c
 }
@@ -156,7 +156,7 @@ func TestARestoreNeedsItsRecordOfTheImage(t *testing.T) {
 	configure(t, c, s)
 	good := h.s.basePath
 	h.s.basePath = filepath.Join(h.root, "etc/base/index") // below a file
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, h)))
 	_, err := c.WaitState(t.Context(), "ready", wait)
 	require.ErrorContains(t, err, "record")
 	assertClosed(t, c)
@@ -167,7 +167,7 @@ func TestARestoreNeedsItsRecordOfTheImage(t *testing.T) {
 	c = next.serve(allowAll)
 	configure(t, c, s)
 	assertClosed(t, c)
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, next)))
 	waitState(t, c, "ready")
 	assert.Contains(t, saved(t, next, c), "/opt/a")
 }

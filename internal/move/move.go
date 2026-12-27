@@ -21,6 +21,7 @@ import (
 	"satchel/internal/job"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
+	"satchel/internal/snapshot"
 	"satchel/internal/starts"
 	"satchel/internal/store"
 )
@@ -44,7 +45,7 @@ type AgentAPI interface {
 	Status(ctx context.Context) (agent.Status, error)
 	Facts(ctx context.Context) (compat.Facts, error)
 	Configure(ctx context.Context, s agent.Settings) error
-	Restore(ctx context.Context) error
+	Restore(ctx context.Context, ref snapshot.Ref) error
 	Snapshot(ctx context.Context) error
 	WaitState(ctx context.Context, want string, timeout time.Duration) (agent.Status, error)
 	StopJob(ctx context.Context) (wasRunning bool, err error)
@@ -72,7 +73,7 @@ type Leases interface {
 	Set(ctx context.Context, l session.Lease, expectHolder string) error
 }
 
-// Saved is what a move needs to know of a session's latest snapshot.
+// Saved is what a move needs to know of a session's snapshot.
 type Saved struct {
 	Image string // what it was made from
 	Size  int64  // of the files it holds, or -1 if unknown
@@ -86,7 +87,11 @@ type Data interface {
 	Room(ctx context.Context) (int64, error)
 	// Disks are those of the replicas on this machine, as this user finds them.
 	Disks(ctx context.Context) ([]store.Disk, error)
-	Latest(ctx context.Context, name string) (Saved, error)
+	// Confirmed is the snapshot that counts, which need not be the newest there.
+	Confirmed(ctx context.Context, name string) (Saved, error)
+	// Confirm makes the one that an agent has just saved count. It refuses one
+	// that was not made from image, or that is not stored as the agent says.
+	Confirm(ctx context.Context, name string, ref snapshot.Ref, image string) error
 	// WarnStorage warns of replicas that are nearly full.
 	WarnStorage(ctx context.Context)
 }
@@ -197,11 +202,11 @@ func (m *Mover) stopJob(ctx context.Context, name string, a AgentAPI) (wasRunnin
 	return before.Job.State == "running", err
 }
 
-// save has the agent take a snapshot, and returns its ID.
-func (m *Mover) save(ctx context.Context, a AgentAPI) (string, error) {
+// save has the agent take a snapshot, and confirms it.
+func (m *Mover) save(ctx context.Context, a AgentAPI, name, image string) (snapshot.Ref, error) {
 	m.say("Saving the session...")
 	if err := a.Snapshot(ctx); err != nil {
-		return "", err
+		return snapshot.Ref{}, err
 	}
 	st, err := a.WaitState(ctx, "ready", snapshotWait)
 	// After a failure too: a full replica is a likely cause.
@@ -209,13 +214,16 @@ func (m *Mover) save(ctx context.Context, a AgentAPI) (string, error) {
 	if warning := st.NotSavedWarning(); err == nil && warning != "" {
 		m.say("%s", warning)
 	}
-	return st.Snapshot, err
+	if err != nil {
+		return snapshot.Ref{}, err
+	}
+	return st.Saved(), m.Data.Confirm(ctx, name, st.Saved(), image)
 }
 
 // sameSnapshot makes sure that the new copy is the one just saved.
-func sameSnapshot(saved, restored string) error {
-	if saved != restored {
-		return fmt.Errorf("the new copy holds snapshot %q, not %q, which was just saved", restored, saved)
+func sameSnapshot(saved snapshot.Ref, restored string) error {
+	if saved.ID != restored {
+		return fmt.Errorf("the new copy holds snapshot %q, not %q, which was just saved", restored, saved.ID)
 	}
 	return nil
 }

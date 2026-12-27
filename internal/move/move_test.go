@@ -28,7 +28,7 @@ func TestToVastHappyPathOrder(t *testing.T) {
 	require.NoError(t, w.toVast())
 	assert.Equal(t, []string{
 		home + " facts", "readFile " + home, "search", "room",
-		home + " configure", home + " stop", home + " snapshot", home + " wait ready",
+		home + " configure", home + " stop", home + " snapshot", home + " wait ready", "confirm",
 		"readFile " + home, "pause " + home,
 		"delete " + arriving, "mint", "binURL", "create 1", "create",
 		arriving + " wait idle", arriving + " configure", arriving + " restore", arriving + " wait ready", arriving + " secrets",
@@ -512,7 +512,7 @@ func TestToLocalHappyPath(t *testing.T) {
 	require.NoError(t, w.toLocal())
 	assert.Equal(t, []string{
 		"checkImage", home + " facts", home + " configure", home + " fetch",
-		home + " stop", home + " fetch", home + " snapshot", home + " wait ready",
+		home + " stop", home + " fetch", home + " snapshot", home + " wait ready", "confirm",
 		"create container " + home + " as " + arriving,
 		arriving + " wait idle", arriving + " configure", arriving + " restore", arriving + " wait ready", arriving + " secrets",
 		"lease local",

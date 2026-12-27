@@ -25,7 +25,12 @@ type env struct {
 	// domain gives a session's keys, having checked its name. It alone holds the
 	// root key: fmt cannot redact one kept in an unexported field.
 	domain func(name string) (crypt.Domain, error)
+	// book says which snapshots count, sealed with keys that no agent gets.
+	book session.Book
 }
+
+// confirmedFolder is where satchel's own folder has its notes of which snapshots count.
+const confirmedFolder = "confirmed"
 
 // loadEnv also warns, on errOut, of what in the config puts the user's data at
 // risk. It is called once by each command.
@@ -56,17 +61,24 @@ func loadEnv(errOut io.Writer) (env, error) {
 	if err != nil {
 		return env{}, err
 	}
+	st := store.New(replicas, store.LimitsFor(c.Replicas), chunker.Pol(c.ChunkerPol))
 	return env{
 		config:     c,
 		configPath: path,
 		replicas:   replicas,
-		store:      store.New(replicas, store.LimitsFor(c.Replicas), chunker.Pol(c.ChunkerPol)),
+		store:      st,
 		domain: func(name string) (crypt.Domain, error) {
 			if err := session.ValidName(name); err != nil {
 				return crypt.Domain{}, err
 			}
 			return crypt.SessionDomain(root, name), nil
 		},
+		book: session.Book{Store: st, Dir: filepath.Join(dir, confirmedFolder), Keys: func(name string) (crypt.Domain, error) {
+			if err := session.ValidName(name); err != nil {
+				return crypt.Domain{}, err
+			}
+			return crypt.HomeDomain(root, name), nil
+		}},
 	}, nil
 }
 

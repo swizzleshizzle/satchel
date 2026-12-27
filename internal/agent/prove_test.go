@@ -76,7 +76,7 @@ func everything(ctx context.Context, c *Client, s Settings) map[string]error {
 	return map[string]error{
 		"status": status, "wait": waited, "fetch": fetched, "facts": facts, "stop": stopped,
 		"configure": c.Configure(ctx, s), "secrets": c.PushSecrets(ctx, []SecretFile{{Path: "/a", Data: []byte("b")}}),
-		"restore": c.Restore(ctx), "snapshot": c.Snapshot(ctx), "resume": c.ResumeJob(ctx),
+		"restore": c.Restore(ctx, someRef), "snapshot": c.Snapshot(ctx), "resume": c.ResumeJob(ctx),
 		"start":   c.StartJob(ctx, job.Spec{Command: []string{"a"}}),
 		"promote": c.Promote(ctx, "satchel-demo"),
 	}

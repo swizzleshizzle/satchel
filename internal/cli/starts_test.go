@@ -224,7 +224,7 @@ func TestARecordThatCannotBeReadCostsNoDevice(t *testing.T) {
 			r.state.Status, r.fail["status"], r.forgot = status, errors.New("no answer"), nil
 			r.keys = nil
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			err := runUp(ctx, r.h, "demo", false, "")
+			err := runUp(ctx, r.h, "demo", false, "", "")
 			cancel()
 			assert.ErrorContains(t, err, dir, "%s, %s: it says where to look", what, status)
 			assert.Empty(t, r.forgot, "%s, %s", what, status)
@@ -281,8 +281,9 @@ func halfTakenOver(t *testing.T, rentals compute.Provider) (r *rig, away *bool) 
 	r, away = newRig(t), new(bool)
 	r.h.store = store.New([]backend.Backend{sometimes{backend.NewLocal("a", t.TempDir()), away}, backend.NewLocal("b", t.TempDir())},
 		nil, chunker.Pol(r.h.config.ChunkerPol))
+	r.h.book.Store = r.h.store
 	r.lease("vast:7")
-	r.save(r.h.config.BaseImage)
+	require.NoError(t, r.h.book.Confirm(context.Background(), "demo", r.saveAs(r.h.config.BaseImage, "")))
 	r.h.rentals = asked{rentals, func() { *away = true }}
 	r.started("satchel-demo-0badcafe", "vast:7", "n7")
 	require.Error(t, r.up(true))

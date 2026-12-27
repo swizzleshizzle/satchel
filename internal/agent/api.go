@@ -194,15 +194,18 @@ type promoteRequest struct {
 
 // Status is what an agent is doing.
 type Status struct {
-	NeedsRestore bool       `json:"needsRestore"`
-	State        string     `json:"state"`
-	Snapshot     string     `json:"snapshot"` // the one last saved or restored
-	Error        *Failure   `json:"error"`    // why the state is "error"
-	Job          job.Status `json:"job"`
-	Stop         *Stopped   `json:"stop"` // how the last stop ended, once it has
-	Session      string     `json:"session"`
-	Hostname     string     `json:"hostname"`
-	Holder       string     `json:"holder,omitempty"` // of the Settings; "" if never told
+	NeedsRestore bool   `json:"needsRestore"`
+	State        string `json:"state"`
+	Snapshot     string `json:"snapshot"` // the one last saved or restored
+	// Digest pins Snapshot, as in a snapshot.Ref. An agent forgets it when it is
+	// started again.
+	Digest   string     `json:"digest,omitempty"`
+	Error    *Failure   `json:"error"` // why the state is "error"
+	Job      job.Status `json:"job"`
+	Stop     *Stopped   `json:"stop"` // how the last stop ended, once it has
+	Session  string     `json:"session"`
+	Hostname string     `json:"hostname"`
+	Holder   string     `json:"holder,omitempty"` // of the Settings; "" if never told
 	// NotSaved are the files that Snapshot lacks, as they hold a secret of the agent's.
 	NotSaved []string `json:"notSaved,omitempty"`
 	// JobRuns counts the jobs started since the agent did.
@@ -211,6 +214,9 @@ type Status struct {
 	// machine, for lack of room.
 	LeftOut int64 `json:"leftOutBytes,omitempty"`
 }
+
+// Saved is the snapshot last saved or restored, with what is in it.
+func (st Status) Saved() snapshot.Ref { return snapshot.Ref{ID: st.Snapshot, Digest: st.Digest} }
 
 // maxNotSaved is how many files a warning names.
 const maxNotSaved = 20

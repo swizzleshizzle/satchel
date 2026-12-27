@@ -1431,7 +1431,7 @@ func TestCheckSealedRestoresMissingAndCorruptCopies(t *testing.T) {
 		},
 	} {
 		damage()
-		got, err := s.CheckSealed(ctx, domain, name)
+		got, err := s.CheckSealed(ctx, domain, name, "")
 		require.NoError(t, err)
 		assert.Equal(t, SealedCopies{Valid: 2}, got)
 		assert.Equal(t, good, stored(t, cloud)[name])
@@ -1442,7 +1442,7 @@ func TestCheckSealedSaysWhichReplicaIsFull(t *testing.T) {
 	s, home, cloud := pair(t, 0)
 	const name = "snapshots/demo/a"
 	require.NoError(t, New([]backend.Backend{home}, nil, testPol).PutSealed(ctx, domain, name, "value"))
-	got, err := s.CheckSealed(ctx, domain, name)
+	got, err := s.CheckSealed(ctx, domain, name, "")
 	require.NoError(t, err)
 	assert.Equal(t, SealedCopies{Valid: 1, Full: []string{"cloud"}}, got)
 	assert.Empty(t, stored(t, cloud))
@@ -1452,7 +1452,7 @@ func TestCheckSealedWithoutAValidCopy(t *testing.T) {
 	s, home, _ := pair(t, -1)
 	const name = "snapshots/demo/a"
 	raw(t, home, name, []byte("garbage"))
-	got, err := s.CheckSealed(ctx, domain, name)
+	got, err := s.CheckSealed(ctx, domain, name, "")
 	require.NoError(t, err)
 	assert.Zero(t, got)
 }
@@ -1463,16 +1463,16 @@ func TestCheckSealedFailures(t *testing.T) {
 	require.NoError(t, New([]backend.Backend{home}, nil, testPol).PutSealed(ctx, domain, name, "value"))
 
 	cloud.getErr = errNet
-	_, err := s.CheckSealed(ctx, domain, name)
+	_, err := s.CheckSealed(ctx, domain, name, "")
 	assert.ErrorIs(t, err, errNet)
 	cloud.getErr, cloud.putErr = nil, errNet
-	_, err = s.CheckSealed(ctx, domain, name)
+	_, err = s.CheckSealed(ctx, domain, name, "")
 	assert.ErrorIs(t, err, errNet)
 
 	// An old lease must never be copied over a newer one.
 	require.NoError(t, New([]backend.Backend{home}, nil, testPol).PutSealed(ctx, domain, "sessions/demo/lease", "old"))
 	cloud.putErr = nil
-	_, err = s.CheckSealed(ctx, domain, "sessions/demo/lease")
+	_, err = s.CheckSealed(ctx, domain, "sessions/demo/lease", "")
 	assert.Error(t, err)
 	assert.NotContains(t, stored(t, cloud), "sessions/demo/lease")
 }
@@ -1570,7 +1570,7 @@ func TestAnOversizedCopyIsABadCopy(t *testing.T) {
 	health, err := s.Check(ctx, domain, []crypt.ID{id})
 	require.NoError(t, err)
 	assert.Equal(t, Health{Replicas: 2, Chunks: 1, FullyReplicated: 1, Repaired: 1, MinCopies: 2}, health)
-	copies, err := s.CheckSealed(ctx, domain, manifest)
+	copies, err := s.CheckSealed(ctx, domain, manifest, "")
 	require.NoError(t, err)
 	assert.Equal(t, SealedCopies{Valid: 2}, copies)
 	assert.Equal(t, good, stored(t, home))
@@ -1664,7 +1664,7 @@ func TestCheckCallsAReplicaWithoutDiskSpaceFull(t *testing.T) {
 	assert.ErrorIs(t, found.NoSpace["home"], ErrNoSpace)
 
 	home.space.Free = 10
-	copies, err := s.CheckSealed(ctx, domain, "snapshots/demo/1")
+	copies, err := s.CheckSealed(ctx, domain, "snapshots/demo/1", "")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"home"}, copies.Full)
 	assert.ErrorIs(t, copies.NoSpace["home"], ErrNoSpace)

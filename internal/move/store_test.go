@@ -14,6 +14,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"satchel/internal/backend"
+	"satchel/internal/crypt"
+	"satchel/internal/session"
+	"satchel/internal/snapshot"
 	"satchel/internal/store"
 )
 
@@ -66,4 +69,40 @@ type neverWhole struct{ linked }
 
 func (neverWhole) Get(context.Context, string) ([]byte, error) {
 	return nil, errors.New("read whatever its size")
+}
+
+func TestConfirmRefusesWhatTheAgentDidNotSave(t *testing.T) {
+	ctx := context.Background()
+	keys := crypt.SessionDomain(crypt.Key{1}, "demo")
+	st := store.New([]backend.Backend{backend.NewLocal("r2", t.TempDir())}, nil, 0x3DA3358B4DC173)
+	s := Stored{Store: st, Domain: func(string) (crypt.Domain, error) { return keys, nil },
+		Book: session.Book{Store: st, Dir: t.TempDir(), Keys: func(string) (crypt.Domain, error) {
+			return crypt.HomeDomain(crypt.Key{1}, "demo"), nil
+		}},
+		Warn: func(line string) { t.Error("warned: " + line) },
+	}
+	save := func(image, parent string) snapshot.Ref {
+		ref, err := snapshot.Save(ctx, st, keys, snapshot.Manifest{ID: snapshot.NewID(time.Now(), parent), Session: "demo",
+			BaseImage: image}, snapshot.Index{})
+		require.NoError(t, err)
+		return ref
+	}
+	first := save("img", "")
+	require.NoError(t, s.Confirm(ctx, "demo", first, "img"))
+
+	assert.ErrorContains(t, s.Confirm(ctx, "demo", save("other", first.ID), "img"), "another image")
+	// A past host was quicker than home.
+	swapped := save("img", first.ID)
+	require.NoError(t, st.PutSealed(ctx, keys, "snapshots/demo/"+swapped.ID,
+		snapshot.Manifest{ID: swapped.ID, Session: "demo", BaseImage: "img", Host: "forged"}))
+	assert.ErrorIs(t, s.Confirm(ctx, "demo", swapped, "img"), store.ErrCorrupt)
+	assert.ErrorContains(t, s.Confirm(ctx, "demo", snapshot.Ref{ID: swapped.ID}, "img"), "older version")
+
+	s.Warn = func(string) {}
+	got, err := s.Confirmed(ctx, "demo")
+	require.NoError(t, err)
+	assert.Equal(t, Saved{Image: "img"}, got)
+	look, err := s.Book.Look(ctx, "demo")
+	require.NoError(t, err)
+	assert.Equal(t, first, look.Snapshot)
 }

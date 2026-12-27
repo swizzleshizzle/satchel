@@ -48,7 +48,7 @@ func (s *Server) status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := Status{
-		State: s.state, Snapshot: s.snapshot, Error: s.lastError, Job: jobStatus, Stop: s.stopped,
+		State: s.state, Snapshot: s.snapshot, Digest: s.digest, Error: s.lastError, Job: jobStatus, Stop: s.stopped,
 		Session: s.session, Hostname: s.hostname, Holder: s.holder, JobRuns: s.jobs.Runs(), NotSaved: s.notSaved,
 		// Before configure nothing is known but what a restore left undone.
 		NeedsRestore: s.partial || s.conf != nil && s.mustRestore() != nil,
@@ -247,14 +247,14 @@ func ended(err error) (string, error) {
 	return stateReady, nil
 }
 
-func (s *Server) restore() error {
+func (s *Server) restore(ref snapshot.Ref) error {
 	return s.begin(stateRestoring, func(ctx context.Context, c *configuration) (string, error) {
-		return ended(s.applyLatest(ctx, c))
+		return ended(s.apply(ctx, c, ref))
 	}, nil)
 }
 
-func (s *Server) applyLatest(ctx context.Context, c *configuration) error {
-	m, idx, err := snapshot.Latest(ctx, c.store, c.Domain, c.Session)
+func (s *Server) apply(ctx context.Context, c *configuration, ref snapshot.Ref) error {
+	m, idx, err := snapshot.Read(ctx, c.store, c.Domain, c.Session, ref)
 	if err != nil {
 		return err
 	}
@@ -281,6 +281,7 @@ func (s *Server) applyLatest(ctx context.Context, c *configuration) error {
 	if err := s.record(m.ID, false); err != nil {
 		return err
 	}
+	s.setSnapshot(ref, nil)
 	s.keepClaudeHistory()
 	return nil
 }
@@ -320,21 +321,22 @@ func (s *Server) save(ctx context.Context, c *configuration) error {
 		ID: snapshot.NewID(now, parent), Session: c.Session, Parent: parent,
 		Host: host, BaseImage: c.BaseImage, Created: now.UTC(),
 	}
-	if err := snapshot.Save(ctx, c.store, c.Domain, m, idx); err != nil {
+	ref, err := snapshot.Save(ctx, c.store, c.Domain, m, idx)
+	if err != nil {
 		return err
 	}
 	// It is saved, and is the next one's parent even if that cannot be noted.
-	s.setSnapshot(m.ID, notSaved)
+	s.setSnapshot(ref, notSaved)
 	return s.record(m.ID, false)
 }
 
-func (s *Server) setSnapshot(id string, notSaved []string) {
+func (s *Server) setSnapshot(ref snapshot.Ref, notSaved []string) {
 	// A record being written must not put the previous ID back.
 	s.recordMu.Lock()
 	defer s.recordMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.snapshot, s.notSaved = id, notSaved
+	s.snapshot, s.digest, s.notSaved = ref.ID, ref.Digest, notSaved
 }
 
 // stopJob begins stopping the job, or, given the ID of a stop it already knows,

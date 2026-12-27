@@ -231,7 +231,8 @@ func save(t *testing.T, st *store.Store, parent string, idx Index) Manifest {
 		ID: NewID(time.Now(), parent), Session: "demo", Parent: parent,
 		Host: "host", BaseImage: "image:1", Created: baseTime,
 	}
-	require.NoError(t, Save(ctx, st, domain, m, idx))
+	_, err := Save(ctx, st, domain, m, idx)
+	require.NoError(t, err)
 	return m
 }
 
@@ -634,7 +635,7 @@ func TestCrashBeforeManifestKeepsPrevious(t *testing.T) {
 		second := Manifest{ID: NewID(time.Now(), first.ID), Session: "demo", Parent: first.ID}
 		idx, err := Capture(ctx, broken, domain, root, base, nil, nil)
 		if err == nil {
-			err = Save(ctx, broken, domain, second, idx)
+			_, err = Save(ctx, broken, domain, second, idx)
 		}
 
 		visible := slices.Contains(cloud.put, "snapshots/demo/"+second.ID) ||
@@ -700,10 +701,12 @@ func TestSaveRefuses(t *testing.T) {
 		"an ID before parent":   {ID: id, Session: "demo", Parent: NewID(baseTime.Add(time.Hour), "")},
 		"an ID that is its own": {ID: id, Session: "demo", Parent: id},
 	} {
-		assert.Error(t, Save(ctx, st, domain, m, Index{}), name)
+		_, err := Save(ctx, st, domain, m, Index{})
+		assert.Error(t, err, name)
 	}
 	bad := Index{Entries: []Entry{{Path: "relative"}}}
-	assert.Error(t, Save(ctx, st, domain, Manifest{ID: id, Session: "demo"}, bad))
+	_, err := Save(ctx, st, domain, Manifest{ID: id, Session: "demo"}, bad)
+	assert.Error(t, err)
 	assert.Zero(t, objects(t, r))
 
 	for _, session := range []string{"", "a/b"} {
@@ -1454,5 +1457,47 @@ func TestLatestTime(t *testing.T) {
 	// Fixed, so that it has letters to get wrong.
 	for _, bad := range []string{"", "zz", newest + "0", "20200102T030405Z-ABCDEF01"} {
 		assert.False(t, ValidID(bad), "%q", bad)
+	}
+}
+
+// A past host still has the session's keys, so it can seal whatever it likes.
+func TestAManifestSwappedUnderAPinnedIDIsNotRead(t *testing.T) {
+	near, far := backend.NewLocal("near", t.TempDir()), backend.NewLocal("far", t.TempDir())
+	both := store.New([]backend.Backend{near, far}, nil, testPol)
+	m := Manifest{ID: NewID(time.Now(), ""), Session: "demo", BaseImage: "mine"}
+	ref, err := Save(ctx, both, domain, m, Index{})
+	require.NoError(t, err)
+	require.True(t, ref.Pinned())
+
+	forged := Manifest{ID: m.ID, Session: "demo", BaseImage: "forged"}
+	_, err = Save(ctx, store.New([]backend.Backend{near}, nil, testPol), domain, forged, Index{})
+	require.NoError(t, err)
+	got, _, err := ReadManifest(ctx, both, domain, "demo", Ref{ID: m.ID})
+	require.NoError(t, err)
+	require.Equal(t, "forged", got.BaseImage, "the ID alone does not tell")
+
+	got, _, err = Read(ctx, both, domain, "demo", ref)
+	require.NoError(t, err)
+	assert.Equal(t, "mine", got.BaseImage)
+	got, again, err := ReadManifest(ctx, store.New([]backend.Backend{near}, nil, testPol), domain, "demo", Ref{ID: m.ID})
+	require.NoError(t, err)
+	assert.Equal(t, "mine", got.BaseImage, "the forged copy was replaced")
+	assert.Equal(t, ref, again)
+
+	_, err = Save(ctx, both, domain, forged, Index{})
+	require.NoError(t, err)
+	_, _, err = ReadManifest(ctx, both, domain, "demo", ref)
+	assert.ErrorIs(t, err, store.ErrCorrupt)
+	copies, err := both.CheckSealed(ctx, domain, "snapshots/demo/"+m.ID, ref.Digest)
+	require.NoError(t, err)
+	assert.Zero(t, copies.Valid)
+}
+
+func TestPinned(t *testing.T) {
+	good := Ref{ID: "20260102T030405Z-01020304", Digest: strings.Repeat("ab", 32)}
+	assert.True(t, good.Pinned())
+	for _, bad := range []Ref{{}, {ID: good.ID}, {Digest: good.Digest}, {ID: "../x", Digest: good.Digest},
+		{ID: good.ID, Digest: strings.Repeat("AB", 32)}, {ID: good.ID, Digest: "ab"}} {
+		assert.False(t, bad.Pinned(), "%+v", bad)
 	}
 }

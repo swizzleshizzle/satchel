@@ -67,6 +67,7 @@ type rig struct {
 	status    agent.Status // what a wait ends with
 	now       agent.Status // what the agent says when just asked
 	jobs      []job.Spec
+	restored  []snapshot.Ref // what an agent was told to restore
 	forgot    []string
 	// answers, if not nil, says who answers to which name.
 	answers   map[string]agent.Status
@@ -128,6 +129,7 @@ func newRig(t *testing.T) *rig {
 		domain: func(name string) (crypt.Domain, error) {
 			return crypt.SessionDomain(crypt.Key{1}, name), session.ValidName(name)
 		},
+		book: session.Book{Store: st, Dir: t.TempDir(), Keys: homeKeys},
 		join: func(context.Context) (func(string, proof.Known) sessionAgent, func() error, error) {
 			if err := r.event("join"); err != nil {
 				return nil, nil, err
@@ -167,6 +169,10 @@ func (n rigTailnet) DeleteDevice(_ context.Context, id string) error {
 func (n rigTailnet) DeleteUnproven(_ context.Context, hostname string, _ func(string) bool) error {
 	n.r.unproven = append(n.r.unproven, hostname)
 	return n.r.fail["unproven"]
+}
+
+func homeKeys(name string) (crypt.Domain, error) {
+	return crypt.HomeDomain(crypt.Key{1}, name), session.ValidName(name)
 }
 
 func (r *rig) event(name string) error {
@@ -234,8 +240,18 @@ func (r *rig) Configure(_ context.Context, s agent.Settings) error {
 	r.settings = append(r.settings, s)
 	return r.event("configure")
 }
-func (r *rig) Restore(context.Context) error  { return r.event("restore") }
-func (r *rig) Snapshot(context.Context) error { return r.event("snapshot") }
+func (r *rig) Restore(_ context.Context, ref snapshot.Ref) error {
+	r.restored = append(r.restored, ref)
+	return r.event("restore")
+}
+func (r *rig) Snapshot(context.Context) error {
+	if err := r.event("snapshot"); err != nil {
+		return err
+	}
+	ref := r.saveAs("img", "")
+	r.status.Snapshot, r.status.Digest = ref.ID, ref.Digest
+	return nil
+}
 func (r *rig) WaitState(_ context.Context, want string, _ time.Duration) (agent.Status, error) {
 	return r.status, r.event("wait " + want)
 }
@@ -274,18 +290,22 @@ func (r *rig) holder() string {
 	return l.Holder
 }
 
-func (r *rig) save(image string) string {
+func (r *rig) save(image string) string { return r.saveAs(image, "").ID }
+
+// saveAs saves a snapshot that sorts after parent.
+func (r *rig) saveAs(image, parent string) snapshot.Ref {
 	r.t.Helper()
 	d, err := r.h.domain("demo")
 	require.NoError(r.t, err)
-	m := snapshot.Manifest{ID: snapshot.NewID(time.Now(), ""), Session: "demo", BaseImage: image}
-	require.NoError(r.t, snapshot.Save(context.Background(), r.h.store, d, m, snapshot.Index{}))
-	return m.ID
+	m := snapshot.Manifest{ID: snapshot.NewID(time.Now(), parent), Session: "demo", BaseImage: image}
+	ref, err := snapshot.Save(context.Background(), r.h.book.Store, d, m, snapshot.Index{})
+	require.NoError(r.t, err)
+	return ref
 }
 
 func (r *rig) newSession() error { return runNew(context.Background(), r.h, "demo", "") }
 func (r *rig) up(takeOver bool) error {
-	return runUp(context.Background(), r.h, "demo", takeOver, "")
+	return runUp(context.Background(), r.h, "demo", takeOver, "", "")
 }
 
 // noSecrets checks everything that was shown for the keys.
@@ -434,7 +454,7 @@ func TestUpRestoresIntoAFreshContainer(t *testing.T) {
 	r := newRig(t)
 	r.lease("local")
 	id := r.save("img:made-with")
-	require.NoError(t, runUp(context.Background(), r.h, "demo", false, "img:made-with"))
+	require.NoError(t, runUp(context.Background(), r.h, "demo", false, "img:made-with", ""))
 	assert.Equal(t, []string{"checkMounts", "join", "forget", "mint", "run", "wait idle", "configure", "restore", "wait ready", "leave"}, r.events)
 	assert.Equal(t, "img:made-with", r.specs[0].Image)
 	assert.Equal(t, "img:made-with", r.settings[0].BaseImage)
@@ -447,7 +467,7 @@ func TestUpSaysThatCopiesWereLeftOut(t *testing.T) {
 	r.lease("local")
 	r.save("img:made-with")
 	r.status = agent.Status{State: "ready", LeftOut: 100e9}
-	require.NoError(t, runUp(context.Background(), r.h, "demo", false, "img:made-with"))
+	require.NoError(t, runUp(context.Background(), r.h, "demo", false, "img:made-with", ""))
 	assert.Contains(t, r.out.String(), "needs 100.0 GB free beside")
 	assert.Contains(t, r.out.String(), "`satchel check demo`")
 }
@@ -581,17 +601,17 @@ func TestUpNeverRemovesAStoppedContainer(t *testing.T) {
 func TestSnapshot(t *testing.T) {
 	r := newRig(t)
 	r.lease("local")
-	r.status = agent.Status{Snapshot: "the-id", Job: job.Status{State: "exited"}}
+	r.status = agent.Status{Job: job.Status{State: "exited"}}
 	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
 	assert.Equal(t, []string{"join", "snapshot", "wait ready", "leave"}, r.events)
-	assert.Equal(t, "the-id\n", r.out.String())
+	assert.Equal(t, r.status.Snapshot+"\n", r.out.String())
 	assert.Empty(t, r.errOut.String())
 }
 
 func TestSnapshotWarnsWhileAJobRuns(t *testing.T) {
 	r := newRig(t)
 	r.lease("local")
-	r.status = agent.Status{Snapshot: "the-id", Job: job.Status{State: "running"}}
+	r.status = agent.Status{Job: job.Status{State: "running"}}
 	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
 	assert.Contains(t, r.errOut.String(), "checkpoint")
 	assert.Contains(t, r.errOut.String(), "incomplete")
@@ -744,7 +764,7 @@ func TestImagesAreChecked(t *testing.T) {
 	assert.ErrorContains(t, err, "evil.example.com/img")
 	assert.ErrorContains(t, err, r.h.config.BaseImage)
 	assert.ErrorContains(t, err, "--image")
-	assert.Error(t, runUp(context.Background(), r.h, "demo", false, "other"))
+	assert.Error(t, runUp(context.Background(), r.h, "demo", false, "other", ""))
 	assert.Empty(t, r.events)
 
 	r = newRig(t)

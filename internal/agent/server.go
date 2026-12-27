@@ -121,6 +121,7 @@ type Server struct {
 	secrets   []string       // everything that must not appear in a message
 	state     string
 	snapshot  string
+	digest    string              // of snapshot, or "" if it is from before this start
 	notSaved  []string            // the files that snapshot lacks; replaced, never changed
 	partial   bool                // a restore has not finished
 	own       bool                // the tree here is the session's own

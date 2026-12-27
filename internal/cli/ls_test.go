@@ -31,11 +31,12 @@ const testPol = chunker.Pol(0x3DA3358B4DC173)
 type fixture struct {
 	st           *store.Store
 	home, remote string // the replicas' folders
+	notes        string // where the book is
 }
 
 func newFixture(t *testing.T, limits map[string]int64) fixture {
 	t.Helper()
-	f := fixture{home: t.TempDir(), remote: t.TempDir()}
+	f := fixture{home: t.TempDir(), remote: t.TempDir(), notes: t.TempDir()}
 	f.st = store.New([]backend.Backend{backend.NewLocal("home", f.home), backend.NewLocal("r2", f.remote)}, limits, testPol)
 	return f
 }
@@ -44,6 +45,12 @@ func newFixture(t *testing.T, limits map[string]int64) fixture {
 func newFixtureOver(f fixture, limits map[string]int64) fixture {
 	f.st = store.New([]backend.Backend{backend.NewLocal("home", f.home), backend.NewLocal("r2", f.remote)}, limits, testPol)
 	return f
+}
+
+func (f fixture) book() session.Book {
+	return session.Book{Store: f.st, Dir: f.notes, Keys: func(name string) (crypt.Domain, error) {
+		return crypt.HomeDomain(crypt.Key{1}, name), session.ValidName(name)
+	}}
 }
 
 func domainOf(name string) (crypt.Domain, error) {
@@ -69,7 +76,8 @@ func (f fixture) save(t *testing.T, name string, at time.Time, files map[string]
 	}
 	slices.SortFunc(idx.Entries, func(a, b snapshot.Entry) int { return strings.Compare(a.Path, b.Path) })
 	m := snapshot.Manifest{ID: snapshot.NewID(at, ""), Session: name, Created: at}
-	require.NoError(t, snapshot.Save(ctx, f.st, d, m, idx))
+	_, err := snapshot.Save(ctx, f.st, d, m, idx)
+	require.NoError(t, err)
 	saved, err := snapshot.LatestManifest(ctx, f.st, d, name)
 	require.NoError(t, err)
 	return saved
@@ -89,7 +97,7 @@ func remove(t *testing.T, id crypt.ID, roots ...string) {
 func list(t *testing.T, f fixture) (stdout, stderr string, err error) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	err = cli.RunList(ctx, &out, &errOut, f.st, domainOf, time.Now())
+	err = cli.RunList(ctx, &out, &errOut, f.book(), domainOf, time.Now())
 	return out.String(), errOut.String(), err
 }
 

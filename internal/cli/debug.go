@@ -14,7 +14,6 @@ import (
 	"satchel/internal/crypt"
 	"satchel/internal/session"
 	"satchel/internal/snapshot"
-	"satchel/internal/store"
 )
 
 func newDebugCmd() *cobra.Command {
@@ -33,7 +32,7 @@ func newDebugCmd() *cobra.Command {
 				d, err = e.domain(args[0])
 			}
 			if err == nil {
-				err = runDebugIndex(cmd.Context(), cmd.OutOrStdout(), e.store, d, args[0])
+				err = runDebugIndex(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), e.book, d, args[0])
 			}
 			if err != nil {
 				return fmt.Errorf("debug index: %w", err)
@@ -44,11 +43,18 @@ func newDebugCmd() *cobra.Command {
 	return cmd
 }
 
-func runDebugIndex(ctx context.Context, out io.Writer, st *store.Store, d crypt.Domain, name string) error {
+func runDebugIndex(ctx context.Context, out, errOut io.Writer, b session.Book, d crypt.Domain, name string) error {
 	if err := session.ValidName(name); err != nil {
 		return err
 	}
-	_, idx, err := snapshot.Latest(ctx, st, d, name)
+	look, err := b.Look(ctx, name)
+	if err != nil {
+		return err
+	}
+	for _, line := range look.Warnings(name) {
+		fmt.Fprintln(errOut, line)
+	}
+	_, idx, err := snapshot.Read(ctx, b.Store, d, name, look.Snapshot)
 	if err != nil {
 		return err
 	}

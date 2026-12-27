@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -138,6 +139,20 @@ func idTime(id string) (time.Time, bool) {
 	return at, err == nil
 }
 
+// Ref names one snapshot and pins what is in it. The digest is of the manifest,
+// which names the chunks of the index, which names those of every file, and a
+// chunk's name is made from its content.
+type Ref struct {
+	ID     string `json:"id"`
+	Digest string `json:"digest"` // store.Digest of the manifest
+}
+
+// Pinned reports whether r names a snapshot and its content.
+func (r Ref) Pinned() bool {
+	sum, err := hex.DecodeString(r.Digest)
+	return ValidID(r.ID) && err == nil && len(sum) == sha256.Size && hex.EncodeToString(sum) == r.Digest
+}
+
 // ErrNoSnapshot reports a session that has never been saved.
 var ErrNoSnapshot = errors.New("no snapshot")
 
@@ -154,49 +169,53 @@ func snapshotPrefix(session string) (string, error) {
 //
 // An error does not always mean that nothing became visible: a manifest that
 // reached one replica and not another is a complete snapshot.
-func Save(ctx context.Context, st *store.Store, d crypt.Domain, m Manifest, idx Index) error {
+func Save(ctx context.Context, st *store.Store, d crypt.Domain, m Manifest, idx Index) (Ref, error) {
 	prefix, err := snapshotPrefix(m.Session)
 	if err != nil {
-		return fmt.Errorf("save snapshot: %w", err)
+		return Ref{}, fmt.Errorf("save snapshot: %w", err)
 	}
 	// Latest passes over other names.
 	if _, ok := idTime(m.ID); !ok {
-		return fmt.Errorf("save snapshot: %q is not a snapshot ID", m.ID)
+		return Ref{}, fmt.Errorf("save snapshot: %q is not a snapshot ID", m.ID)
 	}
 	if m.Parent != "" && m.ID <= m.Parent {
-		return fmt.Errorf("save snapshot %s: it does not sort after its parent %s", m.ID, m.Parent)
+		return Ref{}, fmt.Errorf("save snapshot %s: it does not sort after its parent %s", m.ID, m.Parent)
 	}
 	if err := checkIndexEntries(len(idx.Entries)); err != nil {
-		return fmt.Errorf("save snapshot %s: %w", m.ID, err)
+		return Ref{}, fmt.Errorf("save snapshot %s: %w", m.ID, err)
 	}
 	for _, e := range idx.Entries {
 		if err := checkFileChunks(e.Path, int64(len(e.Chunks))); err != nil {
-			return fmt.Errorf("save snapshot %s: %w", m.ID, err)
+			return Ref{}, fmt.Errorf("save snapshot %s: %w", m.ID, err)
 		}
 	}
 	if _, err := checkEntries(idx.Entries); err != nil {
-		return fmt.Errorf("save snapshot %s: %w", m.ID, err)
+		return Ref{}, fmt.Errorf("save snapshot %s: %w", m.ID, err)
 	}
 	data, err := json.Marshal(idx)
 	if err != nil {
-		return fmt.Errorf("save snapshot %s: encode index: %w", m.ID, err)
+		return Ref{}, fmt.Errorf("save snapshot %s: encode index: %w", m.ID, err)
 	}
 	if err := checkIndexBytes(int64(len(data))); err != nil {
-		return fmt.Errorf("save snapshot %s: %w", m.ID, err)
+		return Ref{}, fmt.Errorf("save snapshot %s: %w", m.ID, err)
 	}
 	if m.Index, _, err = st.PutBlob(store.Dip(ctx, store.ForIndex), d, bytes.NewReader(data)); err != nil {
-		return fmt.Errorf("save snapshot %s: index: %w", m.ID, err)
+		return Ref{}, fmt.Errorf("save snapshot %s: index: %w", m.ID, err)
 	}
-	if err := st.PutSealed(ctx, d, prefix+m.ID, m); err != nil {
-		return fmt.Errorf("save snapshot %s: manifest: %w", m.ID, err)
+	manifest, err := json.Marshal(m)
+	if err != nil {
+		return Ref{}, fmt.Errorf("save snapshot %s: encode manifest: %w", m.ID, err)
 	}
-	return nil
+	if err := st.PutSealed(ctx, d, prefix+m.ID, json.RawMessage(manifest)); err != nil {
+		return Ref{}, fmt.Errorf("save snapshot %s: manifest: %w", m.ID, err)
+	}
+	return Ref{ID: m.ID, Digest: store.Digest(manifest)}, nil
 }
 
-// Latest returns the session's newest snapshot, or ErrNoSnapshot. If the newest
-// cannot be read it fails: going back to an older one would silently lose work.
-func Latest(ctx context.Context, st *store.Store, d crypt.Domain, session string) (Manifest, Index, error) {
-	m, err := LatestManifest(ctx, st, d, session)
+// Read returns the snapshot that ref names. Without a digest it returns whatever
+// is stored under the ID, which a past host can have put there.
+func Read(ctx context.Context, st *store.Store, d crypt.Domain, session string, ref Ref) (Manifest, Index, error) {
+	m, _, err := ReadManifest(ctx, st, d, session, ref)
 	if err != nil {
 		return Manifest{}, Index{}, err
 	}
@@ -207,22 +226,47 @@ func Latest(ctx context.Context, st *store.Store, d crypt.Domain, session string
 	return m, idx, nil
 }
 
-// LatestManifest is Latest without reading the index, for a caller that wants to
-// look at an index too damaged to read.
+// ReadManifest is Read without the index, for a caller that wants to look at an
+// index too damaged to read. It returns the pinned ref of what it read.
+func ReadManifest(ctx context.Context, st *store.Store, d crypt.Domain, session string, ref Ref) (Manifest, Ref, error) {
+	prefix, err := snapshotPrefix(session)
+	if err != nil {
+		return Manifest{}, Ref{}, fmt.Errorf("read snapshot: %w", err)
+	}
+	if !ValidID(ref.ID) {
+		return Manifest{}, Ref{}, fmt.Errorf("read snapshot: %q is not a snapshot ID", ref.ID)
+	}
+	var m Manifest
+	digest, err := st.GetSealedAs(ctx, d, prefix+ref.ID, ref.Digest, &m)
+	if err == nil && (m.ID != ref.ID || m.Session != session) {
+		err = fmt.Errorf("its manifest is that of snapshot %q of session %q", m.ID, m.Session)
+	}
+	if err != nil {
+		return Manifest{}, Ref{}, fmt.Errorf("read snapshot %s of %q: %w", ref.ID, session, err)
+	}
+	return m, Ref{ID: ref.ID, Digest: digest}, nil
+}
+
+// Latest returns the session's newest snapshot, or ErrNoSnapshot. If the newest
+// cannot be read it fails: going back to an older one would silently lose work.
+// Nothing may be restored from what it says, as a past host can add snapshots:
+// see session.Book.
+func Latest(ctx context.Context, st *store.Store, d crypt.Domain, session string) (Manifest, Index, error) {
+	id, err := latestID(ctx, st, session)
+	if err != nil {
+		return Manifest{}, Index{}, err
+	}
+	return Read(ctx, st, d, session, Ref{ID: id})
+}
+
+// LatestManifest is Latest without reading the index.
 func LatestManifest(ctx context.Context, st *store.Store, d crypt.Domain, session string) (Manifest, error) {
 	id, err := latestID(ctx, st, session)
 	if err != nil {
 		return Manifest{}, err
 	}
-	var m Manifest
-	err = st.GetSealed(ctx, d, "snapshots/"+session+"/"+id, &m)
-	if err == nil && (m.ID != id || m.Session != session) {
-		err = fmt.Errorf("its manifest is that of snapshot %q of session %q", m.ID, m.Session)
-	}
-	if err != nil {
-		return Manifest{}, fmt.Errorf("read snapshot %s of %q: %w", id, session, err)
-	}
-	return m, nil
+	m, _, err := ReadManifest(ctx, st, d, session, Ref{ID: id})
+	return m, err
 }
 
 // LatestTime returns when the session's newest snapshot was taken, or
@@ -243,23 +287,42 @@ func ValidID(id string) bool {
 	return ok
 }
 
-func latestID(ctx context.Context, st *store.Store, session string) (string, error) {
+// Time returns when the snapshot with this ID was taken, as its ID has it.
+func Time(id string) time.Time {
+	at, _ := idTime(id)
+	return at
+}
+
+// IDs returns the IDs of the session's snapshots, the oldest first. It says
+// nothing about whether they can be read, or who made them.
+func IDs(ctx context.Context, st *store.Store, session string) ([]string, error) {
 	prefix, err := snapshotPrefix(session)
 	if err != nil {
-		return "", fmt.Errorf("find latest snapshot: %w", err)
+		return nil, fmt.Errorf("find snapshots: %w", err)
 	}
 	names, err := st.List(ctx, prefix)
 	if err != nil {
-		return "", fmt.Errorf("find latest snapshot of %q: %w", session, err)
+		return nil, fmt.Errorf("find the snapshots of %q: %w", session, err)
 	}
 	// Sorted, and so are IDs by age.
-	for i := len(names) - 1; i >= 0; i-- {
-		id := strings.TrimPrefix(names[i], prefix)
-		if _, ok := idTime(id); ok {
-			return id, nil
+	var ids []string
+	for _, name := range names {
+		if id := strings.TrimPrefix(name, prefix); ValidID(id) {
+			ids = append(ids, id)
 		}
 	}
-	return "", fmt.Errorf("session %q: %w", session, ErrNoSnapshot)
+	return ids, nil
+}
+
+func latestID(ctx context.Context, st *store.Store, session string) (string, error) {
+	ids, err := IDs(ctx, st, session)
+	if err != nil {
+		return "", err
+	}
+	if len(ids) == 0 {
+		return "", fmt.Errorf("session %q: %w", session, ErrNoSnapshot)
+	}
+	return ids[len(ids)-1], nil
 }
 
 // What Latest reads of an index at most, and so what Save stores: a rented host

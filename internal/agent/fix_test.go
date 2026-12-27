@@ -80,6 +80,28 @@ func latest(t *testing.T, h *harness) snapshot.Manifest {
 	return m
 }
 
+// someRef is one that is stored nowhere.
+var someRef = snapshot.Ref{ID: "20260102T030405Z-01020304", Digest: strings.Repeat("ab", 32)}
+
+// newest pins the newest snapshot, as home does. It reads past hookReads.
+func newest(t *testing.T, h *harness) snapshot.Ref {
+	t.Helper()
+	c := h.s.configured()
+	if c == nil {
+		return someRef
+	}
+	replicas, err := backend.Open(c.Replicas)
+	require.NoError(t, err)
+	st := store.New(replicas, nil, testPol)
+	id, _, err := snapshot.LatestTime(t.Context(), st, c.Session)
+	if err != nil {
+		return someRef
+	}
+	_, ref, err := snapshot.ReadManifest(t.Context(), st, c.Domain, c.Session, snapshot.Ref{ID: id})
+	require.NoError(t, err)
+	return ref
+}
+
 // assertClosed checks that nothing may build on what is on disk.
 func assertClosed(t *testing.T, c *Client) {
 	t.Helper()
@@ -231,7 +253,7 @@ func TestHalfARestoreClosesTheSession(t *testing.T) {
 		}
 		return nil
 	})
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, h)))
 	_, err := c.WaitState(t.Context(), "ready", wait)
 	require.ErrorContains(t, err, "gone")
 	entries, err := os.ReadDir(filepath.Join(h.root, "work"))
@@ -250,7 +272,7 @@ func TestHalfARestoreClosesTheSession(t *testing.T) {
 	assertClosed(t, c)
 	assert.Equal(t, saved, latest(t, next).ID)
 
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, next)))
 	waitState(t, c, "ready")
 	assert.Equal(t, "second file", h.read("work/b"))
 	require.NoError(t, c.StartJob(t.Context(), job.Spec{Command: []string{"true"}, Dir: t.TempDir()}))
@@ -272,7 +294,7 @@ func TestSavedSessionMustBeRestoredFirst(t *testing.T) {
 	s.NewSession = false
 	configure(t, c, s)
 	assertClosed(t, c)
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, h)))
 	waitState(t, c, "ready")
 	require.NoError(t, c.Snapshot(t.Context()))
 	require.Eventually(t, func() bool { return waitState(t, c, "ready").Snapshot != saved }, wait, tick)
@@ -372,11 +394,11 @@ func TestShutdownGivesUpOnAStubbornJob(t *testing.T) {
 func TestRefusalsKeepTheirKind(t *testing.T) {
 	h := newHarness(t)
 	c := h.serve(allowAll)
-	assert.ErrorIs(t, c.Restore(t.Context()), ErrNotConfigured)
+	assert.ErrorIs(t, c.Restore(t.Context(), someRef), ErrNotConfigured)
 	configure(t, c, newSettings(t))
 	assert.ErrorIs(t, c.ResumeJob(t.Context()), job.ErrNoJob)
 	dir := startJob(t, c, stubbornJob, time.Minute)
-	assert.ErrorIs(t, c.Restore(t.Context()), job.ErrRunning)
+	assert.ErrorIs(t, c.Restore(t.Context(), newest(t, h)), job.ErrRunning)
 	assert.ErrorIs(t, c.ResumeJob(t.Context()), job.ErrRunning)
 	require.Equal(t, http.StatusAccepted, status(t, c, "POST", "/v1/job/stop", ""))
 	assert.ErrorIs(t, c.Snapshot(t.Context()), ErrBusy)
@@ -449,7 +471,7 @@ func TestSecretsRefusedWhileRestoring(t *testing.T) {
 		<-release
 		return nil
 	})
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, h)))
 	err := c.PushSecrets(t.Context(), []SecretFile{secretFile("/root/.netrc", "x")})
 	assert.ErrorContains(t, err, "409")
 	assert.ErrorIs(t, err, ErrBusy)
@@ -574,7 +596,7 @@ func TestRecordWriteKeepsANewerSnapshotID(t *testing.T) {
 		r.Own = true
 		go func() {
 			defer close(set)
-			h.s.setSnapshot(id, nil)
+			h.s.setSnapshot(snapshot.Ref{ID: id}, nil)
 		}()
 		// Long enough for it to happen now, if nothing holds it back.
 		select {
@@ -660,7 +682,7 @@ func TestStatusSaysWhenARestoreIsNeeded(t *testing.T) {
 	assert.True(t, waitState(t, c, "idle").NeedsRestore)
 
 	h.hookReads(failAfter(2))
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, h)))
 	_, err := c.WaitState(t.Context(), "ready", wait)
 	require.Error(t, err)
 	next := h.restarted()
@@ -670,7 +692,7 @@ func TestStatusSaysWhenARestoreIsNeeded(t *testing.T) {
 	assert.True(t, st.NeedsRestore, "an unfinished restore, before configure")
 
 	configure(t, c, s)
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, next)))
 	assert.False(t, waitState(t, c, "ready").NeedsRestore)
 }
 
@@ -703,7 +725,7 @@ func TestShutdownRefusesRestoreAndSnapshot(t *testing.T) {
 		_, err := os.Stat(filepath.Join(dir, "asked"))
 		return err == nil
 	}, wait, tick)
-	assert.ErrorContains(t, c.Restore(t.Context()), "shutting down")
+	assert.ErrorContains(t, c.Restore(t.Context(), newest(t, h)), "shutting down")
 	assert.ErrorContains(t, c.Snapshot(t.Context()), "shutting down")
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "save"), nil, 0o600))
 	<-stopped
@@ -754,4 +776,36 @@ func TestSettingsAreNotTakenWithoutAWorkFolder(t *testing.T) {
 	assert.ErrorContains(t, c.Configure(t.Context(), newSettings(t)), "work folder")
 	assert.Nil(t, h.s.configured())
 	assert.NoFileExists(t, h.s.statePath, "not noted as the session's own")
+}
+
+// The one asked for is restored even if a past host has added a later one, or has
+// put its own under the same ID.
+func TestOnlyThePinnedSnapshotIsRestored(t *testing.T) {
+	h := newHarness(t)
+	h.put("etc/os-release", "base")
+	c := h.serve(allowAll)
+	configure(t, c, newSettings(t))
+	h.put("work/a", "mine")
+	require.NoError(t, c.Snapshot(t.Context()))
+	mine := waitState(t, c, "ready").Saved()
+	require.Equal(t, newest(t, h), mine)
+
+	h.put("work/a", "forged")
+	require.NoError(t, c.Snapshot(t.Context()))
+	require.Eventually(t, func() bool { return waitState(t, c, "ready").Snapshot != mine.ID }, wait, tick)
+	forged := latest(t, h)
+
+	require.NoError(t, c.Restore(t.Context(), mine))
+	assert.Equal(t, mine, waitState(t, c, "ready").Saved())
+	assert.Equal(t, "mine", h.read("work/a"))
+
+	conf := h.s.configured()
+	forged.ID = mine.ID
+	require.NoError(t, conf.store.PutSealed(t.Context(), conf.Domain, "snapshots/demo/"+mine.ID, forged))
+	require.NoError(t, c.Restore(t.Context(), mine))
+	_, err := c.WaitState(t.Context(), "ready", wait)
+	require.ErrorContains(t, err, "no valid copy")
+	assert.Equal(t, "mine", h.read("work/a"))
+
+	assert.ErrorContains(t, c.Restore(t.Context(), snapshot.Ref{ID: mine.ID}), "400")
 }

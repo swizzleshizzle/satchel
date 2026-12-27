@@ -241,6 +241,17 @@ If you don't trust the host, also sign out of the logins the session had, such a
 
 Bring rented sessions home **before** you update. Afterwards, restart the containers of the sessions that run here. A session goes on with the version that started it, and a version from before temporary keys refuses them with `secret_key is empty`. If a session is still away then, bring it home with the old binary.
 
+## When satchel asks about a snapshot
+
+Home notes each snapshot that it ordered as **confirmed**, and starts only that one. `satchel up demo` stops if there is a newer one that isn't confirmed, and prints two commands to choose from:
+
+- **A `satchel snapshot` or a move was cut off** at the time it names, for example by a reboot. The snapshot holds that work. Start it with `satchel up demo --accept <its id>`.
+- **You don't know of any.** Then someone with access to your storage may have added it, such as the owner of a machine you rented. Start the confirmed one with `satchel up demo --accept <the confirmed id>`. satchel doesn't ask about the other one again. [Replace the storage key](#after-a-rental) too.
+
+A session from before satchel confirmed snapshots gets its newest one confirmed by the first `up`, `move` or `snapshot`. `up` and `move` say so.
+
+If the confirmed snapshot is missing or damaged, `up` stops as well. It names others that you can start with `--accept`, without the work done after them.
+
 ## When a move goes wrong
 
 **A move goes on without its terminal.** If you close the window or lose the connection, it continues. It writes a log on the home machine, in `~/.satchel/logs/move-<name>-<time>.log`.

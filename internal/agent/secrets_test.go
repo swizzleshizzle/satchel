@@ -63,7 +63,7 @@ func TestConfiguredSecretFilesAreNotSaved(t *testing.T) {
 	check(saved(t, next, c))
 
 	// Nor does a restore take it away.
-	require.NoError(t, c.Restore(t.Context()))
+	require.NoError(t, c.Restore(t.Context(), newest(t, next)))
 	waitState(t, c, "ready")
 	assert.Equal(t, "hush", h.read(ownSecret))
 }

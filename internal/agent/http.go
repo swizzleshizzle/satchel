@@ -12,6 +12,7 @@ import (
 
 	"satchel/internal/compat"
 	"satchel/internal/job"
+	"satchel/internal/snapshot"
 )
 
 // The control API.
@@ -42,7 +43,7 @@ func (s *Server) guarded(may access) http.Handler {
 	mux.HandleFunc("GET /v1/secrets", s.needConfigured(s.handleFetchSecrets))
 	for path, h := range map[string]http.HandlerFunc{
 		"/v1/secrets":    s.handleSecrets,
-		"/v1/restore":    s.accept(s.restore),
+		"/v1/restore":    s.handleRestore,
 		"/v1/snapshot":   s.accept(s.snapshotNow),
 		"/v1/promote":    s.handlePromote,
 		"/v1/job/start":  s.handleStart,
@@ -115,6 +116,20 @@ func (s *Server) accept(begin func() error) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		s.done(w, http.StatusAccepted, begin())
 	}
+}
+
+// handleRestore takes only a pinned snapshot: which one is the newest is nothing
+// that the storage can be asked, as a past host can add some.
+func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
+	var ref snapshot.Ref
+	if !s.decode(w, r, maxBody, &ref) {
+		return
+	}
+	if !ref.Pinned() {
+		s.refuse(w, http.StatusBadRequest, errors.New("the request does not say which snapshot to restore"))
+		return
+	}
+	s.done(w, http.StatusAccepted, s.restore(ref))
 }
 
 type arrivedKey struct{}

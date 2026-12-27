@@ -132,7 +132,8 @@ func runMove(ctx context.Context, h home, name string, o moveOptions) (err error
 		return err
 	}
 	defer done()
-	stored := move.Stored{Store: h.store, Domain: h.domain}
+	stored := move.Stored{Store: h.store, Domain: h.domain, Book: h.book,
+		Warn: func(line string) { fmt.Fprintln(h.errOut, line) }}
 	h.warnStrays(ctx, log, name, stored, h.rentals)
 
 	m := &move.Mover{

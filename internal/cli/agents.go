@@ -70,11 +70,15 @@ func (h home) refresh(ctx context.Context, a sessionAgent, name, holder string) 
 		replicas = move.HostReplicas(h.config.Replicas)
 	}
 	if image == "" {
-		m, err := snapshot.LatestManifest(ctx, h.store, d, name)
+		look, err := h.book.Look(ctx, name)
 		// Never saved, so there is nothing to say which image it was made from.
 		if errors.Is(err, snapshot.ErrNoSnapshot) {
 			return nil
 		}
+		if err != nil {
+			return err
+		}
+		m, _, err := snapshot.ReadManifest(ctx, h.store, d, name, look.Snapshot)
 		if err != nil {
 			return err
 		}

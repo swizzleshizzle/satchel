@@ -23,6 +23,7 @@ import (
 	"satchel/internal/proof"
 	"satchel/internal/runtime"
 	"satchel/internal/session"
+	"satchel/internal/snapshot"
 	"satchel/internal/starts"
 	"satchel/internal/store"
 )
@@ -90,6 +91,7 @@ type world struct {
 	devices    map[string]*machine // tailnet devices by name
 	latest     string              // ID of the newest snapshot
 	saves      int
+	confirmed  snapshot.Ref
 
 	ran        bool // whether the job ran before the move
 	room       int64
@@ -110,6 +112,8 @@ type world struct {
 	gets       int    // how often an instance was asked about
 	restoredAs string // the ID the restoring agent reports, if not the newest
 }
+
+func digestOf(id string) string { return "digest of " + id }
 
 func newWorld(t *testing.T) *world {
 	t.Helper()
@@ -642,7 +646,16 @@ func (data) Keys(name string) (crypt.Domain, error) {
 }
 func (d data) Room(ctx context.Context) (int64, error)     { return d.w.room, d.w.event(ctx, "room") }
 func (d data) Disks(context.Context) ([]store.Disk, error) { return d.w.disks, nil }
-func (d data) Latest(context.Context, string) (Saved, error) {
+func (d data) Confirm(ctx context.Context, _ string, ref snapshot.Ref, from string) error {
+	err := d.w.event(ctx, "confirm")
+	if err == nil {
+		assert.Equal(d.w.t, image, from)
+		assert.Equal(d.w.t, digestOf(d.w.latest), ref.Digest)
+		d.w.confirmed = ref
+	}
+	return err
+}
+func (d data) Confirmed(context.Context, string) (Saved, error) {
 	return Saved{Image: image, Size: d.w.size}, nil
 }
 func (d data) WarnStorage(context.Context) {}
@@ -764,7 +777,8 @@ func (p *peer) Configure(ctx context.Context, s agent.Settings) error {
 	p.w.settings[p.name], x.holder = s, s.Holder
 	return nil
 }
-func (p *peer) Restore(ctx context.Context) error {
+func (p *peer) Restore(ctx context.Context, ref snapshot.Ref) error {
+	assert.Equal(p.w.t, p.w.confirmed, ref, "only what is confirmed is restored")
 	x, err := p.ask(ctx, "restore")
 	if err == nil {
 		p.w.mu.Lock()
@@ -792,7 +806,7 @@ func (p *peer) WaitState(ctx context.Context, want string, _ time.Duration) (age
 	if err != nil {
 		return agent.Status{}, err
 	}
-	return agent.Status{State: want, Snapshot: x.snapshot, NotSaved: p.w.notSaved, LeftOut: p.w.leftOut}, nil
+	return agent.Status{State: want, Snapshot: x.snapshot, Digest: digestOf(x.snapshot), NotSaved: p.w.notSaved, LeftOut: p.w.leftOut}, nil
 }
 func (p *peer) StopJob(ctx context.Context) (bool, error) {
 	x, err := p.ask(ctx, "stop")
