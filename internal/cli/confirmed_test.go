@@ -118,8 +118,11 @@ func TestUpSaysThatTheConfirmedSnapshotIsGone(t *testing.T) {
 	err := r.accept("")
 	require.ErrorContains(t, err, mine.ID)
 	assert.ErrorContains(t, err, "not in the storage any more")
-	assert.ErrorContains(t, err, older.ID)
+	assert.ErrorContains(t, err, "older one by itself. There are "+older.ID)
+	assert.NotContains(t, err.Error(), "newer ones")
 	assert.Empty(t, r.events)
+	added := r.saveAs("img", mine.ID)
+	assert.ErrorContains(t, r.accept(""), "never confirmed ("+added.ID+")")
 	require.NoError(t, r.accept(older.ID))
 	assert.Equal(t, []snapshot.Ref{older}, r.restored)
 }

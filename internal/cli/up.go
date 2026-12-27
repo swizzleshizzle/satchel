@@ -164,12 +164,17 @@ func runUp(ctx context.Context, h home, name string, takeOver bool, image, accep
 func (h home) choose(ctx context.Context, name, accept string, d crypt.Domain) (snapshot.Manifest, snapshot.Ref, error) {
 	var none snapshot.Manifest
 	other := func(look session.Look, err error) error {
-		ids := slices.DeleteFunc(slices.Clone(look.All), func(id string) bool { return id == look.Snapshot.ID })
-		if len(ids) == 0 {
-			return err
+		newer := func(id string) bool { return id > look.Snapshot.ID }
+		older := slices.DeleteFunc(slices.Clone(look.All), func(id string) bool { return id >= look.Snapshot.ID })
+		if len(older) > 0 {
+			err = fmt.Errorf("%w\nsatchel does not go back to an older one by itself. There are %s: `satchel up %s --accept <id>` "+
+				"starts one, without the work done after it", err, session.Newest(older), name)
 		}
-		return fmt.Errorf("%w\nsatchel does not go back to another one by itself. There are others (%s): "+
-			"`satchel up %s --accept <id>` starts one, without the work done after it", err, session.Newest(ids), name)
+		if i := slices.IndexFunc(look.All, newer); i >= 0 {
+			err = fmt.Errorf("%w\nThere are also newer ones that were never confirmed (%s). Someone with access to the storage "+
+				"may have added them: accept one only if you know that a save was cut off then", err, session.Newest(look.All[i:]))
+		}
+		return err
 	}
 	if accept != "" {
 		all, err := snapshot.IDs(ctx, h.store, name)
