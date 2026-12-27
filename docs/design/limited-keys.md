@@ -56,6 +56,8 @@ Tests against R2 on 2026-12-27 showed:
 
 ## Part 2: signed snapshots
 
+**There is a simpler plan for this part: [home confirms each snapshot](confirmed-snapshots.md).**
+
 Encryption shows that a snapshot was made by someone with the session's keys. A past host has those. A signature would show which machine made it.
 
 - Each agent makes an Ed25519 key when it starts. Home fetches the public key over the connection on which the agent has proved who it is, and records it with the instance and the time.
