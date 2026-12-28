@@ -646,8 +646,8 @@ func TestSnapshotSaysWhatItFoundInTheStorage(t *testing.T) {
 	r.lease("local")
 	r.found = agent.ReadBack{Repaired: 2, Failed: 1, Why: &agent.Failure{Message: "archived"}}
 	require.NoError(t, runSnapshot(context.Background(), r.h, "demo", false))
-	assert.Contains(t, r.errOut.String(), "Repaired 2 damaged copies")
-	assert.Contains(t, r.errOut.String(), "1 copies in the storage could not be checked or repaired")
+	assert.Contains(t, r.errOut.String(), "that were repaired: 2.")
+	assert.Contains(t, r.errOut.String(), "could not be checked or repaired: 1.")
 	assert.Contains(t, r.errOut.String(), "archived")
 
 	r = newRig(t)
@@ -655,7 +655,7 @@ func TestSnapshotSaysWhatItFoundInTheStorage(t *testing.T) {
 	r.found = agent.ReadBack{Repaired: 2}
 	r.fail["wait ready"] = errors.New("no")
 	require.Error(t, runSnapshot(context.Background(), r.h, "demo", false))
-	assert.Contains(t, r.errOut.String(), "Repaired 2 damaged copies", "the next save will not find them")
+	assert.Contains(t, r.errOut.String(), "that were repaired: 2.", "the next save will not find them")
 }
 
 func TestSnapshotWithAnOlderAgentSaysThatNothingWasChecked(t *testing.T) {

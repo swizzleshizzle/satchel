@@ -237,11 +237,11 @@ func (r *ReadBack) Notes() []string {
 	}
 	var notes []string
 	if r.Repaired > 0 {
-		notes = append(notes, fmt.Sprintf("Repaired %d damaged copies in the storage. If you rented from someone you don't trust, "+
+		notes = append(notes, fmt.Sprintf("Damaged copies in the storage that were repaired: %d. If you rented from someone you don't trust, "+
 			"they may have done the damage: replace the storage key", r.Repaired))
 	}
 	if r.Failed > 0 {
-		notes = append(notes, fmt.Sprintf("WARNING: %d copies in the storage could not be checked or repaired, so a restore may fail. "+
+		notes = append(notes, fmt.Sprintf("WARNING: copies in the storage that could not be checked or repaired: %d. A restore may fail. "+
 			"The first: %v", r.Failed, r.Why.Err()))
 	}
 	return notes
