@@ -43,7 +43,7 @@ func TestSnapshotReadBackRepairsWhatHasNotChanged(t *testing.T) {
 	// As before: a save only looks whether the data is there.
 	require.NoError(t, c.Snapshot(t.Context()))
 	quick := waitState(t, c, "ready")
-	assert.Zero(t, quick.Repaired)
+	assert.Nil(t, quick.ReadBack, "it was not asked to")
 	_, _, err = snapshot.Read(t.Context(), conf.store, conf.Domain, "demo", quick.Saved())
 	require.ErrorIs(t, err, store.ErrCorrupt)
 	require.NoError(t, c.Restore(t.Context(), quick.Saved()))
@@ -53,13 +53,14 @@ func TestSnapshotReadBackRepairsWhatHasNotChanged(t *testing.T) {
 	require.NoError(t, c.SnapshotReadBack(t.Context()))
 	good := waitState(t, c, "ready")
 	assert.NotEqual(t, quick.Snapshot, good.Snapshot)
-	assert.Positive(t, good.Repaired)
-	assert.Contains(t, good.RepairedNote(), "damaged")
+	require.NotNil(t, good.ReadBack)
+	assert.Positive(t, good.ReadBack.Repaired)
+	assert.Zero(t, good.ReadBack.Failed)
 	require.NoError(t, os.Remove(filepath.Join(h.root, "work/a")))
 	require.NoError(t, c.Restore(t.Context(), good.Saved()))
 	waitState(t, c, "ready")
 	assert.Equal(t, "precious", h.read("work/a"))
 
 	require.NoError(t, c.SnapshotReadBack(t.Context()))
-	assert.Empty(t, waitState(t, c, "ready").RepairedNote(), "only of the last save")
+	assert.Equal(t, &ReadBack{}, waitState(t, c, "ready").ReadBack, "only of the last save")
 }

@@ -10,7 +10,6 @@ import (
 
 	"satchel/internal/compute"
 	"satchel/internal/starts"
-	"satchel/internal/store"
 )
 
 // Undoing a move that failed.
@@ -61,7 +60,7 @@ func (v *toVast) rollBack(ctx context.Context, cause error) error {
 	if stopped {
 		err = fmt.Errorf("interrupted: move %q to vast was stopped while it tried to %s: %w", v.name, v.step, cause)
 	}
-	if errors.Is(cause, store.ErrCorrupt) {
+	if v.damaged {
 		err = fmt.Errorf("%w\nData of the session is damaged in the storage. `satchel snapshot %s` stores it again from the "+
 			"files here; then move again", err, v.name)
 	}

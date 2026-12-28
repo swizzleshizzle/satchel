@@ -16,6 +16,7 @@ import (
 	"satchel/internal/session"
 	"satchel/internal/snapshot"
 	"satchel/internal/starts"
+	"satchel/internal/store"
 )
 
 const (
@@ -45,6 +46,7 @@ type toVast struct {
 	disk         int
 
 	wasRunning, pauseTried, minted, unclear bool
+	damaged                                 bool // the restore on the host failed on damaged data
 	// leaseTried is that the lease write failed, maybe part way.
 	leaseTried bool
 	query      compute.Need
@@ -246,6 +248,7 @@ func (v *toVast) setUpHost(ctx context.Context, secrets secretFiles) error {
 		return err
 	}
 	st, err := v.host.WaitState(ctx, "ready", restoreWait)
+	v.damaged = errors.Is(err, store.ErrCorrupt)
 	if err != nil {
 		return err
 	}

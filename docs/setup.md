@@ -195,7 +195,7 @@ satchel run demo -- python /work/finetune/train.py --out /work/ckpt   # start th
 ssh root@satchel-demo tail -f /work/.satchel/job.log                  # follow it
 satchel stop demo                                                     # save and exit
 satchel run demo                                                      # start the saved job again
-satchel snapshot demo                                                 # save the files now, and repair damaged copies
+satchel snapshot demo                                                 # save the files now, and repair damaged copies (--quick: only save)
 satchel check demo                                                    # verify every copy, repair what it can
 satchel ls                                                            # sessions, where they run, storage used
 ```
@@ -256,7 +256,15 @@ Home notes each snapshot that it ordered as **confirmed**, and starts only that 
 
 If the confirmed snapshot is missing or damaged, `up` stops as well, and names others that you can start with `--accept`, without the work done after them. A session that still runs on a rented machine can come home without that snapshot, as a move saves it anew.
 
-**If stored data is damaged but the session still has its files**, here or on a rented machine, `satchel snapshot demo` repairs it. It reads what is stored of the session and stores damaged pieces again, also those of files that haven't changed. The job goes on meanwhile, but `run`, `stop` and moves of the session have to wait. Every `satchel snapshot` reads this way, so it takes at least as long as downloading what is stored of the session. On a rented machine that is traffic, which Vast bills per GB. A move home does this by itself if the restore finds damage. If that doesn't help, the session stays on the rented machine: [replace the storage key](#after-a-rental), as a past host may still be damaging the data, then move again, or copy your work home with `scp`.
+**If stored data is damaged but the session still has its files**, here or on a rented machine, `satchel snapshot demo` repairs it. It reads what is stored of the session and stores damaged pieces again, also those of files that haven't changed. The job goes on meanwhile, but `run`, `stop` and moves of the session have to wait.
+
+Every `satchel snapshot` reads this way, so it takes at least as long as downloading what is stored of the session. **That can cost money:** Vast bills a rented machine's traffic per GB, and Amazon S3 and Azure bill downloads. Cloudflare R2 doesn't. `satchel snapshot demo --quick` only saves what is new.
+
+A move home repairs by itself if the restore finds damage. If that doesn't help, the session stays on the rented machine: [replace the storage key](#after-a-rental), as a past host may still be damaging the data, then move again, or copy your work home with `scp`.
+
+A move to Vast does not. If the restore there finds damage it is rolled back, and you have paid for a few minutes: run `satchel snapshot demo` and move again.
+
+If a piece can't be read or replaced, the snapshot is saved all the same, with a warning. A bucket over its cap takes no snapshot at all, also if a past host filled it with oversized pieces: delete those by hand.
 
 ## When a move goes wrong
 

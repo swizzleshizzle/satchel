@@ -63,6 +63,7 @@ func runCheck(ctx context.Context, out, errOut io.Writer, b session.Book, d cryp
 	}
 	id := look.Snapshot.ID
 	if look.Missing() {
+		printRepairHint(errOut, name)
 		return errors.Join(fmt.Errorf("the confirmed snapshot %s of %q is not in the storage any more", id, name),
 			saveRecord(ctx, out, st, d, name, session.HealthRecord{Snapshot: id, Unreadable: true}))
 	}
@@ -75,6 +76,7 @@ func runCheck(ctx context.Context, out, errOut io.Writer, b session.Book, d cryp
 		// Every replica answered and none has a manifest that can be read. One
 		// that did not answer gives another error, which is not damage.
 		if errors.Is(err, store.ErrCorrupt) {
+			printRepairHint(errOut, name)
 			return errors.Join(err, saveRecord(ctx, out, st, d, name, session.HealthRecord{Snapshot: id, Unreadable: true}))
 		}
 	}
@@ -111,6 +113,7 @@ func runCheck(ctx context.Context, out, errOut io.Writer, b session.Book, d cryp
 			return fmt.Errorf("%w; `satchel ls` may still show an older result", manifestErr)
 		}
 	case manifest.Valid == 0:
+		printRepairHint(errOut, name)
 		return errors.Join(fmt.Errorf("read snapshot %s of %q: %w", m.ID, name, store.ErrCorrupt),
 			saveRecord(ctx, out, st, d, name, session.HealthRecord{Snapshot: m.ID, Unreadable: true}))
 	default:
@@ -127,9 +130,14 @@ func runCheck(ctx context.Context, out, errOut io.Writer, b session.Book, d cryp
 	} else {
 		printLostFiles(errOut, idx, found.Lost)
 	}
-	fmt.Fprintf(errOut, "If the session still has these files, `satchel snapshot %s` stores them again.\n", name)
+	printRepairHint(errOut, name)
 	return errors.Join(fmt.Errorf("%d of %d chunks are lost: snapshot %s of %q cannot be fully restored",
 		health.Lost, health.Chunks, id, name), manifestErr, saveErr)
+}
+
+// printRepairHint says what helps against any damage, while there is a session.
+func printRepairHint(w io.Writer, name string) {
+	fmt.Fprintf(w, "If the session still exists, `satchel snapshot %s` saves it again and repairs this.\n", name)
 }
 
 // saveRecord dates a result, keeps it and prints it. It is printed even if it

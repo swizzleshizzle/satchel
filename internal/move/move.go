@@ -213,7 +213,8 @@ func (m *Mover) save(ctx context.Context, a AgentAPI, name, image string) (snaps
 // repair is save, but that damaged data in the storage is stored again from the
 // session's files. The status says how much was.
 func (m *Mover) repair(ctx context.Context, a AgentAPI, name, image string) (agent.Status, error) {
-	m.say("Data in the storage is damaged. Checking it and storing it again from the session's files...")
+	m.say("Data in the storage is damaged. Checking it and storing it again from the session's files. This can take as long " +
+		"as downloading the session...")
 	return m.saveWith(ctx, a.SnapshotReadBack, a, name, image)
 }
 
@@ -229,7 +230,7 @@ func (m *Mover) saveWith(ctx context.Context, begin func(context.Context) error,
 	}
 	// After a failure too: a full replica is a likely cause.
 	m.Data.WarnStorage(ctx)
-	if note := st.RepairedNote(); err == nil && note != "" {
+	for _, note := range st.ReadBack.Notes() {
 		m.say("%s", note)
 	}
 	if warning := st.NotSavedWarning(); err == nil && warning != "" {

@@ -62,7 +62,7 @@ func TestCommandsFinishAnUnfinishedRollback(t *testing.T) {
 	for name, run := range map[string]func(r *rig) error{
 		"run":      func(r *rig) error { return runJob(ctx, r.h, "demo", job.Spec{}) },
 		"stop":     func(r *rig) error { return runStop(ctx, r.h, "demo") },
-		"snapshot": func(r *rig) error { return runSnapshot(ctx, r.h, "demo") },
+		"snapshot": func(r *rig) error { return runSnapshot(ctx, r.h, "demo", false) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, destroyed := leftover(t)
@@ -129,7 +129,7 @@ func TestSnapshotKeepsTheContainersLocalReplicas(t *testing.T) {
 	r.lease("local")
 	r.state = runtime.State{Status: "running", Image: "img:1"}
 	r.h.config.Replicas[0].Path = t.TempDir()
-	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo", false))
 	require.Len(t, r.settings, 1)
 	var paths []string
 	for _, c := range r.settings[0].Replicas {

@@ -31,7 +31,7 @@ func TestOneCommandPerSessionAtATime(t *testing.T) {
 		// A job or a snapshot that a move does not know of would be lost to it.
 		"run":      func() error { return runJob(context.Background(), r.h, "demo", job.Spec{}) },
 		"stop":     func() error { return runStop(context.Background(), r.h, "demo") },
-		"snapshot": func() error { return runSnapshot(context.Background(), r.h, "demo") },
+		"snapshot": func() error { return runSnapshot(context.Background(), r.h, "demo", false) },
 		"move": func() error {
 			r.h.rentals = &rentals{}
 			return runMove(context.Background(), r.h, "demo", moveOptions{to: "vast"})

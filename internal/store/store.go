@@ -91,7 +91,7 @@ const (
 	rereadAfter = 100_000_000
 	usageTries  = 3
 	// sharedSlots suits a far away replica. A chunk can be 8 MiB, and is held
-	// twice while it is sealed.
+	// twice while it is sealed, and three times while a stored copy is read back.
 	sharedSlots = 16
 )
 
@@ -469,48 +469,86 @@ func (s *Store) claim(ctx context.Context, id crypt.ID) (done func(), err error)
 
 type readBack struct{}
 
-// goodChunks are those that every replica is known to have a good copy of.
-type goodChunks struct {
-	mu  sync.Mutex
-	ids map[crypt.ID]bool
+// readTries is how often ReadBack reads a copy, as a download can break off.
+const readTries = 3
+
+// Reading is what one save with ReadBack has found.
+type Reading struct {
+	mu       sync.Mutex
+	done     map[crypt.ID]bool // chunks that need no second look
+	repaired int64
+	failed   int64
+	why      error
 }
 
-func (g *goodChunks) has(id crypt.ID) bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.ids[id]
+// Repaired is how many damaged copies have been stored again.
+func (r *Reading) Repaired() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.repaired
 }
 
-func (g *goodChunks) add(id crypt.ID) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.ids[id] = true
+// Failed is how many copies are there but could not be read, or are damaged and
+// could not be replaced, and why the first of them could not.
+func (r *Reading) Failed() (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.failed, r.why
+}
+
+func (r *Reading) isDone(id crypt.ID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.done[id]
+}
+
+func (r *Reading) finish(id crypt.ID, repaired int64, failed []error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.done[id] = true
+	r.repaired += repaired
+	r.failed += int64(len(failed))
+	if r.why == nil && len(failed) > 0 {
+		r.why = failed[0]
+	}
 }
 
 // ReadBack returns a context with which PutChunk reads the copies that are stored
-// already, and replaces the bad ones, instead of only looking whether there are
-// any. This costs a download of all that is stored of what is put, once for each
-// chunk.
-func ReadBack(ctx context.Context) context.Context {
-	return context.WithValue(ctx, readBack{}, &goodChunks{ids: map[crypt.ID]bool{}})
+// already, and replaces the damaged ones, instead of only looking whether there
+// are any. This costs a download of all that is stored of what is put, once for
+// each chunk. A copy that cannot be read or replaced does not fail the save, which
+// is then no worse than one without this: see Failed.
+func ReadBack(ctx context.Context) (context.Context, *Reading) {
+	r := &Reading{done: map[crypt.ID]bool{}}
+	return context.WithValue(ctx, readBack{}, r), r
 }
 
-// look says whether r has the chunk, and whether what it has is damaged, which it
-// only knows if the copy is to be read.
-func look(ctx context.Context, r backend.Backend, d crypt.Domain, id crypt.ID, read bool) (there, damaged bool, err error) {
-	if !read {
-		there, err = r.Exists(ctx, chunkName(id))
-		return there, false, err
+// look says whether r has the chunk. If the copy is to be read it also says whether
+// that is damaged, or in unread why it could not be read though it is there.
+func look(ctx context.Context, r backend.Backend, d crypt.Domain, id crypt.ID, read bool) (there, damaged bool, unread, err error) {
+	name := chunkName(id)
+	for range readTries {
+		if !read {
+			break
+		}
+		var sealed []byte
+		sealed, unread = readCopy(ctx, r, name)
+		if errors.Is(unread, backend.ErrNotFound) {
+			return false, false, nil, nil
+		}
+		if unread == nil {
+			_, ok := openChunk(d, id, sealed)
+			return true, !ok, nil, nil
+		}
+		if ctx.Err() != nil {
+			return false, false, nil, unread
+		}
 	}
-	sealed, err := readCopy(ctx, r, chunkName(id))
-	if errors.Is(err, backend.ErrNotFound) {
-		return false, false, nil
+	there, err = r.Exists(ctx, name)
+	if err != nil || !there {
+		return false, false, nil, err
 	}
-	if err != nil {
-		return false, false, err
-	}
-	_, ok := openChunk(d, id, sealed)
-	return true, !ok, nil
+	return true, false, unread, nil
 }
 
 // PutChunk stores plain on every replica that lacks it and returns its ID. A
@@ -523,32 +561,52 @@ func (s *Store) PutChunk(ctx context.Context, d crypt.Domain, plain []byte) (cry
 		return crypt.ID{}, fmt.Errorf("store chunk %s: %w", id, err)
 	}
 	defer done()
-	good, read := ctx.Value(readBack{}).(*goodChunks)
-	if read && good.has(id) {
+	reading, read := ctx.Value(readBack{}).(*Reading)
+	if read && reading.isDone(id) {
 		return id, nil
 	}
-	var bad []backend.Backend
-	var repairs int64
+	var missing, damaged []backend.Backend
+	var failed []error
 	for _, r := range s.replicas {
-		there, damaged, err := look(ctx, r, d, id, read)
-		if err != nil {
+		there, bad, unread, err := look(ctx, r, d, id, read)
+		switch {
+		case err != nil:
 			return crypt.ID{}, fmt.Errorf("store chunk %s: %w", id, err)
-		}
-		if damaged {
-			repairs++
-		}
-		if !there || damaged {
-			bad = append(bad, r)
+		case !there:
+			missing = append(missing, r)
+		case bad:
+			damaged = append(damaged, r)
+		case unread != nil:
+			failed = append(failed, fmt.Errorf("read chunk %s: %w", id, unread))
 		}
 	}
-	if len(bad) > 0 {
-		if err := s.write(ctx, name, d.Seal(crypt.ChunkPlace(id), plain), bad...); err != nil {
+	if len(missing)+len(damaged) == 0 {
+		if read {
+			reading.finish(id, 0, failed)
+		}
+		return id, nil
+	}
+	sealed := d.Seal(crypt.ChunkPlace(id), plain)
+	if len(missing) > 0 {
+		if err := s.write(ctx, name, sealed, missing...); err != nil {
 			return crypt.ID{}, fmt.Errorf("store chunk %s: %w", id, err)
 		}
-		s.repaired.Add(repairs)
+	}
+	var repaired int64
+	for _, r := range damaged {
+		err := s.write(ctx, name, sealed, r)
+		if ctx.Err() != nil {
+			return crypt.ID{}, fmt.Errorf("store chunk %s: %w", id, errors.Join(err, ctx.Err()))
+		}
+		if err != nil {
+			failed = append(failed, fmt.Errorf("replace a damaged copy: %w", err))
+			continue
+		}
+		repaired++
+		s.repaired.Add(1)
 	}
 	if read {
-		good.add(id)
+		reading.finish(id, repaired, failed)
 	}
 	return id, nil
 }

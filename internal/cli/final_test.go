@@ -26,7 +26,7 @@ func commands(ctx context.Context) map[string]func(*rig) error {
 	return map[string]func(*rig) error{
 		"run":      func(r *rig) error { return runJob(ctx, r.h, "demo", job.Spec{}) },
 		"stop":     func(r *rig) error { return runStop(ctx, r.h, "demo") },
-		"snapshot": func(r *rig) error { return runSnapshot(ctx, r.h, "demo") },
+		"snapshot": func(r *rig) error { return runSnapshot(ctx, r.h, "demo", false) },
 	}
 }
 
@@ -218,7 +218,7 @@ func TestSnapshotNeedsTheLease(t *testing.T) {
 	r.state = runtime.State{Status: "running", Image: "img:1"}
 	lease := filepath.Join(r.h.config.Replicas[0].Path, "sessions/demo/lease")
 	require.NoError(t, os.WriteFile(lease, []byte("damaged"), 0o600))
-	require.ErrorContains(t, runSnapshot(context.Background(), r.h, "demo"), "nothing was saved")
+	require.ErrorContains(t, runSnapshot(context.Background(), r.h, "demo", false), "nothing was saved")
 	assert.NotContains(t, r.events, "snapshot")
 	// Only what it saves depends on it.
 	require.NoError(t, runStop(context.Background(), r.h, "demo"))

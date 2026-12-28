@@ -50,7 +50,7 @@ func (s *Server) status() Status {
 	st := Status{
 		State: s.state, Snapshot: s.snapshot, Digest: s.digest, Error: s.lastError, Job: jobStatus, Stop: s.stopped,
 		Session: s.session, Hostname: s.hostname, Holder: s.holder, JobRuns: s.jobs.Runs(), NotSaved: s.notSaved,
-		Repaired: s.repaired,
+		ReadBack: s.readBack,
 		// Before configure nothing is known but what a restore left undone.
 		NeedsRestore: s.partial || s.conf != nil && s.mustRestore() != nil,
 	}
@@ -294,13 +294,19 @@ func (s *Server) apply(ctx context.Context, c *configuration, ref snapshot.Ref) 
 
 func (s *Server) snapshotNow(readBack bool) error {
 	return s.begin(stateSnapshotting, func(ctx context.Context, c *configuration) (string, error) {
+		var reading *store.Reading
 		if readBack {
-			ctx = store.ReadBack(ctx)
+			ctx, reading = store.ReadBack(ctx)
 		}
-		before := c.store.Repaired()
 		err := s.save(ctx, c)
+		// After a failure too: what it has found is still worth knowing.
+		var found *ReadBack
+		if reading != nil {
+			failed, why := reading.Failed()
+			found = &ReadBack{Repaired: reading.Repaired(), Failed: failed, Why: s.failure(why)}
+		}
 		s.mu.Lock()
-		s.repaired = c.store.Repaired() - before
+		s.readBack = found
 		s.mu.Unlock()
 		return ended(err)
 	}, nil)

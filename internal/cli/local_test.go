@@ -50,6 +50,8 @@ func (u unlistable) List(ctx context.Context, prefix string) ([]string, error) {
 
 // rig is a home machine with everything outside it faked.
 type rig struct {
+	found       agent.ReadBack // what a save finds in the storage
+	old         bool           // the agent is too old to look there
 	t           *testing.T
 	h           home
 	out, errOut bytes.Buffer
@@ -245,10 +247,18 @@ func (r *rig) Restore(_ context.Context, ref snapshot.Ref) error {
 	return r.event("restore")
 }
 func (r *rig) Snapshot(context.Context) error {
-	return errors.New("the snapshot command has the agent read what is stored")
+	return r.agentSaves("snapshot quick", nil)
 }
 func (r *rig) SnapshotReadBack(context.Context) error {
-	if err := r.event("snapshot"); err != nil {
+	found := &r.found
+	if r.old {
+		found = nil
+	}
+	return r.agentSaves("snapshot", found)
+}
+func (r *rig) agentSaves(event string, found *agent.ReadBack) error {
+	r.status.ReadBack = found
+	if err := r.event(event); err != nil {
 		return err
 	}
 	// As the real one, it notes the image it was told of.
@@ -616,17 +626,52 @@ func TestSnapshot(t *testing.T) {
 	r := newRig(t)
 	r.lease("local")
 	r.status = agent.Status{Job: job.Status{State: "exited"}}
-	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo", false))
 	assert.Equal(t, []string{"join", "snapshot", "wait ready", "leave"}, r.events)
 	assert.Equal(t, r.status.Snapshot+"\n", r.out.String())
+	assert.Equal(t, "Saving, and checking what is stored already (--quick leaves that out)...\n", r.errOut.String())
+}
+
+func TestSnapshotQuick(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo", true))
+	assert.Contains(t, r.events, "snapshot quick")
+	assert.NotContains(t, r.events, "snapshot")
 	assert.Empty(t, r.errOut.String())
+}
+
+func TestSnapshotSaysWhatItFoundInTheStorage(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	r.found = agent.ReadBack{Repaired: 2, Failed: 1, Why: &agent.Failure{Message: "archived"}}
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo", false))
+	assert.Contains(t, r.errOut.String(), "Repaired 2 damaged copies")
+	assert.Contains(t, r.errOut.String(), "1 copies in the storage could not be checked or repaired")
+	assert.Contains(t, r.errOut.String(), "archived")
+
+	r = newRig(t)
+	r.lease("local")
+	r.found = agent.ReadBack{Repaired: 2}
+	r.fail["wait ready"] = errors.New("no")
+	require.Error(t, runSnapshot(context.Background(), r.h, "demo", false))
+	assert.Contains(t, r.errOut.String(), "Repaired 2 damaged copies", "the next save will not find them")
+}
+
+func TestSnapshotWithAnOlderAgentSaysThatNothingWasChecked(t *testing.T) {
+	r := newRig(t)
+	r.lease("local")
+	r.old = true
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo", false))
+	assert.Contains(t, r.errOut.String(), "was not checked or repaired")
+	assert.Contains(t, r.errOut.String(), "restart satchel-demo")
 }
 
 func TestSnapshotWarnsWhileAJobRuns(t *testing.T) {
 	r := newRig(t)
 	r.lease("local")
 	r.status = agent.Status{Job: job.Status{State: "running"}}
-	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo", false))
 	assert.Contains(t, r.errOut.String(), "checkpoint")
 	assert.Contains(t, r.errOut.String(), "incomplete")
 }
@@ -640,7 +685,7 @@ func TestSnapshotWarnsOfFullStorage(t *testing.T) {
 			map[string]int64{"local": 100}, chunker.Pol(r.h.config.ChunkerPol))
 		require.NoError(t, os.WriteFile(replica+"/blob", make([]byte, 90), 0o600))
 		r.fail["wait ready"] = fail
-		err := runSnapshot(context.Background(), r.h, "demo")
+		err := runSnapshot(context.Background(), r.h, "demo", false)
 		assert.ErrorIs(t, err, fail)
 		assert.Contains(t, r.errOut.String(), "WARNING: local")
 	}
@@ -674,7 +719,7 @@ func TestRunAndStop(t *testing.T) {
 	for _, run := range []func() error{
 		func() error { return runJob(ctx, r.h, "Bad Name", spec) },
 		func() error { return runStop(ctx, r.h, "Bad Name") },
-		func() error { return runSnapshot(ctx, r.h, "Bad Name") },
+		func() error { return runSnapshot(ctx, r.h, "Bad Name", false) },
 	} {
 		r.events = nil
 		assert.ErrorContains(t, run(), "invalid session name")
@@ -876,7 +921,7 @@ func TestSnapshotWarnsIfAJobRanBeforeIt(t *testing.T) {
 	r := newRig(t)
 	r.lease("local")
 	r.now.Job.State, r.status.Job.State = "running", "exited"
-	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo", false))
 	assert.Contains(t, r.errOut.String(), "incomplete")
 }
 
@@ -885,7 +930,7 @@ func TestCommandsFailSoonWhenNobodyAnswers(t *testing.T) {
 	commands := map[string]func(*rig) error{
 		"run":      func(r *rig) error { return runJob(ctx, r.h, "demo", job.Spec{}) },
 		"stop":     func(r *rig) error { return runStop(ctx, r.h, "demo") },
-		"snapshot": func(r *rig) error { return runSnapshot(ctx, r.h, "demo") },
+		"snapshot": func(r *rig) error { return runSnapshot(ctx, r.h, "demo", false) },
 	}
 	for what, run := range commands {
 		r := newRig(t)
@@ -978,7 +1023,7 @@ func TestAContainerWithoutALeaseIsNotCalledNoSession(t *testing.T) {
 	for _, err := range []error{
 		runJob(context.Background(), r.h, "demo", job.Spec{}),
 		runStop(context.Background(), r.h, "demo"),
-		runSnapshot(context.Background(), r.h, "demo"),
+		runSnapshot(context.Background(), r.h, "demo", false),
 	} {
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "there is no session")

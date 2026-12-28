@@ -123,7 +123,7 @@ type Server struct {
 	snapshot  string
 	digest    string              // of snapshot, or "" if it is from before this start
 	notSaved  []string            // the files that snapshot lacks; replaced, never changed
-	repaired  int64               // what the last save has repaired
+	readBack  *ReadBack           // what the last save has read; replaced, never changed
 	partial   bool                // a restore has not finished
 	own       bool                // the tree here is the session's own
 	renamed   string              // the hostname a rename gave, if any

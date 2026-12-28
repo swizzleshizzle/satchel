@@ -30,10 +30,11 @@ type toLocal struct {
 	wasRunning       bool
 	remote, arriving AgentAPI
 	saved            snapshot.Ref // the snapshot to restore here
-	// checked is that the rented machine was asked to store damaged data again and
-	// has saved, and repaired how much it says it did.
-	checked  bool
-	repaired int64
+	// damaged is that a restore here failed on damaged data, savedAgain that the rented
+	// machine has then saved again, and readBack what it found, or nil if it is
+	// too old to look.
+	damaged, savedAgain bool
+	readBack            *agent.ReadBack
 	// stuck is why the lease could not be put back though it reads local, so
 	// that the move was finished instead; stranded that it reads otherwise.
 	stuck    error
@@ -194,14 +195,16 @@ func (l *toLocal) setUp(ctx context.Context) error {
 	l.step = "restore here"
 	m.say("Restoring here...")
 	st, err := l.restore(ctx)
-	// The rented machine still has the files, and nothing has changed them since.
+	// The rented machine still has the files. Whoever is logged in there can have
+	// changed some since: one deleted in between may come back here.
 	if errors.Is(err, store.ErrCorrupt) {
+		l.damaged = true
 		l.step = "store the damaged data again"
 		again, repairErr := m.repair(ctx, l.remote, l.name, l.image)
 		if repairErr != nil {
 			return errors.Join(err, repairErr)
 		}
-		l.checked, l.repaired = true, again.Repaired
+		l.savedAgain, l.readBack = true, again.ReadBack
 		l.saved, l.step = again.Saved(), "restore here"
 		m.say("Restoring here again...")
 		st, err = l.restore(ctx)
@@ -350,7 +353,7 @@ func (l *toLocal) rollBack(ctx context.Context, cause error) error {
 			"at its LimitGB. Raise limit_gb for that replica in the config (storage beyond your provider's free "+
 			"allowance may cost money), then move again", err)
 	}
-	if errors.Is(cause, store.ErrCorrupt) {
+	if l.damaged && errors.Is(cause, store.ErrCorrupt) {
 		err = fmt.Errorf("%w\nData of the session is damaged in the storage. The files are still on the rented machine. %s", err,
 			l.damageAdvice())
 	}
@@ -368,15 +371,17 @@ func (l *toLocal) rollBack(ctx context.Context, cause error) error {
 // damageAdvice says what to do about damaged data that kept the session from
 // being restored here.
 func (l *toLocal) damageAdvice() string {
+	const byHand = "copy the work home with scp before you end the machine"
 	switch {
-	case !l.checked:
+	case !l.savedAgain:
 		return "It could not be stored again, for the reason above: move again once that is solved"
-	case l.repaired == 0:
-		return "The agent there found nothing to store again. One that was started by an older satchel cannot: copy the work " +
-			"home with scp before you end the machine"
+	case l.readBack == nil:
+		return "The agent there cannot store it again, as it was started by an older satchel: " + byHand
+	case l.readBack.Failed > 0:
+		return "Not all of it could be stored again, as said above: once that is solved, move again, or " + byHand
 	}
-	return "It was stored again, but is damaged once more. Someone who still has a key to the storage may be doing that: " +
-		"replace the key, then move again, or copy the work home with scp before you end the machine"
+	return "It was stored again, but is damaged or gone once more. Someone who still has a key to the storage may be doing that: " +
+		"replace the key, then move again, or " + byHand
 }
 
 // handOver ends the rented machine and makes the container here the session.

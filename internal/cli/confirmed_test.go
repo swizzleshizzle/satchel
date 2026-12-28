@@ -33,7 +33,7 @@ func savedRig(t *testing.T) (*rig, snapshot.Ref) {
 	t.Helper()
 	r := newRig(t)
 	r.lease("local")
-	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo", false))
 	return r, r.status.Saved()
 }
 
@@ -134,7 +134,7 @@ func TestUpSaysThatTheConfirmedSnapshotIsGone(t *testing.T) {
 func TestASaveThatWasCutOffIsAskedAbout(t *testing.T) {
 	r, mine := savedRig(t)
 	r.fail["wait ready"] = context.Canceled
-	require.Error(t, runSnapshot(context.Background(), r.h, "demo"))
+	require.Error(t, runSnapshot(context.Background(), r.h, "demo", false))
 	r.fail = map[string]error{}
 	cut := r.status.Saved()
 	require.NotEqual(t, mine, cut)
@@ -154,7 +154,7 @@ func TestSnapshotOfAnOldAgentIsNotConfirmed(t *testing.T) {
 		return func(hostname string, _ proof.Known) sessionAgent { return oldAgent{named{r, hostname}} },
 			func() error { return nil }, nil
 	}
-	err := runSnapshot(context.Background(), r.h, "demo")
+	err := runSnapshot(context.Background(), r.h, "demo", false)
 	require.ErrorContains(t, err, "older version")
 	assert.ErrorContains(t, err, r.status.Snapshot)
 	assert.Equal(t, mine, r.counts().Snapshot)
@@ -328,7 +328,7 @@ func TestSnapshotRefusesAnotherImage(t *testing.T) {
 			func() error { return nil }, nil
 	}
 	r.state = runtime.State{Status: "running", Image: "img"}
-	require.ErrorContains(t, runSnapshot(context.Background(), r.h, "demo"), "another image")
+	require.ErrorContains(t, runSnapshot(context.Background(), r.h, "demo", false), "another image")
 	assert.Equal(t, mine, r.counts().Snapshot)
 }
 

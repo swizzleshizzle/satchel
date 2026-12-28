@@ -328,7 +328,7 @@ func TestSnapshotWarnsOfFilesNotSaved(t *testing.T) {
 	r := newRig(t)
 	require.NoError(t, r.newSession())
 	r.status = agent.Status{State: "ready", NotSaved: []string{"/root/.bashrc"}}
-	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo", false))
 	assert.Contains(t, r.errOut.String(), "WARNING")
 	assert.Contains(t, r.errOut.String(), "/root/.bashrc")
 }

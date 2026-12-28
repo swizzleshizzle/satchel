@@ -23,7 +23,7 @@ func TestSnapshotTellsTheAgentTodaysLimit(t *testing.T) {
 	r.lease("local")
 	r.state = runtime.State{Status: "running", Image: "img:1"}
 	r.h.config.Replicas[1].LimitGB = 20
-	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo", false))
 	require.Len(t, r.settings, 1)
 	assert.Equal(t, 20.0, r.settings[0].Replicas[1].LimitGB)
 	assert.Equal(t, "img:1", r.settings[0].BaseImage)
@@ -36,7 +36,7 @@ func TestSnapshotLendsAnAzureTokenAndNotTheKey(t *testing.T) {
 	r.state = runtime.State{Status: "running", Image: "img:1"}
 	key := base64.StdEncoding.EncodeToString([]byte("of the account"))
 	r.h.config.Replicas[1] = config.ReplicaConfig{Name: "work", Kind: "azure-blob", Account: "testaccount", Container: "satchel", AccountKey: key}
-	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo", false))
 	sent := r.settings[0].Replicas[1]
 	assert.Empty(t, sent.AccountKey)
 	assert.Contains(t, sent.Token, "sp=rcwl")
@@ -48,7 +48,7 @@ func TestSnapshotLendsR2KeysOfItsOwnSession(t *testing.T) {
 	r.lease("local")
 	r.state = runtime.State{Status: "running", Image: "img:1"}
 	r.h.config.Replicas[1].Endpoint = "https://account1.r2.cloudflarestorage.com"
-	require.NoError(t, runSnapshot(context.Background(), r.h, "demo"))
+	require.NoError(t, runSnapshot(context.Background(), r.h, "demo", false))
 	sent := r.settings[0].Replicas[1]
 	assert.Empty(t, sent.SecretKey)
 	claims, err := base64.RawURLEncoding.DecodeString(strings.Split(sent.Token, ".")[1])
@@ -70,7 +70,7 @@ func TestSnapshotNeedsTheAgentToTakeTheSettings(t *testing.T) {
 	r.lease("local")
 	r.state = runtime.State{Status: "running", Image: "img:1"}
 	r.fail["configure"] = errors.New("boom")
-	err := runSnapshot(context.Background(), r.h, "demo")
+	err := runSnapshot(context.Background(), r.h, "demo", false)
 	assert.ErrorContains(t, err, "boom")
 	assert.ErrorContains(t, err, "nothing was saved")
 	assert.NotContains(t, r.events, "snapshot")

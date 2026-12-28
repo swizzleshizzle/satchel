@@ -218,17 +218,33 @@ type Status struct {
 	// LeftOut is how many bytes a restore did not also copy to the replicas on this
 	// machine, for lack of room.
 	LeftOut int64 `json:"leftOutBytes,omitempty"`
-	// Repaired is how many damaged copies the last save has stored again.
-	Repaired int64 `json:"repaired,omitempty"`
+	// ReadBack is what the last save found in the storage, or nil if it did not
+	// read what is there: it was not asked to, or the agent is from before that.
+	ReadBack *ReadBack `json:"readBack,omitempty"`
 }
 
-// RepairedNote tells the user what the last save has repaired, or is "" if nothing.
-func (st Status) RepairedNote() string {
-	if st.Repaired <= 0 {
-		return ""
+// ReadBack is a store.Reading on its way through the API.
+type ReadBack struct {
+	Repaired int64    `json:"repaired"`
+	Failed   int64    `json:"failed"`
+	Why      *Failure `json:"why,omitempty"` // of the first that failed
+}
+
+// Notes tells the user what was found, a line each. There are none if all is well.
+func (r *ReadBack) Notes() []string {
+	if r == nil {
+		return nil
 	}
-	return fmt.Sprintf("%d stored piece(s) of the session were damaged and have been stored again. If you rented from someone "+
-		"you don't trust, they may have done it: replace the storage key", st.Repaired)
+	var notes []string
+	if r.Repaired > 0 {
+		notes = append(notes, fmt.Sprintf("Repaired %d damaged copies in the storage. If you rented from someone you don't trust, "+
+			"they may have done the damage: replace the storage key", r.Repaired))
+	}
+	if r.Failed > 0 {
+		notes = append(notes, fmt.Sprintf("WARNING: %d copies in the storage could not be checked or repaired, so a restore may fail. "+
+			"The first: %v", r.Failed, r.Why.Err()))
+	}
+	return notes
 }
 
 // Saved is the snapshot last saved or restored, with what is in it.
