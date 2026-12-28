@@ -89,9 +89,8 @@ func runSnapshot(ctx context.Context, h home, name string, quick bool) error {
 	}
 	fmt.Fprintln(h.out, st.Snapshot)
 	if !quick && st.ReadBack == nil {
-		fmt.Fprintf(h.errOut, "WARNING: what is stored already was not checked or repaired, as the session was started by an older "+
-			"satchel. If it runs here, stop its job, restart it with `%s restart %s` and `satchel up %s`, then take the snapshot again.\n",
-			"DOCKER_HOST="+h.config.DockerHost+" "+h.config.DockerBin, containerName(name), name)
+		fmt.Fprintln(h.errOut, "WARNING: what is stored already was not checked or repaired, as the session was started by an older "+
+			"satchel. If it runs here, restart it as docs/setup.md says under \"Updating satchel\", then take the snapshot again.")
 	}
 	if warning := st.NotSavedWarning(); warning != "" {
 		fmt.Fprintln(h.errOut, warning)

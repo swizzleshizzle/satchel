@@ -239,9 +239,29 @@ If you don't trust the host, also sign out of the logins the session had, such a
 
 ## Updating satchel
 
-Bring rented sessions home **before** you update. Afterwards, restart the containers of the sessions that run here. A session goes on with the version that started it, and a version from before temporary keys refuses them with `secret_key is empty`. If a session is still away then, bring it home with the old binary.
+Bring rented sessions home **before** you update. If one is still away afterwards, bring it home with the old binary.
 
-Then run `satchel snapshot` once for each session, so that it has a [confirmed snapshot](#when-satchel-asks-about-a-snapshot).
+A session goes on with the version that started it until its container starts again. So stop the sessions that run here, replace the program, and start them. On the home machine, in your copy of the repository:
+
+```bash
+git pull
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ~/.satchel/bin/satchel.new ./cmd/satchel
+
+# for each session that runs here
+~/.satchel/bin/satchel stop demo
+DOCKER_HOST=unix:///var/run/docker.sock /usr/bin/docker stop satchel-demo
+
+cp ~/.satchel/bin/satchel.new ~/.satchel/bin/satchel
+
+# for each session again
+~/.satchel/bin/satchel up demo
+~/.satchel/bin/satchel run demo       # if it had a job
+~/.satchel/bin/satchel snapshot demo
+```
+
+**Use `cp`, as above.** Don't build straight to `satchel`, and don't move the new file there. With Docker Desktop, containers made before that can't start again, as Docker looks for the old file. If `cp` says `Text file busy`, a session is still running.
+
+The last step gives each session a [confirmed snapshot](#when-satchel-asks-about-a-snapshot). Sessions that still run an older version refuse temporary keys with `secret_key is empty`, or can't check what is stored.
 
 ## When satchel asks about a snapshot
 

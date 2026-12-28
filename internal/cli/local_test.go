@@ -664,7 +664,7 @@ func TestSnapshotWithAnOlderAgentSaysThatNothingWasChecked(t *testing.T) {
 	r.old = true
 	require.NoError(t, runSnapshot(context.Background(), r.h, "demo", false))
 	assert.Contains(t, r.errOut.String(), "was not checked or repaired")
-	assert.Contains(t, r.errOut.String(), "restart satchel-demo")
+	assert.Contains(t, r.errOut.String(), "Updating satchel")
 }
 
 func TestSnapshotWarnsWhileAJobRuns(t *testing.T) {
