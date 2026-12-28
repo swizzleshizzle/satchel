@@ -314,7 +314,7 @@ func TestAcceptNeedsToKnowWhatIsConfirmed(t *testing.T) {
 // lyingAgent names another image in what it saves.
 type lyingAgent struct{ named }
 
-func (a lyingAgent) Snapshot(context.Context) error {
+func (a lyingAgent) SnapshotReadBack(context.Context) error {
 	ref := a.saveAs("other", a.status.Snapshot)
 	a.status.Snapshot, a.status.Digest = ref.ID, ref.Digest
 	return nil

@@ -50,6 +50,7 @@ func (s *Server) status() Status {
 	st := Status{
 		State: s.state, Snapshot: s.snapshot, Digest: s.digest, Error: s.lastError, Job: jobStatus, Stop: s.stopped,
 		Session: s.session, Hostname: s.hostname, Holder: s.holder, JobRuns: s.jobs.Runs(), NotSaved: s.notSaved,
+		Repaired: s.repaired,
 		// Before configure nothing is known but what a restore left undone.
 		NeedsRestore: s.partial || s.conf != nil && s.mustRestore() != nil,
 	}
@@ -291,9 +292,17 @@ func (s *Server) apply(ctx context.Context, c *configuration, ref snapshot.Ref) 
 	return nil
 }
 
-func (s *Server) snapshotNow() error {
+func (s *Server) snapshotNow(readBack bool) error {
 	return s.begin(stateSnapshotting, func(ctx context.Context, c *configuration) (string, error) {
-		return ended(s.save(ctx, c))
+		if readBack {
+			ctx = store.ReadBack(ctx)
+		}
+		before := c.store.Repaired()
+		err := s.save(ctx, c)
+		s.mu.Lock()
+		s.repaired = c.store.Repaired() - before
+		s.mu.Unlock()
+		return ended(err)
 	}, nil)
 }
 

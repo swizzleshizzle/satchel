@@ -111,6 +111,13 @@ func (c *Client) Snapshot(ctx context.Context) error {
 	return c.call(ctx, "snapshot", http.MethodPost, "/v1/snapshot", nil, nil)
 }
 
+// SnapshotReadBack is Snapshot, but that the agent also reads what is stored
+// already and stores it again if it is damaged. An agent from before this only
+// saves.
+func (c *Client) SnapshotReadBack(ctx context.Context) error {
+	return c.call(ctx, "snapshot", http.MethodPost, "/v1/snapshot", snapshotRequest{ReadBack: true}, nil)
+}
+
 // Facts asks what machine the agent runs on.
 func (c *Client) Facts(ctx context.Context) (compat.Facts, error) {
 	var f compat.Facts

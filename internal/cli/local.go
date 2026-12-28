@@ -62,6 +62,7 @@ type sessionAgent interface {
 	Configure(ctx context.Context, s agent.Settings) error
 	Restore(ctx context.Context, ref snapshot.Ref) error
 	Snapshot(ctx context.Context) error
+	SnapshotReadBack(ctx context.Context) error
 	WaitState(ctx context.Context, want string, timeout time.Duration) (agent.Status, error)
 	StartJob(ctx context.Context, spec job.Spec) error
 	ResumeJob(ctx context.Context) error

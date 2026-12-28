@@ -176,6 +176,11 @@ type proofReply struct {
 	Proof []byte `json:"proof"`
 }
 
+// snapshotRequest may be missing, and an agent from before it ignores it.
+type snapshotRequest struct {
+	ReadBack bool `json:"readBack"` // see store.ReadBack
+}
+
 type stopRequest struct {
 	ID string `json:"id"`
 }
@@ -213,6 +218,17 @@ type Status struct {
 	// LeftOut is how many bytes a restore did not also copy to the replicas on this
 	// machine, for lack of room.
 	LeftOut int64 `json:"leftOutBytes,omitempty"`
+	// Repaired is how many damaged copies the last save has stored again.
+	Repaired int64 `json:"repaired,omitempty"`
+}
+
+// RepairedNote tells the user what the last save has repaired, or is "" if nothing.
+func (st Status) RepairedNote() string {
+	if st.Repaired <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d stored piece(s) of the session were damaged and have been stored again. If you rented from someone "+
+		"you don't trust, they may have done it: replace the storage key", st.Repaired)
 }
 
 // Saved is the snapshot last saved or restored, with what is in it.
@@ -254,6 +270,7 @@ var kinds = []struct {
 	err  error
 }{
 	{"storage_limit", store.ErrStorageLimit},
+	{"corrupt", store.ErrCorrupt},
 	{"no_space", store.ErrNoSpace},
 	{"stop_timeout", job.ErrStopTimeout},
 	{"not_saved", job.ErrNotSaved},

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 
+	"satchel/internal/agent"
 	"satchel/internal/compute"
 	"satchel/internal/config"
 	"satchel/internal/crypt"
@@ -188,10 +189,18 @@ func (l *toLocal) setUp(ctx context.Context) error {
 	}
 	l.step = "restore here"
 	m.say("Restoring here...")
-	if err := a.Restore(ctx, l.saved); err != nil {
-		return err
+	st, err := l.restore(ctx)
+	// The rented machine still has the files, and nothing has changed them since.
+	if errors.Is(err, store.ErrCorrupt) {
+		l.step = "store the damaged data again"
+		saved, repairErr := m.repair(ctx, l.remote, l.name, l.image)
+		if repairErr != nil {
+			return errors.Join(err, repairErr)
+		}
+		l.saved, l.step = saved, "restore here"
+		m.say("Restoring here again...")
+		st, err = l.restore(ctx)
 	}
-	st, err := m.Home.Wait(ctx, container, a, "ready", restoreWait)
 	if err != nil {
 		return err
 	}
@@ -214,6 +223,13 @@ func (l *toLocal) setUp(ctx context.Context) error {
 		return err
 	}
 	return l.moveLease(ctx)
+}
+
+func (l *toLocal) restore(ctx context.Context) (agent.Status, error) {
+	if err := l.arriving.Restore(ctx, l.saved); err != nil {
+		return agent.Status{}, err
+	}
+	return l.m.Home.Wait(ctx, containerName(l.name), l.arriving, "ready", restoreWait)
 }
 
 // leaseRoom is what has to be free on the disk of each replica here before the
@@ -328,6 +344,11 @@ func (l *toLocal) rollBack(ctx context.Context, cause error) error {
 		err = fmt.Errorf("%w\nThe work is safe on the rented machine, but could not be saved because a replica is "+
 			"at its LimitGB. Raise limit_gb for that replica in the config (storage beyond your provider's free "+
 			"allowance may cost money), then move again", err)
+	}
+	if errors.Is(cause, store.ErrCorrupt) {
+		err = fmt.Errorf("%w\nData of the session is damaged in the storage, and storing it again did not help. The files are "+
+			"safe on the rented machine: copy what you need with scp before you end it. Someone who still has a key to the "+
+			"storage may be damaging it: replace the key, then move again", err)
 	}
 	// The rented machine has no replica on its own disk, so it is one here.
 	if noRoom(cause) {

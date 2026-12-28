@@ -44,7 +44,7 @@ func (s *Server) guarded(may access) http.Handler {
 	for path, h := range map[string]http.HandlerFunc{
 		"/v1/secrets":    s.handleSecrets,
 		"/v1/restore":    s.handleRestore,
-		"/v1/snapshot":   s.accept(s.snapshotNow),
+		"/v1/snapshot":   s.handleSnapshot,
 		"/v1/promote":    s.handlePromote,
 		"/v1/job/start":  s.handleStart,
 		"/v1/job/resume": s.handleResume,
@@ -111,11 +111,13 @@ func (s *Server) done(w http.ResponseWriter, code int, err error) {
 	writeReply(w, code, struct{}{})
 }
 
-// accept starts an operation; its result is in the status.
-func (s *Server) accept(begin func() error) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
-		s.done(w, http.StatusAccepted, begin())
+// handleSnapshot starts a save; its result is in the status.
+func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
+	var req snapshotRequest
+	if r.ContentLength != 0 && !s.decode(w, r, maxBody, &req) {
+		return
 	}
+	s.done(w, http.StatusAccepted, s.snapshotNow(req.ReadBack))
 }
 
 // handleRestore takes only a pinned snapshot: which one is the newest is nothing

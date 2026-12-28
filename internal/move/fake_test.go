@@ -790,8 +790,12 @@ func (p *peer) Restore(ctx context.Context, ref snapshot.Ref) error {
 	}
 	return err
 }
-func (p *peer) Snapshot(ctx context.Context) error {
-	x, err := p.ask(ctx, "snapshot")
+func (p *peer) Snapshot(ctx context.Context) error { return p.save(ctx, "snapshot") }
+func (p *peer) SnapshotReadBack(ctx context.Context) error {
+	return p.save(ctx, "snapshot read back")
+}
+func (p *peer) save(ctx context.Context, how string) error {
+	x, err := p.ask(ctx, how)
 	if err == nil {
 		p.w.mu.Lock()
 		defer p.w.mu.Unlock()

@@ -1693,3 +1693,88 @@ func TestReplicasOnOneDiskAreFound(t *testing.T) {
 	assert.Positive(t, disks[0].Block)
 	assert.GreaterOrEqual(t, disks[0].Size, disks[0].Free)
 }
+
+func TestReadBackStoresADamagedChunkAgain(t *testing.T) {
+	other := domain.Seal(crypt.ChunkPlace(domain.ChunkID([]byte("other"))), []byte("other"))
+	for what, damage := range map[string][]byte{"garbage": []byte("garbage"), "empty": {}, "another chunk": other} {
+		for _, both := range []bool{false, true} {
+			s, home, cloud := pair(t, 1000)
+			id, err := s.PutChunk(ctx, domain, []byte("precious"))
+			require.NoError(t, err)
+			raw(t, cloud, chunkName(id), damage)
+			want := int64(1)
+			if both {
+				raw(t, home, chunkName(id), damage)
+				want = 2
+			}
+
+			_, err = s.PutChunk(ctx, domain, []byte("precious"))
+			require.NoError(t, err)
+			assert.Equal(t, string(damage), stored(t, cloud)[chunkName(id)], "%s: not looked at without ReadBack", what)
+			assert.Zero(t, s.Repaired())
+
+			again, err := s.PutChunk(ReadBack(ctx), domain, []byte("precious"))
+			require.NoError(t, err)
+			assert.Equal(t, id, again)
+			assert.Equal(t, want, s.Repaired(), what)
+			for _, f := range []*fake{home, cloud} {
+				got, ok := openChunk(domain, id, []byte(stored(t, f)[chunkName(id)]))
+				assert.True(t, ok, "%s on %s", what, f.Name())
+				assert.Equal(t, "precious", string(got))
+			}
+		}
+	}
+}
+
+func TestReadBackLeavesGoodChunksAndCountsNoNewOnes(t *testing.T) {
+	s, home, cloud := pair(t, 1000)
+	back := ReadBack(ctx)
+	for range 3 {
+		_, err := s.PutChunk(back, domain, []byte("hello"))
+		require.NoError(t, err)
+	}
+	_, err := s.PutChunk(ReadBack(ctx), domain, []byte("hello"))
+	require.NoError(t, err)
+	for _, f := range []*fake{home, cloud} {
+		puts, _ := f.calls()
+		assert.Equal(t, 1, puts, f.Name())
+	}
+	assert.Zero(t, s.Repaired(), "a chunk that was not there yet is no repair")
+}
+
+func TestReadBackReadsAChunkOnce(t *testing.T) {
+	s, _, cloud := pair(t, -1)
+	_, err := s.PutChunk(ctx, domain, []byte("zeros"))
+	require.NoError(t, err)
+	gets := 0
+	cloud.afterGet = func() { gets++ }
+	back := ReadBack(ctx)
+	for range 3 {
+		_, err := s.PutChunk(back, domain, []byte("zeros"))
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 1, gets)
+	_, err = s.PutChunk(ReadBack(ctx), domain, []byte("zeros"))
+	require.NoError(t, err)
+	assert.Equal(t, 2, gets, "the next save reads again")
+}
+
+func TestReadBackFailsIfAReplicaDoesNotAnswerOrIsFull(t *testing.T) {
+	s, _, cloud := pair(t, 60)
+	id, err := s.PutChunk(ctx, domain, []byte("precious"))
+	require.NoError(t, err)
+	cloud.getErr = errNet
+	_, err = s.PutChunk(ReadBack(ctx), domain, []byte("precious"))
+	require.ErrorIs(t, err, errNet)
+	puts, _ := cloud.calls()
+	assert.Equal(t, 1, puts, "what cannot be read is not known to be damaged")
+
+	cloud.getErr = nil
+	raw(t, cloud, chunkName(id), []byte("garbage of about the same size, forty-eight bytes."))
+	back := ReadBack(ctx)
+	for range 2 {
+		_, err = s.PutChunk(back, domain, []byte("precious"))
+		require.ErrorIs(t, err, ErrStorageLimit, "and it is not taken for good after that")
+	}
+	assert.Zero(t, s.Repaired())
+}

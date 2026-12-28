@@ -127,6 +127,7 @@ func runCheck(ctx context.Context, out, errOut io.Writer, b session.Book, d cryp
 	} else {
 		printLostFiles(errOut, idx, found.Lost)
 	}
+	fmt.Fprintf(errOut, "If the session still has these files, `satchel snapshot %s` stores them again.\n", name)
 	return errors.Join(fmt.Errorf("%d of %d chunks are lost: snapshot %s of %q cannot be fully restored",
 		health.Lost, health.Chunks, id, name), manifestErr, saveErr)
 }

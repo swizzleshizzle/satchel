@@ -195,7 +195,7 @@ satchel run demo -- python /work/finetune/train.py --out /work/ckpt   # start th
 ssh root@satchel-demo tail -f /work/.satchel/job.log                  # follow it
 satchel stop demo                                                     # save and exit
 satchel run demo                                                      # start the saved job again
-satchel snapshot demo                                                 # save the files now
+satchel snapshot demo                                                 # save the files now, and repair damaged copies
 satchel check demo                                                    # verify every copy, repair what it can
 satchel ls                                                            # sessions, where they run, storage used
 ```
@@ -254,7 +254,9 @@ Home notes each snapshot that it ordered as **confirmed**, and starts only that 
 
 `up` also asks if no snapshot of the session is confirmed yet. That is so for a session last saved by a version from before this. The next `satchel snapshot` or move confirms the one that it saves.
 
-If the confirmed snapshot is missing or damaged, `up` stops as well, and names others that you can start with `--accept`, without the work done after them. A session that still runs on a rented machine can come home without that snapshot, as a move saves it anew. **One case fails: a stored piece is damaged and the file it belongs to hasn't changed.** satchel sees that the piece is there and doesn't send it again, so the restore at home fails, and the session stays on the rented machine. `satchel check demo` names the damaged files. Change them there, or copy them home with `scp`. If it can't name them, because the snapshot's list of files is damaged, copy all your work.
+If the confirmed snapshot is missing or damaged, `up` stops as well, and names others that you can start with `--accept`, without the work done after them. A session that still runs on a rented machine can come home without that snapshot, as a move saves it anew.
+
+**If stored data is damaged but the session still has its files**, here or on a rented machine, `satchel snapshot demo` repairs it. It reads what is stored of the session and stores damaged pieces again, also those of files that haven't changed. The job goes on meanwhile. A move home does this by itself if the restore finds damage. If that doesn't help, the session stays on the rented machine: [replace the storage key](#after-a-rental), as a past host may still be damaging the data, then move again, or copy your work home with `scp`.
 
 ## When a move goes wrong
 

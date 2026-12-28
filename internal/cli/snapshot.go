@@ -20,7 +20,9 @@ func newSnapshotCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "snapshot <name>",
 		Short: "Save a session's files now",
-		Args:  cobra.ExactArgs(1),
+		Long: "Save a session's files now. The job goes on meanwhile. What is stored already is read and checked, and stored " +
+			"again if it is damaged, so this takes as long as downloading the session.",
+		Args: cobra.ExactArgs(1),
 		RunE: onHome("snapshot", func(cmd *cobra.Command, h home, args []string) error {
 			return runSnapshot(cmd.Context(), h, args[0])
 		}),
@@ -49,7 +51,7 @@ func runSnapshot(ctx context.Context, h home, name string) error {
 		return fmt.Errorf("nothing was saved, as the agent did not take today's settings, "+
 			"which say what must stay out of a snapshot: %w", err)
 	}
-	if err := a.Snapshot(ctx); err != nil {
+	if err := a.SnapshotReadBack(ctx); err != nil {
 		return err
 	}
 	st, err := a.WaitState(ctx, "ready", snapshotWait)
@@ -74,6 +76,9 @@ func runSnapshot(ctx context.Context, h home, name string) error {
 		return fmt.Errorf("snapshot %s was saved, but satchel could not note that it counts: %w", st.Snapshot, confirmErr)
 	}
 	fmt.Fprintln(h.out, st.Snapshot)
+	if note := st.RepairedNote(); note != "" {
+		fmt.Fprintln(h.errOut, note)
+	}
 	if warning := st.NotSavedWarning(); warning != "" {
 		fmt.Fprintln(h.errOut, warning)
 	}

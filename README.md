@@ -57,7 +57,7 @@ A move stops your job with `SIGTERM`, saves the session, rents a machine, restor
 - **Encrypted** on your machine before it is stored. Each session has its own key.
 - **Two copies**, once you add an R2 replica: one in a folder on the home machine, one in R2. A rented machine writes only to R2, so run `satchel check <name>` after moving back to copy that work home, if the disk has room for it. `check` verifies the latest snapshot in every copy, repairs what it can and says how many copies it repaired. That is normal while a session is on a rented machine or after it came home, for a new replica, and once a full one has room again. Otherwise a replica may have lost data.
 - **A 9 GB cap** on R2, so you aren't charged by surprise. The cap is for one bucket, while R2's free 10 GB are for the whole account. satchel keeps 5% back and refuses uploads that would pass 8.55 GB. It warns from about 6.8 GB. The cap counts everything in the bucket. The provider does not enforce it, so set a billing alert too.
-- **Saved when you ask.** A snapshot is taken by `satchel snapshot` and by a move, not on a timer.
+- **Saved when you ask.** A snapshot is taken by `satchel snapshot` and by a move, not on a timer. `satchel snapshot` also reads what is stored of the session already, and stores damaged pieces again, so it takes at least as long as downloading that.
 
 ## Limits of this first version
 

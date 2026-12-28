@@ -245,6 +245,9 @@ func (r *rig) Restore(_ context.Context, ref snapshot.Ref) error {
 	return r.event("restore")
 }
 func (r *rig) Snapshot(context.Context) error {
+	return errors.New("the snapshot command has the agent read what is stored")
+}
+func (r *rig) SnapshotReadBack(context.Context) error {
 	if err := r.event("snapshot"); err != nil {
 		return err
 	}

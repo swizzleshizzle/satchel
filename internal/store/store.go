@@ -467,7 +467,54 @@ func (s *Store) claim(ctx context.Context, id crypt.ID) (done func(), err error)
 	}
 }
 
-// PutChunk stores plain on every replica that lacks it and returns its ID.
+type readBack struct{}
+
+// goodChunks are those that every replica is known to have a good copy of.
+type goodChunks struct {
+	mu  sync.Mutex
+	ids map[crypt.ID]bool
+}
+
+func (g *goodChunks) has(id crypt.ID) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.ids[id]
+}
+
+func (g *goodChunks) add(id crypt.ID) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.ids[id] = true
+}
+
+// ReadBack returns a context with which PutChunk reads the copies that are stored
+// already, and replaces the bad ones, instead of only looking whether there are
+// any. This costs a download of all that is stored of what is put, once for each
+// chunk.
+func ReadBack(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readBack{}, &goodChunks{ids: map[crypt.ID]bool{}})
+}
+
+// look says whether r has the chunk, and whether what it has is damaged, which it
+// only knows if the copy is to be read.
+func look(ctx context.Context, r backend.Backend, d crypt.Domain, id crypt.ID, read bool) (there, damaged bool, err error) {
+	if !read {
+		there, err = r.Exists(ctx, chunkName(id))
+		return there, false, err
+	}
+	sealed, err := readCopy(ctx, r, chunkName(id))
+	if errors.Is(err, backend.ErrNotFound) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	_, ok := openChunk(d, id, sealed)
+	return true, !ok, nil
+}
+
+// PutChunk stores plain on every replica that lacks it and returns its ID. A
+// damaged copy counts as lacking only with ReadBack.
 func (s *Store) PutChunk(ctx context.Context, d crypt.Domain, plain []byte) (crypt.ID, error) {
 	id := d.ChunkID(plain)
 	name := chunkName(id)
@@ -476,21 +523,32 @@ func (s *Store) PutChunk(ctx context.Context, d crypt.Domain, plain []byte) (cry
 		return crypt.ID{}, fmt.Errorf("store chunk %s: %w", id, err)
 	}
 	defer done()
-	var missing []backend.Backend
+	good, read := ctx.Value(readBack{}).(*goodChunks)
+	if read && good.has(id) {
+		return id, nil
+	}
+	var bad []backend.Backend
+	var repairs int64
 	for _, r := range s.replicas {
-		ok, err := r.Exists(ctx, name)
+		there, damaged, err := look(ctx, r, d, id, read)
 		if err != nil {
 			return crypt.ID{}, fmt.Errorf("store chunk %s: %w", id, err)
 		}
-		if !ok {
-			missing = append(missing, r)
+		if damaged {
+			repairs++
+		}
+		if !there || damaged {
+			bad = append(bad, r)
 		}
 	}
-	if len(missing) == 0 {
-		return id, nil
+	if len(bad) > 0 {
+		if err := s.write(ctx, name, d.Seal(crypt.ChunkPlace(id), plain), bad...); err != nil {
+			return crypt.ID{}, fmt.Errorf("store chunk %s: %w", id, err)
+		}
+		s.repaired.Add(repairs)
 	}
-	if err := s.write(ctx, name, d.Seal(crypt.ChunkPlace(id), plain), missing...); err != nil {
-		return crypt.ID{}, fmt.Errorf("store chunk %s: %w", id, err)
+	if read {
+		good.add(id)
 	}
 	return id, nil
 }
@@ -558,7 +616,7 @@ func (s *Store) readValid(ctx context.Context, name string, repair bool, valid f
 }
 
 // Repaired is how many missing or invalid copies this Store has rewritten, those
-// that a mere read came across included.
+// that a mere read or a save with ReadBack came across included.
 func (s *Store) Repaired() int64 { return s.repaired.Load() }
 
 type leaveOut struct{}

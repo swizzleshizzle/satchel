@@ -47,6 +47,7 @@ type AgentAPI interface {
 	Configure(ctx context.Context, s agent.Settings) error
 	Restore(ctx context.Context, ref snapshot.Ref) error
 	Snapshot(ctx context.Context) error
+	SnapshotReadBack(ctx context.Context) error
 	WaitState(ctx context.Context, want string, timeout time.Duration) (agent.Status, error)
 	StopJob(ctx context.Context) (wasRunning bool, err error)
 	ResumeJob(ctx context.Context) error
@@ -205,7 +206,18 @@ func (m *Mover) stopJob(ctx context.Context, name string, a AgentAPI) (wasRunnin
 // save has the agent take a snapshot, and confirms it.
 func (m *Mover) save(ctx context.Context, a AgentAPI, name, image string) (snapshot.Ref, error) {
 	m.say("Saving the session...")
-	if err := a.Snapshot(ctx); err != nil {
+	return m.saveWith(ctx, a.Snapshot, a, name, image)
+}
+
+// repair is save, but that damaged data in the storage is stored again from the
+// session's files.
+func (m *Mover) repair(ctx context.Context, a AgentAPI, name, image string) (snapshot.Ref, error) {
+	m.say("Data in the storage is damaged. Checking it and storing it again from the session's files...")
+	return m.saveWith(ctx, a.SnapshotReadBack, a, name, image)
+}
+
+func (m *Mover) saveWith(ctx context.Context, begin func(context.Context) error, a AgentAPI, name, image string) (snapshot.Ref, error) {
+	if err := begin(ctx); err != nil {
 		return snapshot.Ref{}, err
 	}
 	st, err := a.WaitState(ctx, "ready", snapshotWait)
@@ -216,6 +228,9 @@ func (m *Mover) save(ctx context.Context, a AgentAPI, name, image string) (snaps
 	}
 	// After a failure too: a full replica is a likely cause.
 	m.Data.WarnStorage(ctx)
+	if note := st.RepairedNote(); err == nil && note != "" {
+		m.say("%s", note)
+	}
 	if warning := st.NotSavedWarning(); err == nil && warning != "" {
 		m.say("%s", warning)
 	}
