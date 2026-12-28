@@ -206,19 +206,20 @@ func (m *Mover) stopJob(ctx context.Context, name string, a AgentAPI) (wasRunnin
 // save has the agent take a snapshot, and confirms it.
 func (m *Mover) save(ctx context.Context, a AgentAPI, name, image string) (snapshot.Ref, error) {
 	m.say("Saving the session...")
-	return m.saveWith(ctx, a.Snapshot, a, name, image)
+	st, err := m.saveWith(ctx, a.Snapshot, a, name, image)
+	return st.Saved(), err
 }
 
 // repair is save, but that damaged data in the storage is stored again from the
-// session's files.
-func (m *Mover) repair(ctx context.Context, a AgentAPI, name, image string) (snapshot.Ref, error) {
+// session's files. The status says how much was.
+func (m *Mover) repair(ctx context.Context, a AgentAPI, name, image string) (agent.Status, error) {
 	m.say("Data in the storage is damaged. Checking it and storing it again from the session's files...")
 	return m.saveWith(ctx, a.SnapshotReadBack, a, name, image)
 }
 
-func (m *Mover) saveWith(ctx context.Context, begin func(context.Context) error, a AgentAPI, name, image string) (snapshot.Ref, error) {
+func (m *Mover) saveWith(ctx context.Context, begin func(context.Context) error, a AgentAPI, name, image string) (agent.Status, error) {
 	if err := begin(ctx); err != nil {
-		return snapshot.Ref{}, err
+		return agent.Status{}, err
 	}
 	st, err := a.WaitState(ctx, "ready", snapshotWait)
 	var confirmErr error
@@ -235,9 +236,9 @@ func (m *Mover) saveWith(ctx context.Context, begin func(context.Context) error,
 		m.say("%s", warning)
 	}
 	if err != nil {
-		return snapshot.Ref{}, err
+		return agent.Status{}, err
 	}
-	return st.Saved(), confirmErr
+	return st, confirmErr
 }
 
 // sameSnapshot makes sure that the new copy is the one just saved.

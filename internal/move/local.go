@@ -30,6 +30,10 @@ type toLocal struct {
 	wasRunning       bool
 	remote, arriving AgentAPI
 	saved            snapshot.Ref // the snapshot to restore here
+	// checked is that the rented machine was asked to store damaged data again and
+	// has saved, and repaired how much it says it did.
+	checked  bool
+	repaired int64
 	// stuck is why the lease could not be put back though it reads local, so
 	// that the move was finished instead; stranded that it reads otherwise.
 	stuck    error
@@ -193,11 +197,12 @@ func (l *toLocal) setUp(ctx context.Context) error {
 	// The rented machine still has the files, and nothing has changed them since.
 	if errors.Is(err, store.ErrCorrupt) {
 		l.step = "store the damaged data again"
-		saved, repairErr := m.repair(ctx, l.remote, l.name, l.image)
+		again, repairErr := m.repair(ctx, l.remote, l.name, l.image)
 		if repairErr != nil {
 			return errors.Join(err, repairErr)
 		}
-		l.saved, l.step = saved, "restore here"
+		l.checked, l.repaired = true, again.Repaired
+		l.saved, l.step = again.Saved(), "restore here"
 		m.say("Restoring here again...")
 		st, err = l.restore(ctx)
 	}
@@ -346,9 +351,8 @@ func (l *toLocal) rollBack(ctx context.Context, cause error) error {
 			"allowance may cost money), then move again", err)
 	}
 	if errors.Is(cause, store.ErrCorrupt) {
-		err = fmt.Errorf("%w\nData of the session is damaged in the storage, and storing it again did not help. The files are "+
-			"safe on the rented machine: copy what you need with scp before you end it. Someone who still has a key to the "+
-			"storage may be damaging it: replace the key, then move again", err)
+		err = fmt.Errorf("%w\nData of the session is damaged in the storage. The files are still on the rented machine. %s", err,
+			l.damageAdvice())
 	}
 	// The rented machine has no replica on its own disk, so it is one here.
 	if noRoom(cause) {
@@ -359,6 +363,20 @@ func (l *toLocal) rollBack(ctx context.Context, cause error) error {
 		return fmt.Errorf("%w\nThe rollback is not complete: %w", err, undone)
 	}
 	return err
+}
+
+// damageAdvice says what to do about damaged data that kept the session from
+// being restored here.
+func (l *toLocal) damageAdvice() string {
+	switch {
+	case !l.checked:
+		return "It could not be stored again, for the reason above: move again once that is solved"
+	case l.repaired == 0:
+		return "The agent there found nothing to store again. One that was started by an older satchel cannot: copy the work " +
+			"home with scp before you end the machine"
+	}
+	return "It was stored again, but is damaged once more. Someone who still has a key to the storage may be doing that: " +
+		"replace the key, then move again, or copy the work home with scp before you end the machine"
 }
 
 // handOver ends the rented machine and makes the container here the session.

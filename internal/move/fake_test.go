@@ -65,10 +65,11 @@ type machine struct {
 // the session ends up. What changes something is recorded, in order, under the
 // name of who did it.
 type world struct {
-	leftOut int64 // what every agent says
-	t       *testing.T
-	m       *Mover
-	log     bytes.Buffer
+	leftOut  int64 // what every agent says
+	repaired int64 // what a save says it has repaired
+	t        *testing.T
+	m        *Mover
+	log      bytes.Buffer
 
 	notSaved []string // what the agents say that a snapshot lacks
 
@@ -810,7 +811,7 @@ func (p *peer) WaitState(ctx context.Context, want string, _ time.Duration) (age
 	if err != nil {
 		return agent.Status{}, err
 	}
-	return agent.Status{State: want, Snapshot: x.snapshot, Digest: digestOf(x.snapshot), NotSaved: p.w.notSaved, LeftOut: p.w.leftOut}, nil
+	return agent.Status{State: want, Snapshot: x.snapshot, Digest: digestOf(x.snapshot), NotSaved: p.w.notSaved, Repaired: p.w.repaired, LeftOut: p.w.leftOut}, nil
 }
 func (p *peer) StopJob(ctx context.Context) (bool, error) {
 	x, err := p.ask(ctx, "stop")
